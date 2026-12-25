@@ -22,7 +22,9 @@ impl Stamp {
 }
 
 /// What rows are looked up by.
-type Key = (CacheId, Vec<u8>);
+type Key = (CacheId, KeyBytes);
+/// A catalog, the columns looked at and their values.
+pub(super) type Scanned = (Oid, Vec<i16>, KeyBytes);
 /// A row and its write.
 pub(super) type Found = (Rc<Row>, Stamp);
 /// The rows of a list and their writes.
@@ -35,6 +37,8 @@ pub(super) struct Cache {
     pub versions: (u64, u64),
     pub rows: HashMap<Key, Option<Found>>,
     pub lists: HashMap<Key, Listed>,
+    /// The rows of a catalog with some values in some columns.
+    pub scans: HashMap<Scanned, Rc<[Rc<Row>]>>,
     pub relations: HashMap<Oid, Option<Rc<Relation>>>,
     pub types: HashMap<Oid, Option<Rc<TypeInfo>>>,
 }
@@ -60,22 +64,50 @@ pub(super) struct Local {
     pub cache: Cache,
 }
 
+/// The longest key that is kept in its place: up to four identifiers.
+const SHORT: usize = 16;
+
+/// The bytes of a key. Almost all of them are short, and each statement looks for many.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum KeyBytes {
+    Short(u8, [u8; SHORT]),
+    Long(Vec<u8>),
+}
+
+impl KeyBytes {
+    fn extend(&mut self, bytes: &[u8]) {
+        match self {
+            KeyBytes::Short(length, short) => {
+                let (from, to) = (usize::from(*length), usize::from(*length) + bytes.len());
+                if let Some(place) = short.get_mut(from..to) {
+                    place.copy_from_slice(bytes);
+                    // It is as `SHORT` at most.
+                    *length = to as u8;
+                } else {
+                    *self = KeyBytes::Long([&short[..from], bytes].concat());
+                }
+            }
+            KeyBytes::Long(all) => all.extend_from_slice(bytes),
+        }
+    }
+}
+
 /// The bytes of a key, different for different keys.
-pub(super) fn key_bytes(keys: &[Datum]) -> Vec<u8> {
-    let mut out = Vec::new();
+pub(super) fn key_bytes(keys: &[Datum]) -> KeyBytes {
+    let mut out = KeyBytes::Short(0, [0; SHORT]);
     for key in keys {
         match key {
-            Datum::Bool(v) => out.push(u8::from(*v)),
-            Datum::Char(v) => out.push(*v),
-            Datum::Int2(v) => out.extend(v.to_le_bytes()),
-            Datum::Int4(v) => out.extend(v.to_le_bytes()),
-            Datum::Int8(v) => out.extend(v.to_le_bytes()),
-            Datum::Oid(v) => out.extend(v.0.to_le_bytes()),
-            Datum::Float4(v) => out.extend(v.to_le_bytes()),
-            Datum::Float8(v) => out.extend(v.to_le_bytes()),
+            Datum::Bool(v) => out.extend(&[u8::from(*v)]),
+            Datum::Char(v) => out.extend(&[*v]),
+            Datum::Int2(v) => out.extend(&v.to_le_bytes()),
+            Datum::Int4(v) => out.extend(&v.to_le_bytes()),
+            Datum::Int8(v) => out.extend(&v.to_le_bytes()),
+            Datum::Oid(v) => out.extend(&v.0.to_le_bytes()),
+            Datum::Float4(v) => out.extend(&v.to_le_bytes()),
+            Datum::Float8(v) => out.extend(&v.to_le_bytes()),
             Datum::Bytes(v) => {
-                out.extend((v.len() as u64).to_le_bytes());
-                out.extend(v.iter());
+                out.extend(&(v.len() as u64).to_le_bytes());
+                out.extend(v);
             }
         }
     }

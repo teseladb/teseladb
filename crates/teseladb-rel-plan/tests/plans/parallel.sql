@@ -255,3 +255,39 @@ select m.val, s.w from measure m join small s on m.who = s.id
 %%
 set max_parallel_workers_per_gather = 4; set min_parallel_table_scan_size = 0; set min_parallel_index_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0;
 select at from measure where at < 900 order by who
+%%
+set parallel_setup_cost = 0; set parallel_tuple_cost = 0;
+select sum(a) from by_three
+%%
+set parallel_setup_cost = 0; set parallel_tuple_cost = 0; set max_parallel_workers_per_gather = 4;
+select sum(a) from by_three
+%%
+set parallel_setup_cost = 0; set parallel_tuple_cost = 0; set max_parallel_workers_per_gather = 4;
+select a from by_three where a between 100 and 3000
+%%
+set parallel_setup_cost = 0; set parallel_tuple_cost = 0; set max_parallel_workers_per_gather = 4; set enable_seqscan = off;
+select b from by_three where a > 10
+%%
+set max_parallel_workers_per_gather = 4; set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0;
+select sum(a) from by_none
+%%
+set max_parallel_workers_per_gather = 4; set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0;
+select count(*) from by_none n join by_three t on n.a = t.a
+%%
+set max_parallel_workers_per_gather = 4; set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0;
+select sum(a) from (select a from by_three union all select a from by_none) u
+%%
+set max_parallel_workers_per_gather = 4; set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0;
+select * from half_full
+%%
+set max_parallel_workers_per_gather = 4; set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0;
+select array_dims(array_agg(s)) from (select * from big) s
+%%
+set max_parallel_workers_per_gather = 4; set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0;
+select array_agg(a) from big
+%%
+set max_parallel_workers_per_gather = 4; set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0;
+select array_agg(row(id, a)) from big
+%%
+set max_parallel_workers_per_gather = 4; set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0;
+select array_agg(b) from big

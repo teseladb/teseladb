@@ -14,8 +14,8 @@ use crate::group0::{
     Group0Sm, SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_ARCHIVE,
     SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS, SNAPSHOT_VERSION_WITHOUT_DB_MARKS,
     SNAPSHOT_VERSION_WITHOUT_DROPPED_AT, SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS,
-    SNAPSHOT_VERSION_WITHOUT_NODE_VOTING, SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES,
-    SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS,
+    SNAPSHOT_VERSION_WITHOUT_ENROLL_KEYS, SNAPSHOT_VERSION_WITHOUT_NODE_VOTING,
+    SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES, SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS,
 };
 use crate::tenants::TenantLimits;
 
@@ -138,7 +138,9 @@ pub fn all_read_entry(sm: &Group0Sm, cmd: &Group0Command) -> bool {
     match cmd {
         Group0Command::Catalog(c) => all_read(sm, c),
         // A search index that pins a model came with format 29 (026 FR-017).
-        Group0Command::Indexes(c) if !c.pinned_models().is_empty() => all_run(sm, SNAPSHOT_VERSION),
+        Group0Command::Indexes(c) if !c.pinned_models().is_empty() => {
+            all_run(sm, SNAPSHOT_VERSION_WITHOUT_ENROLL_KEYS)
+        }
         Group0Command::Idempotent { cmd, .. } => all_read_entry(sm, cmd),
         // Kind 34 came with format 25, kind 35 with format 26.
         Group0Command::SetNodeVoting { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS),
@@ -150,12 +152,14 @@ pub fn all_read_entry(sm: &Group0Sm, cmd: &Group0Command) -> bool {
         Group0Command::RegisterEmbeddingModel(_)
         | Group0Command::SetEmbeddingModelState { .. }
         | Group0Command::SetNodeInference { .. }
-        | Group0Command::SetEmbeddingProvider { .. } => all_run(sm, SNAPSHOT_VERSION),
+        | Group0Command::SetEmbeddingProvider { .. } => {
+            all_run(sm, SNAPSHOT_VERSION_WITHOUT_ENROLL_KEYS)
+        }
         // The limits' last byte was a `bool`: the archive and SQL switches give it values a node
         // of the version before refuses.
         // The limits of the embeddings follow it with format 29 (026 FR-071).
         Group0Command::SetTenantLimits { limits, .. } if limits.limits_embedding() => {
-            all_run(sm, SNAPSHOT_VERSION)
+            all_run(sm, SNAPSHOT_VERSION_WITHOUT_ENROLL_KEYS)
         }
         Group0Command::SetTenantLimits { limits, .. } if switched(limits) => {
             all_run(sm, SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS)
@@ -163,6 +167,8 @@ pub fn all_read_entry(sm: &Group0Sm, cmd: &Group0Command) -> bool {
         Group0Command::RestoreCatalog { catalog, security, .. } => {
             restore_format(catalog, security.as_deref()).is_none_or(|f| all_run(sm, f))
         }
+        // Kind 62 came with format 30 (013 FR-005).
+        Group0Command::EnrollNode { .. } => all_run(sm, SNAPSHOT_VERSION),
         _ => true,
     }
 }
@@ -217,7 +223,7 @@ pub fn restore_format(catalog: &Catalog, security: Option<&RestoredSecurity>) ->
         // FR-018), after the cluster parameters, and so did the embedding providers, after the models, and the limits
         // of the embeddings (FR-071).
         (_, Some(s)) if !s.models.is_empty() || !s.providers.is_empty() || tenants_embedding => {
-            Some(SNAPSHOT_VERSION)
+            Some(SNAPSHOT_VERSION_WITHOUT_ENROLL_KEYS)
         }
         // The dictionaries of field names go after the archive keys (025 lane R30): only this
         // format's nodes decode a restore that carries them.

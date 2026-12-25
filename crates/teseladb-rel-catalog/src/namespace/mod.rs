@@ -21,9 +21,9 @@ pub use path::{
 };
 pub use relations::*;
 pub use temp::{
-    TempState, access_temp_namespace, forget_temp_namespace, is_any_temp_namespace,
+    Round, TempState, access_temp_namespace, forget_temp_namespace, is_any_temp_namespace,
     is_other_temp_namespace, is_temp_namespace, is_temp_or_toast_namespace,
-    is_temp_toast_namespace, note_temp_access, temp_namespaces,
+    is_temp_toast_namespace, note_temp_access, remove_temp_namespace, temp_namespaces,
 };
 
 #[cfg(test)]

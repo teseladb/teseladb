@@ -12,7 +12,7 @@
 //! The model is a static model (level 1's executor, 026 FR-025) whose table comes from a seed over
 //! a fixed list of words: the leader of the simulated cluster runs it with the kernel the CPU has
 //! (`RowSums::detect`), the oracle with the scalar one, and level 1 gives the same bits on both.
-//! The index of the graph model of level 2 and the `$rerank` of its searches have their oracle in
+//! The index of the graph model of level 2 and the reranking of its searches have their oracle in
 //! [`graph`] (026 T330).
 
 pub mod graph;

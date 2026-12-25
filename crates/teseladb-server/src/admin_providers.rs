@@ -1,19 +1,12 @@
 //! `teseladb admin embedding provider set|show|clear` (026 FR-063, FR-101; 007 `contracts/admin-cli.md`): the routes of
-//! the administration port under [`PROVIDERS`], which run `setEmbeddingProvider` and `getEmbeddingProvider`
-//! ([`teseladb_wire::commands::embedding_providers`]), and the command line's part.
-//!
-//! Without `--tenant` the three act on the default tenant; with it, the body of `set` and of `clear` carries `$tenant`
-//! and `show` passes it as `tenant`, as a client of the default tenant does. The keys never go on the command line:
+//! the administration port under [`PROVIDERS`], which change the providers as [`crate::model_providers`] says, and the
+//! command line's part. The keys never go on the command line:
 //! `--indexing-key-file` and `--query-key-file` name a file, or `-` for the standard input, whose first line is then
 //! the indexing key and whose second line the query key when both read it.
 
 use std::io::Write;
 
 use teseladb_bson::{Document, Value};
-use teseladb_wire::commands::embedding_providers::{
-    GET_EMBEDDING_PROVIDER, SET_EMBEDDING_PROVIDER,
-};
-use teseladb_wire::commands::tenants::TENANT_ARGUMENT;
 
 use crate::admin::{AdminBackend, AdminError, AdminOpts, body_doc, component, json};
 use crate::admin_http::{HttpRequest, HttpResponse, Method};
@@ -26,16 +19,19 @@ pub const CLEAR: &str = "clear";
 /// What names the standard input in place of a key file.
 pub const STDIN: &str = "-";
 /// The options of `embedding provider set`.
-pub const SET_OPTIONS: [&str; 8] = [
-    "tenant",
-    "name",
-    "api",
-    "endpoint",
-    "model",
-    "rerank-model",
-    "indexing-key-file",
-    "query-key-file",
-];
+pub const SET_OPTIONS: [&str; 7] =
+    ["name", "api", "endpoint", "model", "rerank-model", "indexing-key-file", "query-key-file"];
+
+/// What a route asks of the providers.
+#[derive(Clone, Copy, Debug)]
+pub enum ProviderRequest<'a> {
+    /// All of them, or the one of a name.
+    Get(Option<&'a str>),
+    /// A provider and what it is.
+    Set(&'a str, &'a Document),
+    /// One that goes.
+    Clear(&'a str),
+}
 
 /// The body of a `set`, equal to another when their BSON bytes are.
 #[derive(Clone, Debug)]
@@ -52,10 +48,8 @@ impl Eq for Body {}
 /// What `teseladb admin embedding provider` does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProviderAction {
-    /// `set`: the body of `setEmbeddingProvider` without its keys, which [`read_keys`] adds, and where they come from.
+    /// `set`: the body without its keys, which [`read_keys`] adds, and where they come from.
     Set {
-        /// The tenant's name; `None`: the default tenant.
-        tenant: Option<String>,
         /// The provider's name.
         name: String,
         /// The body without the keys.
@@ -67,15 +61,11 @@ pub enum ProviderAction {
     },
     /// `show`.
     Show {
-        /// The tenant's name; `None`: the default tenant.
-        tenant: Option<String>,
         /// One provider; `None`: all of them.
         name: Option<String>,
     },
     /// `clear`.
     Clear {
-        /// The tenant's name; `None`: the default tenant.
-        tenant: Option<String>,
         /// The provider's name.
         name: String,
     },
@@ -119,11 +109,12 @@ pub fn parse(words: &[&str], opts: &[(String, String)]) -> Option<Result<Provide
     let named =
         |what: &str| one("name").ok_or_else(|| format!("embedding provider {what} needs --name"));
     Some(match words {
-        ["embedding", "provider", "show"] => allow(&["tenant", "name"])
-            .map(|()| ProviderAction::Show { tenant: one("tenant"), name: one("name") }),
-        ["embedding", "provider", "clear"] => allow(&["tenant", "name"]).and_then(|()| {
-            Ok(ProviderAction::Clear { tenant: one("tenant"), name: named("clear")? })
-        }),
+        ["embedding", "provider", "show"] => {
+            allow(&["name"]).map(|()| ProviderAction::Show { name: one("name") })
+        }
+        ["embedding", "provider", "clear"] => {
+            allow(&["name"]).and_then(|()| Ok(ProviderAction::Clear { name: named("clear")? }))
+        }
         ["embedding", "provider", "set"] => allow(&SET_OPTIONS).and_then(|()| {
             let name = named("set")?;
             let api = one("api").ok_or("embedding provider set needs --api")?;
@@ -137,7 +128,6 @@ pub fn parse(words: &[&str], opts: &[(String, String)]) -> Option<Result<Provide
                 .with("models", Value::Array(models))
                 .with("rerankModels", Value::Array(rerank));
             Ok(ProviderAction::Set {
-                tenant: one("tenant"),
                 name,
                 body: Body(body),
                 indexing_key_file: one("indexing-key-file"),
@@ -212,20 +202,6 @@ fn decode_component(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The tenant a body names with `$tenant`, and the body without it.
-fn tenant_of(body: Document) -> Result<(Option<String>, Document), AdminError> {
-    match body.get(TENANT_ARGUMENT) {
-        None => Ok((None, body)),
-        Some(Value::String(t)) => {
-            let t = t.clone();
-            let mut rest = body;
-            rest.remove(TENANT_ARGUMENT);
-            Ok((Some(t), rest))
-        }
-        Some(_) => Err(AdminError::bad(format!("{TENANT_ARGUMENT} must be a string"))),
-    }
-}
-
 /// The route of the port for `path`, if it is one of the providers', run for `caller`.
 pub fn route(
     path: &str,
@@ -233,13 +209,9 @@ pub fn route(
     b: &dyn AdminBackend,
     caller: Option<&teseladb_auth::users::UserName>,
 ) -> Option<HttpResponse> {
-    let tenant = req.param("tenant");
     if path == PROVIDERS {
         return Some(match req.method {
-            Method::Get => {
-                let cmd = Document::new().with(GET_EMBEDDING_PROVIDER, 1);
-                json(b.embedding_providers(&cmd, tenant, caller))
-            }
+            Method::Get => json(b.embedding_providers(ProviderRequest::Get(None), caller)),
             Method::Post => HttpResponse::text(405, ""),
         });
     }
@@ -254,20 +226,12 @@ pub fn route(
     };
     Some(match (req.method, clear) {
         (Method::Get, false) => {
-            let cmd = Document::new().with(GET_EMBEDDING_PROVIDER, 1).with("name", name);
-            json(b.embedding_providers(&cmd, tenant, caller))
+            json(b.embedding_providers(ProviderRequest::Get(Some(&name)), caller))
         }
-        (Method::Post, _) => json(body_doc(req).and_then(|body| {
-            let (named, body) = tenant_of(body.unwrap_or_default())?;
-            let mut cmd = Document::new().with(SET_EMBEDDING_PROVIDER, name.as_str());
-            if clear {
-                cmd.push("clear", true);
-            } else {
-                for (k, v) in body.iter() {
-                    cmd.push(k, v.clone());
-                }
-            }
-            b.embedding_providers(&cmd, named.as_deref(), caller)
+        (Method::Post, true) => json(b.embedding_providers(ProviderRequest::Clear(&name), caller)),
+        (Method::Post, false) => json(body_doc(req).and_then(|body| {
+            let body = body.unwrap_or_default();
+            b.embedding_providers(ProviderRequest::Set(&name, &body), caller)
         })),
         (Method::Get, true) => HttpResponse::text(405, ""),
     })
@@ -312,32 +276,20 @@ pub fn run_with(
         teseladb_rest::media::encode(d, teseladb_rest::media::Format::Relaxed)
             .map_err(|e| format!("{e:?}"))
     };
-    let with_tenant = |mut d: Document, tenant: &Option<String>| {
-        if let Some(t) = tenant {
-            d.push(TENANT_ARGUMENT, t.as_str());
-        }
-        d
-    };
     let done = match p {
-        ProviderAction::Show { tenant, name } => {
-            let mut target = match name {
+        ProviderAction::Show { name } => {
+            let target = match name {
                 Some(n) => format!("{PROVIDERS}/{}", component(n)),
                 None => PROVIDERS.to_owned(),
             };
-            if let Some(t) = tenant {
-                target.push_str(&format!("?tenant={}", component(t)));
-            }
             send(Method::Get, &target, b"")
         }
-        ProviderAction::Clear { tenant, name } => {
-            let body = encode(&with_tenant(Document::new(), tenant));
-            body.and_then(|b| {
-                send(Method::Post, &format!("{PROVIDERS}/{}/{CLEAR}", component(name)), &b)
-            })
+        ProviderAction::Clear { name } => {
+            send(Method::Post, &format!("{PROVIDERS}/{}/{CLEAR}", component(name)), b"")
         }
-        ProviderAction::Set { tenant, name, body, indexing_key_file, query_key_file } => {
+        ProviderAction::Set { name, body, indexing_key_file, query_key_file } => {
             read_keys(&body.0, indexing_key_file.as_deref(), query_key_file.as_deref(), stdin)
-                .and_then(|b| encode(&with_tenant(b, tenant)))
+                .and_then(|b| encode(&b))
                 .and_then(|b| send(Method::Post, &format!("{PROVIDERS}/{}", component(name)), &b))
         }
     };
@@ -358,8 +310,7 @@ pub fn run_with(
 /// The answer to `p` as text: a line per provider, never a key, or what changed.
 #[must_use]
 pub fn text(p: &ProviderAction, doc: &Document) -> String {
-    let show =
-        |d: &Document, f: &str| d.get(f).map_or_else(String::new, teseladb_wire::commands::display);
+    let show = |d: &Document, f: &str| d.get(f).map_or_else(String::new, crate::admin_fields::show);
     let field = |d: &Document, f: &str| match d.get(f) {
         Some(Value::String(s)) => s.clone(),
         _ => show(d, f),
@@ -422,15 +373,13 @@ mod tests {
                 ("model", "m2:8"),
                 ("rerank-model", "r1"),
                 ("indexing-key-file", "/k1"),
-                ("tenant", "acme"),
             ]),
         );
-        let Some(Ok(ProviderAction::Set { tenant, name, body, indexing_key_file, query_key_file })) =
-            set
+        let Some(Ok(ProviderAction::Set { name, body, indexing_key_file, query_key_file })) = set
         else {
             panic!("{set:?}")
         };
-        assert_eq!((tenant.as_deref(), name.as_str()), (Some("acme"), "remote"));
+        assert_eq!(name, "remote");
         assert_eq!((indexing_key_file.as_deref(), query_key_file), (Some("/k1"), None));
         let body = body.0;
         let Some(Value::Array(models)) = body.get("models") else { panic!("{body:?}") };
@@ -451,11 +400,11 @@ mod tests {
         assert!(parse(&["embedding", "provider", "set"], &key).unwrap().is_err());
         assert_eq!(
             parse(&["embedding", "provider", "show"], &[]),
-            Some(Ok(ProviderAction::Show { tenant: None, name: None }))
+            Some(Ok(ProviderAction::Show { name: None }))
         );
         assert_eq!(
             parse(&["embedding", "provider", "clear"], &opts(&[("name", "r")])),
-            Some(Ok(ProviderAction::Clear { tenant: None, name: "r".into() }))
+            Some(Ok(ProviderAction::Clear { name: "r".into() }))
         );
         assert!(parse(&["embedding", "provider", "clear"], &[]).unwrap().is_err());
         assert!(parse(&["embedding", "provider", "rename"], &[]).unwrap().is_err());
@@ -503,12 +452,12 @@ mod tests {
             .with("indexingKeySet", true)
             .with("queryKeySet", false);
         let d = Document::new().with("providers", Value::Array(vec![Value::Document(p)]));
-        let t = text(&ProviderAction::Show { tenant: None, name: None }, &d);
+        let t = text(&ProviderAction::Show { name: None }, &d);
         assert_eq!(
             t,
             "remote\ta\thttps://e.example.net\tmodels=m1\tversion=3\tindexingKeySet=true\tqueryKeySet=false\n"
         );
-        let clear = ProviderAction::Clear { tenant: None, name: "remote".into() };
+        let clear = ProviderAction::Clear { name: "remote".into() };
         assert_eq!(text(&clear, &Document::new()), "embedding provider remote cleared\n");
         assert_eq!(decode_component("a%2Fb"), Some("a/b".into()));
     }

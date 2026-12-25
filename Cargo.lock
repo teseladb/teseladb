@@ -29,39 +29,26 @@ name = "teseladb-bench"
 version = "0.1.0"
 dependencies = [
  "teseladb",
- "teseladb-auth",
  "teseladb-bson",
- "teseladb-collation",
  "teseladb-columns",
- "teseladb-crypto",
  "teseladb-deflate",
- "teseladb-embed",
- "teseladb-fle",
  "teseladb-hash",
- "teseladb-http",
- "teseladb-index",
  "teseladb-infer-math",
  "teseladb-io",
- "teseladb-js",
  "teseladb-json",
  "teseladb-keys",
  "teseladb-lsm",
  "teseladb-meta",
- "teseladb-mql",
  "teseladb-multiraft",
  "teseladb-names",
  "teseladb-raft",
  "teseladb-raftlog",
  "teseladb-range",
  "teseladb-server",
- "teseladb-sql",
- "teseladb-sqlparse",
  "teseladb-sqlplan",
+ "teseladb-sqlwire",
  "teseladb-sys",
- "teseladb-tls",
  "teseladb-types",
- "teseladb-wire",
- "teseladb-x509",
 ]
 
 [[package]]
@@ -70,16 +57,6 @@ version = "0.4.1"
 dependencies = [
  "teseladb-json",
  "teseladb-types",
-]
-
-[[package]]
-name = "teseladb-changestream"
-version = "0.1.0"
-dependencies = [
- "teseladb-bson",
- "teseladb-hlc",
- "teseladb-keys",
- "teseladb-lsm",
 ]
 
 [[package]]
@@ -165,32 +142,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "teseladb-exec"
-version = "0.1.0"
-dependencies = [
- "teseladb-bson",
- "teseladb-collation",
- "teseladb-compress",
- "teseladb-hash",
- "teseladb-index",
- "teseladb-keys",
- "teseladb-mql",
- "teseladb-names",
- "teseladb-plan",
- "teseladb-tz",
-]
-
-[[package]]
-name = "teseladb-fle"
-version = "0.1.0"
-dependencies = [
- "teseladb-bson",
- "teseladb-crypto",
- "teseladb-json",
- "teseladb-mql",
-]
-
-[[package]]
 name = "teseladb-hash"
 version = "0.1.0"
 dependencies = [
@@ -269,15 +220,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "teseladb-js"
-version = "0.1.0"
-dependencies = [
- "teseladb-bson",
- "teseladb-names",
- "teseladb-types",
-]
-
-[[package]]
 name = "teseladb-json"
 version = "0.1.0"
 dependencies = [
@@ -324,7 +266,6 @@ dependencies = [
  "teseladb-bson",
  "teseladb-http",
  "teseladb-json",
- "teseladb-names",
  "teseladb-rest",
  "teseladb-types",
 ]
@@ -392,15 +333,6 @@ dependencies = [
  "teseladb-hash",
  "teseladb-lz4",
  "teseladb-sqltest",
-]
-
-[[package]]
-name = "teseladb-plan"
-version = "0.1.0"
-dependencies = [
- "teseladb-bson",
- "teseladb-index",
- "teseladb-meta",
 ]
 
 [[package]]
@@ -764,13 +696,11 @@ version = "0.1.0"
 dependencies = [
  "teseladb-bson",
  "teseladb-columns",
- "teseladb-hash",
  "teseladb-http",
  "teseladb-json",
  "teseladb-names",
- "teseladb-session",
+ "teseladb-rel-testkit",
  "teseladb-types",
- "teseladb-wire",
 ]
 
 [[package]]
@@ -806,12 +736,10 @@ dependencies = [
  "teseladb",
  "teseladb-auth",
  "teseladb-bson",
- "teseladb-changestream",
  "teseladb-columns",
  "teseladb-crypto",
  "teseladb-embed",
  "teseladb-embed-default",
- "teseladb-exec",
  "teseladb-hash",
  "teseladb-hlc",
  "teseladb-http",
@@ -824,18 +752,17 @@ dependencies = [
  "teseladb-lsm",
  "teseladb-mcp",
  "teseladb-meta",
- "teseladb-mql",
  "teseladb-multiraft",
  "teseladb-names",
  "teseladb-objstore",
  "teseladb-parquet",
- "teseladb-plan",
  "teseladb-raft",
  "teseladb-raftlog",
  "teseladb-range",
  "teseladb-rel-catalog",
  "teseladb-rel-core",
  "teseladb-rel-nodes",
+ "teseladb-rel-parse",
  "teseladb-rel-search",
  "teseladb-rel-session",
  "teseladb-rel-store",
@@ -843,9 +770,6 @@ dependencies = [
  "teseladb-rel-txn",
  "teseladb-rest",
  "teseladb-router",
- "teseladb-search",
- "teseladb-session",
- "teseladb-sql",
  "teseladb-sqlexec",
  "teseladb-sqlplan",
  "teseladb-sqltest",
@@ -853,17 +777,11 @@ dependencies = [
  "teseladb-stages",
  "teseladb-sys",
  "teseladb-tls",
- "teseladb-topology",
  "teseladb-txn",
  "teseladb-types",
  "teseladb-tz",
- "teseladb-wire",
  "teseladb-x509",
 ]
-
-[[package]]
-name = "teseladb-session"
-version = "0.1.0"
 
 [[package]]
 name = "teseladb-sim"
@@ -871,24 +789,18 @@ version = "0.1.0"
 dependencies = [
  "teseladb-auth",
  "teseladb-bson",
- "teseladb-changestream",
- "teseladb-columns",
  "teseladb-devlog",
  "teseladb-embed",
- "teseladb-exec",
  "teseladb-hash",
  "teseladb-hlc",
- "teseladb-index",
  "teseladb-infer",
  "teseladb-infer-ops",
  "teseladb-json",
  "teseladb-keys",
  "teseladb-lsm",
  "teseladb-meta",
- "teseladb-mql",
  "teseladb-multiraft",
  "teseladb-names",
- "teseladb-objstore",
  "teseladb-raft",
  "teseladb-raftlog",
  "teseladb-range",
@@ -899,34 +811,10 @@ dependencies = [
  "teseladb-rel-testkit",
  "teseladb-rel-txn",
  "teseladb-search",
- "teseladb-sql",
- "teseladb-sqlexec",
- "teseladb-sqlplan",
  "teseladb-sqlwire",
  "teseladb-testkv",
  "teseladb-txn",
  "teseladb-types",
- "teseladb-wire",
-]
-
-[[package]]
-name = "teseladb-sql"
-version = "0.1.0"
-dependencies = [
- "teseladb-bson",
- "teseladb-columns",
- "teseladb-embed",
- "teseladb-hash",
- "teseladb-keys",
- "teseladb-meta",
- "teseladb-names",
- "teseladb-parquet",
- "teseladb-range",
- "teseladb-sqlexec",
- "teseladb-sqlfn",
- "teseladb-sqlparse",
- "teseladb-sqlplan",
- "teseladb-sqltest",
 ]
 
 [[package]]
@@ -1003,7 +891,6 @@ dependencies = [
  "teseladb-auth",
  "teseladb-columns",
  "teseladb-crypto",
- "teseladb-http",
  "teseladb-names",
  "teseladb-rel-core",
  "teseladb-rel-testkit",
@@ -1045,15 +932,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "teseladb-topology"
-version = "0.1.0"
-dependencies = [
- "teseladb-bson",
- "teseladb-changestream",
- "teseladb-names",
-]
-
-[[package]]
 name = "teseladb-txn"
 version = "0.1.0"
 dependencies = [
@@ -1085,54 +963,6 @@ name = "teseladb-unicodegen"
 version = "0.1.0"
 dependencies = [
  "teseladb-collation",
-]
-
-[[package]]
-name = "teseladb-upgrade"
-version = "0.1.0"
-dependencies = [
- "teseladb-bson",
- "teseladb-embed",
- "teseladb-infer",
- "teseladb-infer-ops",
-]
-
-[[package]]
-name = "teseladb-wire"
-version = "0.1.0"
-dependencies = [
- "teseladb-auth",
- "teseladb-bson",
- "teseladb-changestream",
- "teseladb-collation",
- "teseladb-columns",
- "teseladb-compress",
- "teseladb-crypto",
- "teseladb-deflate",
- "teseladb-exec",
- "teseladb-fle",
- "teseladb-hash",
- "teseladb-hlc",
- "teseladb-index",
- "teseladb-js",
- "teseladb-keys",
- "teseladb-meta",
- "teseladb-mql",
- "teseladb-names",
- "teseladb-plan",
- "teseladb-range",
- "teseladb-router",
- "teseladb-search",
- "teseladb-session",
- "teseladb-sql",
- "teseladb-sqlexec",
- "teseladb-sqlparse",
- "teseladb-sqlplan",
- "teseladb-stages",
- "teseladb-topology",
- "teseladb-txn",
- "teseladb-types",
- "teseladb-x509",
 ]
 
 [[package]]

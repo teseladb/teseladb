@@ -293,3 +293,44 @@ fn a_slot_that_nobody_uses_is_marked_after_a_while() {
         "ERROR: can no longer access replication slot \"idle\" (This replication slot has been invalidated due to \"idle_timeout\".)\n",
     );
 }
+
+#[test]
+fn a_slot_lasts_as_long_as_the_history_that_the_ranges_keep() {
+    const DAY_MS: u64 = 86_400_000;
+    const STATE: &str = "select slot_name, wal_status, restart_lsn is null as none, invalidation_reason from pg_get_replication_slots() order by 1";
+    const HEAD: &str = "slot_name|wal_status|none|invalidation_reason";
+    const PEEK: &str = "select count(*) from pg_logical_slot_peek_binary_changes('old', null, null, 'proto_version', '1', 'publication_names', 'p')";
+    let mut c = Client::new();
+    c.send("create table t (a int primary key)");
+    c.send("create publication p for table t");
+    c.send("select pg_create_logical_replication_slot('old', 'pgoutput')");
+    c.send("insert into t values (1)");
+    c.cluster.pass(3_000);
+    told(&mut c, STATE, &format!("{HEAD}\nold|reserved|f|null\n[SELECT 1]\n"));
+    told(&mut c, PEEK, "count\n4\n[SELECT 1]\n");
+
+    // A second of history leaves the slot without its changes, and nobody gets some of them only.
+    c.cluster.keep_history(1_000);
+    c.cluster.pass(3_000);
+    told(&mut c, STATE, &format!("{HEAD}\nold|lost|f|null\n[SELECT 1]\n"));
+    let sent = c.send(PEEK);
+    assert!(sent.contains("ERROR: requested WAL segment 0000000"), "{sent}");
+    assert!(sent.contains(" has already been removed"), "{sent}");
+
+    // What the ranges forgot does not come back with more history.
+    c.cluster.keep_history(DAY_MS);
+    c.cluster.pass(3_000);
+    c.send("select pg_create_logical_replication_slot('young', 'pgoutput')");
+    c.cluster.pass(3_000);
+    let both = |old: &str| format!("{HEAD}\nold|lost|{old}\nyoung|reserved|f|null\n[SELECT 2]\n");
+    told(&mut c, STATE, &both("f|null"));
+    c.port.logged.take();
+    invalidate(&mut c.session).expect("a look");
+    assert_eq!(c.port.logged.take(), ["invalidating obsolete replication slot \"old\""]);
+    told(&mut c, STATE, &both("t|wal_removed"));
+    told(
+        &mut c,
+        PEEK,
+        "ERROR: can no longer access replication slot \"old\" (This replication slot has been invalidated due to \"wal_removed\".)\n",
+    );
+}

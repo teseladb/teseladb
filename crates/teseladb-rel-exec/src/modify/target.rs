@@ -56,6 +56,10 @@ pub(super) struct Target {
     pub virtual_not_null: Option<Vec<(usize, Program)>>,
     /// The indexes of its keys `WITHOUT OVERLAPS`, once they are needed.
     pub without_overlaps: Option<Vec<Rc<Relation>>>,
+    /// Whether a `CHECK` constraint can see which rows are written.
+    pub checks_see: bool,
+    /// Whether its new rows can be written some at a time, once it is asked.
+    pub together: Option<bool>,
     /// What the rows of a partition meet.
     pub partition: Option<Vec<Program>>,
     pub options: Vec<(WithCheckOption, Option<Program>)>,
@@ -238,6 +242,8 @@ impl Target {
             checks: None,
             virtual_not_null: None,
             without_overlaps: None,
+            checks_see: false,
+            together: None,
             partition: None,
             options: Vec::new(),
             returning: None,
@@ -416,7 +422,7 @@ fn reads_system(nodes: &impl Visit) -> bool {
 pub(super) fn generation(s: &mut Session, rel: &Relation, at: usize) -> SqlResult<Node> {
     let number = at as i16 + 1;
     let filter = [(pg_attrdef::ADRELID, rel.oid.into()), (pg_attrdef::ADNUM, number.into())];
-    let rows = s.catalog().scan(s, pg_attrdef::ATTR_DEFAULT_RELATION_ID, &filter)?;
+    let rows = s.catalog().known(s, pg_attrdef::ATTR_DEFAULT_RELATION_ID, &filter)?;
     let text = rows.first().and_then(|row| row.get(pg_attrdef::ADBIN)).ok_or_else(|| {
         SqlError::internal(format!(
             "no generation expression found for column number {number} of table \"{}\"",

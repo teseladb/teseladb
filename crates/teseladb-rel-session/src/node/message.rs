@@ -21,6 +21,7 @@ use super::{
     Work,
 };
 use crate::channel::Stop;
+use crate::crew::Terms;
 use crate::start::Of;
 use crate::stat::table;
 
@@ -83,8 +84,11 @@ impl Ask {
             Ask::Exported(name) => {
                 e.u8(4).str(name);
             }
-            Ask::Changing(database) => {
-                e.u8(5).u32(database.0);
+            Ask::Changing(database, version) => {
+                e.u8(5).u32(database.0).u64(*version);
+            }
+            Ask::Told(node) => {
+                e.u8(25).u64(*node);
             }
             Ask::Notified(database, at) => {
                 e.u8(6).u32(database.0).u64(*at);
@@ -135,6 +139,12 @@ impl Ask {
             }
             Ask::Watch(whom) => put_blockers(e.u8(21), whom),
             Ask::Over(whom) => put_blockers(e.u8(22), whom),
+            Ask::Hire(terms, count) => {
+                terms.put(e.u8(23).var(*count as u64));
+            }
+            Ask::Boxes { from: (node, shard), at: (lane, piece), bytes } => {
+                e.u8(24).u64(*node).u32(*shard).u64(*lane).u64(*piece).bytes(bytes);
+            }
         }
         e.finish()
     }
@@ -162,7 +172,7 @@ impl Ask {
             }
             3 => Ask::Running(get_mark(&mut d)?),
             4 => Ask::Exported(d.str()?.to_owned()),
-            5 => Ask::Changing(Oid(d.u32()?)),
+            5 => Ask::Changing(Oid(d.u32()?), d.u64()?),
             6 => Ask::Notified(Oid(d.u32()?), d.u64()?),
             9 => Ask::Listening(Oid(d.u32()?)),
             7 => match d.u8()? {
@@ -194,6 +204,16 @@ impl Ask {
             20 => Ask::Statements(None),
             21 => Ask::Watch(get_blockers(&mut d)?),
             22 => Ask::Over(get_blockers(&mut d)?),
+            23 => {
+                let count = usize::try_from(d.var()?).or_else(|_| bad(&d))?;
+                Ask::Hire(Terms::get(&mut d)?, count)
+            }
+            24 => Ask::Boxes {
+                from: (d.u64()?, d.u32()?),
+                at: (d.u64()?, d.u64()?),
+                bytes: d.bytes()?.to_vec(),
+            },
+            25 => Ask::Told(d.u64()?),
             _ => return bad(&d),
         };
         d.finish()?;
@@ -258,6 +278,11 @@ fn put_activity(e: &mut Encoder, a: &Activity) {
         });
     }
     e.u64(a.xid).u64(a.xmin).u32(a.transactions).bool(a.reads).u8(a.kind as u8);
+    put_i32(e, a.leader);
+    e.bool(a.reads_from.is_some());
+    if let Some(mark) = a.reads_from {
+        put_mark(e, mark);
+    }
     e.bool(a.progress.is_some());
     if let Some(p) = &a.progress {
         e.u8(p.command as u8).u32(p.target.0);
@@ -366,8 +391,10 @@ fn get_activity(d: &mut Decoder<'_>) -> Decoded<Activity> {
     };
     let (xid, xmin, transactions) = (d.u64()?, d.u64()?, d.u32()?);
     let (reads, code) = (d.bool()?, d.u8()?);
-    let kinds = [Kind::Client, Kind::Sender, Kind::Applier];
+    let kinds = [Kind::Client, Kind::Sender, Kind::Applier, Kind::Parallel];
     let Some(kind) = kinds.into_iter().find(|k| *k as u8 == code) else { return bad(d) };
+    let leader = get_i32(d)?;
+    let reads_from = if d.bool()? { Some(get_mark(d)?) } else { None };
     let progress = if d.bool()? { Some(get_progress(d)?) } else { None };
     let sending = if d.bool()? { Some(get_sending(d)?) } else { None };
     let applying = if d.bool()? { Some(get_applying(d)?) } else { None };
@@ -390,7 +417,9 @@ fn get_activity(d: &mut Decoder<'_>) -> Decoded<Activity> {
         xmin,
         transactions,
         reads,
+        reads_from,
         kind,
+        leader,
         progress,
         sending,
         applying,
@@ -457,11 +486,23 @@ impl Answer {
                 e.u8(14).bytes(&table.encode());
             }
             Answer::Clock(at) => put_mark(e.u8(12), *at),
+            Answer::Told(hears, changes) => {
+                e.u8(16).bool(*hears).var(changes.len() as u64);
+                changes.iter().for_each(|(database, version)| {
+                    e.u32(database.0).u64(*version);
+                });
+            }
             Answer::LastCommit(last) => {
                 e.u8(13).bool(last.is_some());
                 if let Some((xid, at)) = last {
                     put_mark(e.u64(*xid), *at);
                 }
+            }
+            Answer::Boxes(all) => {
+                e.u8(15).var(all.len() as u64);
+                all.iter().for_each(|number| {
+                    e.u64(*number);
+                });
             }
         }
         e.finish()
@@ -492,7 +533,7 @@ impl Answer {
                 Answer::Listening(one.then_some(reader))
             }
             5 => {
-                let n = get_count(&mut d, 65)?;
+                let n = get_count(&mut d, 66)?;
                 let all = (0..n).map(|_| get_activity(&mut d)).collect::<Decoded<_>>()?;
                 Answer::Activity(all)
             }
@@ -505,6 +546,11 @@ impl Answer {
             12 => Answer::Clock(get_mark(&mut d)?),
             13 if d.bool()? => Answer::LastCommit(Some((d.u64()?, get_mark(&mut d)?))),
             13 => Answer::LastCommit(None),
+            15 => Answer::Boxes(get_all(&mut d, 8, |d| d.u64())?),
+            16 => {
+                let hears = d.bool()?;
+                Answer::Told(hears, get_all(&mut d, 12, |d| Ok((Oid(d.u32()?), d.u64()?)))?)
+            }
             _ => return bad(&d),
         };
         d.finish()?;

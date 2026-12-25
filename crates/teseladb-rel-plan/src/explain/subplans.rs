@@ -3,8 +3,10 @@
 use std::ops::ControlFlow;
 
 use teseladb_rel_nodes::{
-    Aggref, CmdType, Flow, ModifyTable, Node, Plan, SubPlan, TableFunc, Visitor,
+    Aggref, CmdType, Flow, ModifyTable, Node, Plan, PlannedStmt, SubPlan, TableFunc, Visitor,
 };
+
+use super::state::Options;
 
 /// Collects the subqueries of the expressions it visits.
 #[derive(Default)]
@@ -41,6 +43,23 @@ impl Finder {
         for aggregate in &aggregates {
             self.all(&aggregate.aggfilter);
             self.all(&aggregate.args);
+        }
+    }
+
+    /// What tells the plans to read while running (`InitExecPartitionPruneContexts`): the steps of the lowest tables first.
+    fn pruning(&mut self, prunes: &[Node], index: i32) {
+        let info = usize::try_from(index).ok().and_then(|index| prunes.get(index));
+        let Some(Node::PartitionPruneInfo(info)) = info else { return };
+        for levels in &info.prune_infos {
+            let Node::List(levels) = levels else { continue };
+            for level in levels.iter().rev() {
+                let Node::PartitionedRelPruneInfo(level) = level else { continue };
+                for step in &level.exec_pruning_steps {
+                    if let Node::PartitionPruneStepOp(step) = step {
+                        self.all(&step.exprs);
+                    }
+                }
+            }
         }
     }
 
@@ -88,8 +107,23 @@ impl Visitor for Finder {
     }
 }
 
+/// What is done with the plan that is shown.
+#[derive(Clone, Copy)]
+pub(super) struct Ready<'a> {
+    /// Whether it runs.
+    pub runs: bool,
+    /// How each `Append` leaves out some of its plans; nothing when it does not because no parameter has a value.
+    pub prunes: &'a [Node],
+}
+
+impl<'a> Ready<'a> {
+    pub(super) fn new(o: &Options, stmt: &'a PlannedStmt) -> Ready<'a> {
+        Ready { runs: o.analyze, prunes: if o.generic { &[] } else { &stmt.part_prune_infos } }
+    }
+}
+
 /// The subqueries of a node, as nodes. When the plan is only shown, the parts of it that are not made ready have none.
-pub(super) fn subplans(node: &Node, runs: bool) -> Vec<Node> {
+pub(super) fn subplans(node: &Node, Ready { runs, prunes }: Ready<'_>) -> Vec<Node> {
     let Some(plan) = node.plan() else { return Vec::new() };
     let mut finder = Finder::default();
     let own = !matches!(
@@ -187,6 +221,8 @@ pub(super) fn subplans(node: &Node, runs: bool) -> Vec<Node> {
             finder.all(&n.start_offset);
             finder.all(&n.end_offset);
         }
+        Node::Append(n) => finder.pruning(prunes, n.part_prune_index),
+        Node::MergeAppend(n) => finder.pruning(prunes, n.part_prune_index),
         Node::Memoize(n) => finder.all(&n.param_exprs),
         Node::Limit(n) => {
             finder.all(&n.limit_offset);

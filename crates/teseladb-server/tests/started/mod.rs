@@ -1,26 +1,30 @@
-//! What the tests of a node started by `teseladb start` share (013): the start in a process of
-//! its own with its clients' and administration ports, a TLS client of the clients' port, SCRAM logins and a
-//! client certificate signed by the cluster's CA.
+//! What the tests of a node started by `teseladb start` share (013): the start in a process of its own with its ports of
+//! SQL and of administration, sessions of SQL under TLS and a client certificate signed by the cluster's CA.
 
 // Each test binary that includes this module uses only part of it, as with `common`.
 #![allow(dead_code)]
 
+#[path = "../common/blocking_tls.rs"]
+pub mod blocking_tls;
+#[path = "../common/rel_client.rs"]
+pub mod rel_client;
+
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use teseladb_auth::scram::{ClientSession, Mechanism};
-use teseladb_bson::{Document, Value};
-use teseladb_server::pki::ROOT_CREDENTIALS;
+use teseladb_server::pki::{CA_CERT, ROOT_CREDENTIALS};
 use teseladb_server::procs::STOP_WAIT;
 use teseladb_server::run;
 use teseladb_sys::process::{Stop, send_stop};
-use teseladb_tls::{Connection, ENTROPY_LEN, Trust};
-use teseladb_wire::msg::{HEADER_LEN, OpMsg};
+use teseladb_tls::{CertifiedKey, Trust};
 use teseladb_x509::Certificate;
+
+use blocking_tls::TlsStream;
+use rel_client::Wire;
 
 pub const READY_WAIT: Duration = Duration::from_secs(60);
 
@@ -43,7 +47,8 @@ pub fn dir(name: &str) -> Dir {
 /// stopped with `SIGTERM` when dropped; it has to end with 0.
 pub struct Started {
     child: Child,
-    pub port: u16,
+    /// The address of its port of SQL.
+    pub sql: SocketAddr,
     /// The administration port's address.
     pub admin: String,
 }
@@ -71,15 +76,21 @@ impl Drop for Started {
     }
 }
 
-/// [`start`] with the options `extra`.
+/// An address where no one listens now.
+pub fn free() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
+}
+
+/// Starts a node with the options `extra`, which do not name its port of SQL.
 pub fn start_with(data: &Path, log: &Path, extra: &[&str]) -> Started {
     let _ = std::fs::remove_file(log);
+    // The port 0 closes it.
+    let sql = free();
+    let sql_port = sql.port().to_string();
     let args: Vec<String> = [
         "start",
         "--cores",
         "1",
-        "--port",
-        "0",
         "--peer-listen",
         "127.0.0.1:0",
         "--admin-listen",
@@ -88,14 +99,12 @@ pub fn start_with(data: &Path, log: &Path, extra: &[&str]) -> Started {
         data.to_str().unwrap(),
         "--logpath",
         log.to_str().unwrap(),
+        "--sql-port",
+        &sql_port,
     ]
     .iter()
-    // Several nodes on one machine: none opens the HTTP port of 019 nor those of the SQL
-    // (5432, 27300 and 27310 by default) unless `extra` names one.
+    // Several nodes on one machine: none opens the HTTP port of 019 unless `extra` names it.
     .chain(if extra.contains(&"--http-port") { &[][..] } else { &["--http-port", "0"][..] })
-    .chain(if extra.contains(&"--sql-port") { &[][..] } else { &["--sql-port", "0"][..] })
-    .chain(if extra.contains(&"--bi-port") { &[][..] } else { &["--bi-port", "0"][..] })
-    .chain(if extra.contains(&"--flight-port") { &[][..] } else { &["--flight-port", "0"][..] })
     .chain(extra)
     .map(|s| s.to_string())
     .collect();
@@ -109,138 +118,131 @@ pub fn start_with(data: &Path, log: &Path, extra: &[&str]) -> Started {
         .stderr(out)
         .spawn()
         .unwrap();
-    // The node logs its clients' port and then its administration port: the test waits for
-    // both lines, since a read between the two writes sees only the first.
+    // The administration port is the last one that the node logs.
     let until = Instant::now() + READY_WAIT;
-    let (port, admin) = loop {
+    let admin = loop {
         if let Some(status) = child.try_wait().unwrap() {
             let out = std::fs::read_to_string(log.with_extension("out")).unwrap_or_default();
             let text = std::fs::read_to_string(log).unwrap_or_default();
             panic!("the node ended with {status} before it served: {out}{text}");
         }
         let text = std::fs::read_to_string(log).unwrap_or_default();
-        let port = text.lines().find_map(|l| {
-            l.split("clients' port addr=").nth(1).and_then(|a| a.rsplit(':').next()?.parse().ok())
-        });
         let admin = text
             .lines()
             .find_map(|l| l.split("administration port addr=").nth(1).map(|a| a.trim().to_owned()));
-        if let (Some(p), Some(a)) = (port, admin) {
-            break (p, a);
+        if let Some(a) = admin {
+            break a;
         }
         assert!(Instant::now() < until, "the node did not start: {text}");
         std::thread::sleep(Duration::from_millis(50));
     };
-    Started { child, port, admin }
+    Started { child, sql, admin }
 }
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
 }
 
-/// A TLS connection to the node that trusts its CA.
-pub struct Client {
-    pub tls: Connection,
-    sock: TcpStream,
+/// The CA of a node, in its data directory.
+pub fn ca_of(data: &Path) -> Certificate {
+    let pem = std::fs::read_to_string(data.join(CA_CERT)).unwrap();
+    Certificate::from_pem_all(&pem).unwrap().remove(0)
 }
 
-impl Client {
-    pub fn new(port: u16, ca: &Certificate) -> Client {
-        Client::with_identity(port, ca, None)
-    }
+/// The TLS of a connection to the port of SQL that checks that the certificate names `host`, as `sslmode=verify-full`, and
+/// shows that of the client.
+pub fn tls_to(
+    at: SocketAddr,
+    ca: &Certificate,
+    host: &str,
+    identity: Option<CertifiedKey>,
+) -> Result<TlsStream, String> {
+    let mut socket = TcpStream::connect(at).unwrap();
+    socket.set_read_timeout(Some(rel_client::MADE)).unwrap();
+    let mut asks = Vec::new();
+    teseladb_sqlwire::messages::Initial::SslRequest.write(&mut asks);
+    socket.write_all(&asks).unwrap();
+    let mut answer = [0];
+    socket.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer, b"S");
+    let mut trust = teseladb_tls::ClientConfig::new(Trust::anchors(vec![ca.clone()]));
+    trust.identity = identity;
+    TlsStream::client(socket, Arc::new(trust), host)
+}
 
-    /// A connection that shows the client certificate `identity` (X.509 authentication).
-    pub fn with_identity(
-        port: u16,
-        ca: &Certificate,
-        identity: Option<teseladb_tls::CertifiedKey>,
-    ) -> Client {
-        let mut cc = teseladb_tls::ClientConfig::new(Trust::anchors(vec![ca.clone()]));
-        cc.identity = identity;
-        let tls =
-            Connection::client(Arc::new(cc), Some("localhost"), now_ms(), &[9; ENTROPY_LEN], None)
-                .unwrap();
-        let sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        Client { tls, sock }
-    }
+/// A connection under TLS read and written as a socket.
+struct Sealed {
+    stream: TlsStream,
+    /// What came and was not read.
+    came: Vec<u8>,
+}
 
-    pub fn command(&mut self, db: &str, cmd: Document) -> Document {
-        let bytes = OpMsg::encode(1, 0, 0, &cmd.with("$db", db).to_bytes().unwrap());
-        let mut sent = false;
-        let mut reply = Vec::new();
-        let mut buf = vec![0u8; 65536];
-        loop {
-            let out = self.tls.take_output();
-            if !out.is_empty() {
-                self.sock.write_all(&out).unwrap();
-            }
-            if !self.tls.is_handshaking() && !sent {
-                self.tls.write(&bytes).unwrap();
-                sent = true;
-                continue;
-            }
-            reply.extend_from_slice(&self.tls.read());
-            if reply.len() > HEADER_LEN
-                && i32::from_le_bytes(reply[..4].try_into().unwrap()) as usize == reply.len()
-            {
-                return OpMsg::parse(&reply).unwrap().body.unwrap();
-            }
-            let n = self.sock.read(&mut buf).unwrap();
-            assert!(n > 0, "the node closed the connection");
-            self.tls.feed(&buf[..n]).unwrap();
+impl Read for Sealed {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        if self.came.is_empty() {
+            self.came = self.stream.recv().map_err(std::io::Error::other)?;
         }
+        let n = self.came.len().min(to.len());
+        to[..n].copy_from_slice(&self.came[..n]);
+        self.came.drain(..n);
+        Ok(n)
     }
 }
 
-pub fn bytes(d: &Document, f: &str) -> Vec<u8> {
-    match d.get(f) {
-        Some(Value::Binary { bytes, .. }) => bytes.clone(),
-        other => panic!("{other:?} in {d:?}"),
+impl Write for Sealed {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.stream.send(bytes).map_err(std::io::Error::other)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
-pub fn ok(d: &Document) -> bool {
-    d.get("ok") == Some(&Value::Double(1.0))
+/// A stream under TLS as the connection of a session.
+pub fn sealed(stream: TlsStream) -> Box<dyn Wire> {
+    Box::new(Sealed { stream, came: Vec::new() })
 }
 
-/// Logs in as `user` with SCRAM-SHA-256.
-pub fn login(c: &mut Client, user: &str, password: &str) -> Document {
-    login_with(c, Mechanism::ScramSha256, user, password)
+impl Started {
+    /// A connection to its port of SQL under TLS that trusts `ca` and shows `identity`.
+    pub fn wire(&self, ca: &Certificate, identity: Option<CertifiedKey>) -> Box<dyn Wire> {
+        sealed(tls_to(self.sql, ca, "localhost", identity).unwrap())
+    }
+
+    /// A session of a role with its password, or the state of the refusal.
+    pub fn sign_in(
+        &self,
+        ca: &Certificate,
+        user: &str,
+        password: &str,
+    ) -> Result<rel_client::Client, String> {
+        rel_client::Client::sign_in(self.wire(ca, None), user, password)
+    }
+
+    /// A session of the first role, with the password of the credentials file, once the cluster is made.
+    pub fn owner(&self, data: &Path) -> rel_client::Client {
+        let (ca, (user, password)) = (ca_of(data), credentials(data));
+        rel_client::Client::login_over(|| self.wire(&ca, None), &user, &password)
+    }
+
+    /// The DER of the certificate that a new connection to the port of SQL gets.
+    pub fn leaf(&self, ca: &Certificate) -> Vec<u8> {
+        tls_to(self.sql, ca, "localhost", None).unwrap().peer_certificates()[0].der().to_vec()
+    }
 }
 
-/// Logs in as `user` of `admin` with `mech`.
-pub fn login_with(c: &mut Client, mech: Mechanism, user: &str, password: &str) -> Document {
-    let prepared = mech.prepare_password(user, password, mech == Mechanism::ScramSha1).unwrap();
-    let (mut s, first) = ClientSession::start(mech, user, &prepared, "secure-start-nonce");
-    let r = c.command(
-        "admin",
-        Document::new()
-            .with("saslStart", 1)
-            .with("mechanism", mech.name())
-            .with("payload", Value::Binary { subtype: 0, bytes: first }),
-    );
-    if !ok(&r) {
-        return r;
-    }
-    let fin = s.respond(&bytes(&r, "payload")).unwrap();
-    let r = c.command(
-        "admin",
-        Document::new()
-            .with("saslContinue", 1)
-            .with("conversationId", 1)
-            .with("payload", Value::Binary { subtype: 0, bytes: fin }),
-    );
-    if ok(&r) && r.get("done") == Some(&Value::Boolean(false)) {
-        return c.command(
-            "admin",
-            Document::new()
-                .with("saslContinue", 1)
-                .with("conversationId", 1)
-                .with("payload", Value::Binary { subtype: 0, bytes: Vec::new() }),
-        );
-    }
-    r
+/// A client certificate of the node's CA for `subject`, as `teseladb cert client` makes it.
+pub fn client_identity(data: &Path, subject: &[(&[u8], &str)]) -> CertifiedKey {
+    use teseladb_x509::generate::{self, CertificateParams};
+    use teseladb_x509::{Name, PrivateKey};
+    let pki = teseladb_server::pki::load(data).unwrap();
+    let key = PrivateKey::generate_ec(teseladb_crypto::ec::NamedCurve::P256, &[7; 40]).unwrap();
+    let now = now_ms() / 1000;
+    let p = CertificateParams::node([5; 16], Name::build(subject), now - 60, now + 86_400);
+    let cert = generate::issue(&p, &key.public_key(), &pki.ca, &pki.ca_key).unwrap();
+    CertifiedKey { chain: vec![cert], key }
 }
 
 pub fn run_once(args: &[&str]) -> (i32, String) {
@@ -250,20 +252,7 @@ pub fn run_once(args: &[&str]) -> (i32, String) {
     (code, String::from_utf8(err).unwrap())
 }
 
-/// A client logged in as `root`, once core 0 created it.
-pub fn root_client(port: u16, ca: &Certificate, data: &Path) -> Client {
-    let (user, password) = credentials(data);
-    let until = Instant::now() + READY_WAIT;
-    loop {
-        let mut c = Client::new(port, ca);
-        if ok(&login(&mut c, &user, &password)) {
-            return c;
-        }
-        assert!(Instant::now() < until, "root never came");
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
+/// The first role of SQL and its password, which the credentials file has.
 pub fn credentials(data: &Path) -> (String, String) {
     let text = std::fs::read_to_string(data.join(ROOT_CREDENTIALS)).unwrap();
     let get =

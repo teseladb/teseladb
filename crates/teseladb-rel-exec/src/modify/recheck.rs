@@ -229,9 +229,9 @@ pub(super) fn lock_row(
     let (mut id, mut moved) = (id.clone(), false);
     loop {
         s.check()?;
-        match s.store().lock(s, rel, &id, lock, wait)? {
-            WriteOutcome::Done(at) => {
-                let row = s.store().fetch_latest(s, rel, &at)?;
+        let (outcome, row) = s.store().lock_row(s, rel, &id, lock, wait)?;
+        match outcome {
+            WriteOutcome::Done(_) => {
                 return Ok(row.map_or(Locked::Deleted, |row| Locked::Row(row, moved)));
             }
             WriteOutcome::Updated(_) if one_snapshot(s) => return Err(concurrent("update")),

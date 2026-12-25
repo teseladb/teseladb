@@ -1,37 +1,32 @@
 //! Workloads: `storage` (local logs with crashes), `testkv` (a Multi-Raft cluster under
-//! compare-and-swap), `lsm` (each core's log with its LSM, 004), `lsm-ingest` (an ingestion under sustained writes, 004) and `range-docs` (replicated
-//! document ranges, 005), `multirange`, `splits`, `relocate` and `meta2` (007) and `txn-bank` and `txn-append` (transactions
-//! across two ranges, 008), `indexes` (documents and their index entries in two ranges, 009),
-//! `special-collections` (a capped collection, 015), `search` (search indexes over splitting
-//! ranges, 011), `authz-fence` (the authorization fence over Group 0, 013) and `tenants` (the
-//! tenants' quotas and suspension, 007).
+//! compare-and-swap), `lsm` (each core's log with its LSM, 004), `lsm-ingest` (an ingestion under
+//! sustained writes, 004), `range-docs` (a replicated range of registers, 005), `multirange`,
+//! `splits`, `relocate` and `meta2` (007), `txn-bank` and `txn-append` (transactions across two
+//! ranges, 008), `rel-txn` (transactions of SQL over rows, 033), `online-ddl` (changes of a schema
+//! under them, 032), `changes` (cursors over the ranges' changes, 014), `search` and `vector`
+//! (search indexes over splitting ranges, 011), `embed` (their embeddings, 026), `zones` (018),
+//! `authz-fence` (the authorization fence over Group 0, 013) and `tenants` (the tenants' quotas and
+//! suspension, 007).
 
 pub mod authz_fence;
 mod carry;
-pub mod changestream;
+mod changes;
 pub mod data_ship;
 pub mod embed;
 mod idle_flush;
-pub mod indexes;
+mod interval;
 pub mod kv;
 pub mod lsm;
 pub mod lsm_ingest;
 pub mod meta2;
 pub mod multirange;
 pub mod online_ddl;
-pub mod queries;
 pub mod range_docs;
 mod rel_cluster;
 pub mod rel_txn;
 pub mod relocate;
-pub mod reshard;
 pub mod search;
-pub mod special_collections;
 pub mod splits;
-pub mod sql;
-pub mod sql_archive;
-pub mod sql_exchange;
-mod sql_marks;
 pub mod storage;
 pub mod tenants;
 pub mod txn;
@@ -40,6 +35,7 @@ pub mod txn_bank;
 pub mod zones;
 
 use teseladb_raftlog::Completions;
+use teseladb_types::Nanos;
 
 use crate::checkers::Violation;
 use crate::world::World;
@@ -58,6 +54,10 @@ pub trait Workload {
     /// FR-080): by default `asked`, all voting.
     fn layout(&self, asked: u32) -> (u32, Vec<teseladb_types::NodeId>) {
         (asked, Vec::new())
+    }
+    /// How long the last part of a run of `sim_time` is, in which there are no faults.
+    fn heals_for(&self, _sim_time: Nanos) -> Nanos {
+        crate::HEAL_PERIOD
     }
     /// Schedules the clients' first turns.
     fn start(&mut self, w: &mut World);

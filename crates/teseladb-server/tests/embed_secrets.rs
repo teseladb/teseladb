@@ -1,33 +1,33 @@
-//! 026 T193 (FR-063, SC-017): the keys of an embedding provider never leave the node. A node with an audit file, the
-//! profiler at level 2 and every command logged as slow takes a provider with recognisable keys, then every path that
-//! uses them runs: an index build, inserts and updates, a search that waits for the index, `embed()`, a provider that
-//! holds and one that fails, a key rotation and a bad configuration. Neither key appears, as
-//! it is, in hexadecimal or in base64, in any command reply or error, `currentOp`, the profiles, the log, `getLog`,
-//! `/metrics`, `getDiagnosticData` nor the audit file. The provider is a local fake over TLS with
-//! a test authority; no real provider is called and no key is printed (a failed check names the place only).
+//! 026 T193 (FR-063, SC-017): the keys of an embedding provider never leave the node. A node with an audit file and every
+//! statement logged as slow takes a provider with recognisable keys, then every path that uses them runs: an index, inserts
+//! and updates, a search, `tesela_embed`, a provider that holds and one that fails, a key rotation and a bad configuration.
+//! Neither key appears, as it is, in hexadecimal or in base64, in any answer or error, the views of the activity, the
+//! settings and the statistics, the log, `/metrics` nor the audit file. The provider is a local fake over TLS with a test
+//! authority; no real provider is called and no key is printed (a failed check names the place only).
 #![cfg(target_os = "linux")]
 
+#[path = "common/admin.rs"]
+mod admin;
 #[path = "common/blocking_tls.rs"]
 mod blocking_tls;
 #[path = "common/mod.rs"]
 mod common;
 #[path = "common/fake_provider.rs"]
 mod fake_provider;
+#[path = "common/rel_client.rs"]
+mod rel_client;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{Client, READY, ok, until};
+use admin::{Admin, ok};
 use fake_provider::*;
+use rel_client::Client;
 use teseladb_auth::audit::{Destination, Format};
 use teseladb_bson::Document;
-use teseladb_names::PROVIDER_API_WITH_RERANK;
-use teseladb_server::admin_http::{Method, request};
 use teseladb_server::audit_log::{AuditLog, AuditOpts};
-use teseladb_wire::commands::embedding_providers::{
-    GET_EMBEDDING_PROVIDER, SET_EMBEDDING_PROVIDER,
-};
+use teseladb_sqlwire::messages::Backend;
 
 /// The keys of the test: lowercase letters, as the fake provider reads the headers lowercased, and easy to spot.
 fn key(role: &str, generation: u8) -> String {
@@ -77,7 +77,21 @@ impl Seen {
 
     fn reply(&mut self, place: &str, reply: &Document) {
         self.text(place, format!("{reply:?}"));
-        self.0.push((format!("{place} (BSON)"), reply.to_bytes().expect("a reply's bytes")));
+    }
+
+    /// What a session is told.
+    fn told(&mut self, place: &str, told: &[Backend]) {
+        self.text(place, format!("{told:?}"));
+        // The values and the errors as their bytes, which a debug form writes as numbers.
+        let mut bytes = Vec::new();
+        for message in told {
+            match message {
+                Backend::DataRow(values) => bytes.extend(values.iter().flatten().flatten()),
+                Backend::ErrorResponse(f) => bytes.extend(f.iter().flat_map(|(_, v)| v.bytes())),
+                _ => {}
+            }
+        }
+        self.0.push((format!("{place} (bytes)"), bytes));
     }
 
     /// Fails, naming the place and the form but never the key, when a key is in what was seen.
@@ -122,61 +136,17 @@ fn drain_log(lines: &Lines) {
     log.flush();
 }
 
-/// `setEmbeddingProvider` of the fake provider at `port` with `keys`.
-fn set_with(port: u16, keys: &(String, String)) -> Document {
-    let model =
-        Document::new().with("name", MODEL).with("dimensions", i32::try_from(DIMS).unwrap());
-    Document::new()
-        .with(SET_EMBEDDING_PROVIDER, "remote")
-        .with("api", PROVIDER_API_WITH_RERANK)
-        .with("endpoint", format!("https://localhost:{port}/api"))
-        .with("models", arr(vec![model]))
-        .with("indexingKey", keys.0.as_str())
-        .with("queryKey", keys.1.as_str())
-        .with("timeoutMillis", PROVIDER_TIMEOUT_MS)
-}
-
-fn insert(c: &mut Client, seen: &mut Seen, docs: &[(i32, &str)]) {
-    let documents =
-        docs.iter().map(|(id, t)| Document::new().with("_id", *id).with("body", *t)).collect();
-    let r = c.run(DB, Document::new().with("insert", "pets").with("documents", arr(documents)));
-    assert!(ok(&r), "{r:?}");
-    seen.reply("insert", &r);
-}
-
-/// What the node shows of itself: `currentOp`, the profiles, `getLog`, `getDiagnosticData`, `/metrics`, and the
-/// providers it keeps.
-fn look(c: &mut Client, node: &teseladb_server::node::Node, seen: &mut Seen, when: &str) {
-    let all = Document::new().with("currentOp", 1).with("$all", true);
-    let r = c.run(ADMIN, all);
-    seen.reply(&format!("currentOp {when}"), &r);
-    for db in [DB, ADMIN] {
-        let r = c.run(db, Document::new().with("find", "system.profile").with("batchSize", 10_000));
-        seen.reply(&format!("system.profile of {db} {when}"), &r);
+/// What shows the inside of the node: the activity, the settings, the statistics, the metrics and its providers.
+fn look(c: &mut Client, admin: &Admin, seen: &mut Seen, when: &str) {
+    for view in ["pg_stat_activity", "pg_settings", "pg_stat_user_tables", "pg_indexes"] {
+        let told = c.query(&format!("select * from {view}"));
+        assert_eq!(rel_client::state(&told), None, "{view}");
+        seen.told(&format!("{view} {when}"), &told);
     }
-    let r = c.run(ADMIN, Document::new().with("getLog", "global"));
-    seen.reply(&format!("getLog {when}"), &r);
-    let r = c.run(ADMIN, Document::new().with("getDiagnosticData", 1));
-    seen.reply(&format!("getDiagnosticData {when}"), &r);
-    let r = c.run(ADMIN, Document::new().with(GET_EMBEDDING_PROVIDER, 1).with("name", "remote"));
-    assert!(ok(&r), "{r:?}");
-    seen.reply(&format!("getEmbeddingProvider {when}"), &r);
-    let at = node.admin_addr().expect("an administration port").to_string();
-    let (code, body) = request(&at, Method::Get, "/metrics", b"").expect("/metrics");
-    assert_eq!(code, 200);
-    seen.0.push((format!("/metrics {when}"), body));
-}
-
-fn search_indexes(c: &mut Client, seen: &mut Seen, when: &str) {
-    let stage = Document::new().with("$listSearchIndexes", Document::new());
-    let r = c.run(
-        DB,
-        Document::new()
-            .with("aggregate", "pets")
-            .with("pipeline", arr(vec![stage]))
-            .with("cursor", Document::new()),
-    );
-    seen.reply(&format!("$listSearchIndexes {when}"), &r);
+    let r = admin.get(&provider_path());
+    assert!(ok(&r), "the provider {when}");
+    seen.reply(&format!("the provider {when}"), &r);
+    seen.text(&format!("/metrics {when}"), admin.metrics());
 }
 
 #[test]
@@ -193,7 +163,7 @@ fn no_key_of_a_provider_leaves_the_node_by_any_path() {
         path: Some(audit_path.clone()),
         ..AuditOpts::default()
     };
-    let audit = AuditLog::open(&opts).unwrap().unwrap();
+    let audit = AuditLog::open(&opts).unwrap();
     let first = (key("indexing", 0), key("query", 0));
     let second = (key("indexing", 1), key("query", 1));
     let all_keys = [first.0.clone(), first.1.clone(), second.0.clone(), second.1.clone()];
@@ -202,101 +172,70 @@ fn no_key_of_a_provider_leaves_the_node_by_any_path() {
     let control: Control = Arc::new(Mutex::new(Mode::Answer));
     let keys: Keys = Arc::new(Mutex::new(first.clone()));
     let (port, asked) = keyed_provider(server, control.clone(), keys.clone());
-    let loopback = ["127.0.0.0/8", "::1/128"]
-        .iter()
-        .filter_map(|n| teseladb_server::embed_outbound::Network::parse(n))
-        .collect();
-    teseladb_server::embed_provider::trust_for_tests(
-        teseladb_tls::Trust::anchors(vec![ca]),
-        loopback,
-    );
+    trust(ca);
     let node = start_shaped(move |mut cfg| {
-        if let Some(client) = cfg.client.as_mut() {
-            client.audit = Some(audit);
-        }
+        cfg.service.audit = audit;
         cfg
     });
-    assert!(node.wait_sql_ready(READY));
-    let mut c = Client::new(&node);
-
-    // The profiler at level 2 and every command a slow one, before the provider's command.
-    for db in [DB, ADMIN] {
-        let r = c.run(db, Document::new().with("profile", 2).with("slowms", 0));
-        assert!(ok(&r), "{r:?}");
-    }
-    let r = c.run(ADMIN, set_with(port, &first));
-    assert!(ok(&r), "{r:?}");
-    seen.reply("setEmbeddingProvider", &r);
+    let at = node.rel_addrs()[0];
+    let admin = Admin::of(node.admin_addr());
+    let mut c = Client::new(at);
+    // Every statement is a slow one.
+    c.values("set log_min_duration_statement = 0");
+    let r = admin.post(&provider_path(), &configuration(port, &first, &[RERANK_MODEL]));
+    assert!(ok(&r), "the provider is taken");
+    seen.reply("the provider taken", &r);
     // A configuration the node refuses, with its keys: the error does not repeat them.
-    let wrong = set_with(port, &first).with("endpoint", format!("http://localhost:{port}/api"));
-    let r = c.run(ADMIN, wrong);
-    assert!(!ok(&r), "{r:?}");
-    seen.reply("setEmbeddingProvider refused", &r);
+    let mut wrong = configuration(port, &first, &[]);
+    wrong.insert("endpoint", format!("http://localhost:{port}/api"));
+    let r = admin.post(&provider_path(), &wrong);
+    assert!(!ok(&r), "the provider is refused");
+    seen.reply("the provider refused", &r);
 
-    // The index build, inserts and an update.
-    let r = c.run(DB, Document::new().with("create", "pets"));
-    assert!(ok(&r), "{r:?}");
-    create_index(&mut c, "pets", "ae", chunked_definition(64));
-    until("the index ready", || search(&mut c, "cat"));
-    insert(&mut c, &mut seen, &[(1, "cat"), (2, "dog dog"), (3, "car")]);
-    let update = Document::new()
-        .with("q", Document::new().with("_id", 3))
-        .with("u", Document::new().with("$set", Document::new().with("body", "car car")));
-    let r = c.run(DB, Document::new().with("update", "pets").with("updates", arr(vec![update])));
-    assert!(ok(&r), "{r:?}");
-    seen.reply("update", &r);
-    let r = until("the documents searched", || {
-        let r = c.run(DB, search_command(("pets", "ae"), "cat", Some(60_000)));
-        (ok(&r) && ids_of(&r).len() == 3).then_some(r)
-    });
-    seen.reply("$vectorSearch", &r);
-
-    // `embed()` of a constant and over a column.
-    for sql in [
-        format!("SELECT embed('{MODEL}', 'cat dog') AS v"),
-        format!("SELECT _id, embed('{MODEL}', body) AS v FROM pets"),
+    // The index, the writes and the uses of the models.
+    for text in [
+        "create extension tesela_search".to_owned(),
+        "create table pets (id int primary key, body text)".to_owned(),
+        "insert into pets values (1, 'cat')".to_owned(),
+        format!("create index on pets using tesela_search (body) with (model = '{MODEL}')"),
+        "insert into pets values (2, 'dog dog'), (3, 'car')".to_owned(),
+        "update pets set body = 'car car' where id = 3".to_owned(),
+        "select id from pets where body @@@ tesela_semantic('cat', 3)".to_owned(),
+        format!("select id, tesela_embed('{MODEL}', body) from pets"),
+        format!("select tesela_rerank('{RERANK_MODEL}', 'cat', body) from pets"),
     ] {
-        let r = c.run(DB, Document::new().with("sql", sql).with("maxTimeMS", 60_000));
-        assert!(ok(&r), "{r:?}");
-        seen.reply("embed()", &r);
+        let told = c.query(&text);
+        assert_eq!(rel_client::state(&told), None, "{text}");
+        seen.told(&text, &told);
     }
 
-    // The provider holds the documents: a search waits for the index, and `currentOp` shows it waiting.
+    // The provider holds a text: the activity shows the statement that waits.
     set_mode(&control, Mode::Hold);
-    insert(&mut c, &mut seen, &[(4, "cat cat")]);
-    let mut waiting = Client::new(&node);
-    waiting.send(DB, search_command(("pets", "ae"), "cat", Some(60_000)));
+    let mut waiting = Client::new(at);
+    waiting.send("insert into pets values (4, 'cat cat')");
     std::thread::sleep(Duration::from_millis(500));
-    look(&mut c, &node, &mut seen, "while the provider holds");
-    let r = c.run(DB, search_command(("pets", "ae"), "cat", Some(300)));
-    seen.reply("search past maxTimeMS", &r);
+    look(&mut c, &admin, &mut seen, "while the provider holds");
     set_mode(&control, Mode::Answer);
-    let r = waiting.receive();
-    seen.reply("the search that waited", &r);
+    let told = waiting.answer();
+    assert_eq!(rel_client::state(&told), None, "the statement that waited");
+    seen.told("the statement that waited", &told);
 
-    // A provider that fails: the index's error and the search's.
+    // A provider that fails, whose error the statement gives.
     set_mode(&control, Mode::Fail { status: 503, message: "the provider is down".to_owned() });
-    insert(&mut c, &mut seen, &[(5, "dog")]);
-    std::thread::sleep(Duration::from_secs(2));
-    search_indexes(&mut c, &mut seen, "with the provider down");
-    let r = c.run(DB, search_command(("pets", "ae"), "dog", Some(300)));
-    seen.reply("search with the provider down", &r);
+    let told = c.query("insert into pets values (5, 'dog')");
+    assert!(rel_client::state(&told).is_some(), "the statement fails with its provider");
+    seen.told("the statement with the provider down", &told);
     set_mode(&control, Mode::Answer);
-    until("the document after the failure", || {
-        search(&mut c, "dog").filter(|ids| ids.contains(&5))
-    });
 
     // The keys rotate: the next requests carry the new ones.
     *keys.lock().unwrap() = second.clone();
-    let r = c.run(ADMIN, set_with(port, &second));
-    assert!(ok(&r), "{r:?}");
-    seen.reply("setEmbeddingProvider rotated", &r);
-    insert(&mut c, &mut seen, &[(6, "cat dog car")]);
-    until("the document after the rotation", || {
-        search(&mut c, "car").filter(|ids| ids.contains(&6))
-    });
-    search_indexes(&mut c, &mut seen, "after the rotation");
-    look(&mut c, &node, &mut seen, "after the rotation");
+    let r = admin.post(&provider_path(), &configuration(port, &second, &[RERANK_MODEL]));
+    assert!(ok(&r), "the keys rotate");
+    seen.reply("the provider rotated", &r);
+    let told = c.query("insert into pets values (6, 'cat dog car')");
+    assert_eq!(rel_client::state(&told), None, "a row with the new keys");
+    seen.told("a row with the new keys", &told);
+    look(&mut c, &admin, &mut seen, "after the rotation");
 
     drain_log(&lines);
     node.stop();
@@ -310,5 +249,4 @@ fn no_key_of_a_provider_leaves_the_node_by_any_path() {
     seen.0.push(("the audit file".to_owned(), audit));
     seen.text("what the provider kept", format!("{:?}", asked.lock().unwrap()));
     seen.check(&all_keys);
-    let _ = std::fs::remove_dir_all(&dir.0);
 }

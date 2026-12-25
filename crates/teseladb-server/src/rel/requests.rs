@@ -14,17 +14,20 @@ use teseladb::engine::core::coroutine::make_coroutine;
 use teseladb::engine::core::future::{ExceptionPtr, Future};
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
 use teseladb::engine::core::smp::Smp;
-use teseladb_bson::Document;
 use teseladb_io::engine::wait;
 use teseladb_names::rel::PRODUCT_LOWER;
-use teseladb_rel_core::{Severity, SqlError, states};
+use teseladb_rel_core::{Session, SqlError, states};
 use teseladb_rel_session::ask::{self, Asker, Statement};
+use teseladb_rel_session::limits::Door;
 use teseladb_rel_session::node::Encryption;
-use teseladb_rest::statement::{Ask, Column, Order, Shape, Wrong, killed, no_cursor};
-use teseladb_session::cursor::cursor_id;
+use teseladb_rel_session::start::Proof;
+use teseladb_rest::cursors::cursor_id;
+use teseladb_rest::error::{AUTHENTICATION_FAILED, CommandError, INTERNAL_ERROR};
+use teseladb_rest::statement::{Ask, Batch, Column, Row, Wrong, no_cursor};
+use teseladb_sqlwire::rel::auth::CertNames;
 use teseladb_sqlwire::rel::cancel::CancelKey;
-use teseladb_wire::error::{AUTHENTICATION_FAILED, CommandError, INTERNAL_ERROR};
 
+use super::audit::Trail;
 use super::cluster::NodeCluster;
 use super::conn::{Conn, Place};
 use super::listener::Counted;
@@ -34,7 +37,7 @@ use super::{now, outside, random};
 use crate::log::{Level, defer_failure};
 use crate::sql_thread;
 
-/// How long a cursor waits for somebody to read it.
+/// The longest a cursor waits for somebody to read it.
 const IDLE: Duration = Duration::from_secs(600);
 /// The most bytes of values a batch has, unless one row has more.
 const BYTES: usize = 8 << 20;
@@ -50,6 +53,12 @@ pub struct Who {
     pub peer: Option<SocketAddr>,
     /// Whether its connection is encrypted.
     pub encrypted: bool,
+    /// The names of its certificate, if it gave a good one.
+    pub certificate: Option<CertNames>,
+    /// That it is that role.
+    pub proof: Option<Proof>,
+    /// By which door it comes.
+    pub door: Door,
 }
 
 /// A statement that has rows left, with its session.
@@ -57,18 +66,34 @@ struct Open {
     conn: Rc<Conn>,
     number: u64,
     rows: Statement,
-    shape: Shape,
+    columns: Vec<Column>,
     who: Option<String>,
+    database: String,
     used: Instant,
+    /// How long it waits for somebody to read it.
+    idle: Duration,
     _counted: Counted,
+}
+
+/// A cursor that somebody reads.
+struct Read {
+    who: Option<String>,
+    database: String,
+    conn: Rc<Conn>,
+}
+
+/// How long a cursor waits for somebody to read it: no longer than its session waits for a client in a transaction.
+fn idle(s: &mut Session) -> Duration {
+    let limit = ask::idle_limit(s).and_then(|micros| u64::try_from(micros).ok());
+    limit.map_or(IDLE, |micros| IDLE.min(Duration::from_micros(micros)))
 }
 
 /// The cursors of a shard.
 #[derive(Default)]
 pub(super) struct Cursors {
     idle: RefCell<BTreeMap<i64, Open>>,
-    /// Those that somebody reads now, with whose they are.
-    read: RefCell<BTreeMap<i64, (Option<String>, Rc<Conn>)>>,
+    /// Those that somebody reads now.
+    read: RefCell<BTreeMap<i64, Read>>,
 }
 
 impl Cursors {
@@ -77,7 +102,7 @@ impl Cursors {
         let mut cursors = self.idle.borrow_mut();
         let ended: Vec<i64> = cursors
             .iter()
-            .filter(|(_, of)| all || of.used.elapsed() > IDLE)
+            .filter(|(_, of)| all || of.used.elapsed() > of.idle)
             .map(|(id, _)| *id)
             .collect();
         for of in ended.iter().filter_map(|id| cursors.remove(id)) {
@@ -91,7 +116,7 @@ impl Cursors {
     }
 }
 
-fn error(e: &SqlError) -> CommandError {
+pub(super) fn error(e: &SqlError) -> CommandError {
     let state = String::from_utf8_lossy(&e.code.0);
     CommandError::from(Wrong {
         state: &state,
@@ -102,12 +127,12 @@ fn error(e: &SqlError) -> CommandError {
     })
 }
 
-/// The answer to somebody who proved who it is and whose role or database does not let it in. Only the log says why.
-fn refused(e: &SqlError) -> CommandError {
-    if !e.code.matches(states::INVALID_AUTHORIZATION_SPECIFICATION) {
+/// The answer to somebody whom its database does not let in once it proved who it is. Without a proof only the log says why. Only the log says why.
+fn refused(e: &SqlError, is_proved: bool) -> CommandError {
+    outside::log(e);
+    if is_proved || !e.code.matches(states::INVALID_AUTHORIZATION_SPECIFICATION) {
         return error(e);
     }
-    outside::log(e);
     CommandError::new(AUTHENTICATION_FAILED, "Authentication failed.")
 }
 
@@ -115,10 +140,8 @@ fn broken(e: impl std::fmt::Display) -> CommandError {
     CommandError::new(INTERNAL_ERROR, format!("the session of the statement ended: {e}"))
 }
 
-type Answered = Result<Document, CommandError>;
-
 /// Runs something in a shard of the node and waits for its answer.
-fn at<T: Send + 'static>(
+pub(super) fn at<T: Send + 'static>(
     shard: u32,
     act: impl FnOnce(Rc<Side>) -> Future<Result<T, CommandError>> + Send + 'static,
 ) -> Result<T, CommandError> {
@@ -135,91 +158,73 @@ fn shard_of(id: i64) -> Option<u32> {
     (id != 0 && shard < Smp::count()).then_some(shard)
 }
 
-/// Whether a password is that of a role that can start a session. It is of nobody in a node without a port of SQL.
+/// Runs a statement in a session of its own. It stops when `given_up` turns true.
 ///
 /// # Errors
 ///
-/// The node takes no session now.
-pub fn proves(role: &str, password: &str) -> Result<bool, CommandError> {
-    if here().is_none() {
-        return Ok(false);
-    }
-    let shard = wait::this_shard().unwrap_or_default();
-    let (role, password) = (role.to_owned(), password.to_owned());
-    at(shard, move |side| {
-        make_coroutine(async move {
-            if let Some(e) = side.node.refusal() {
-                return Ok(Err(error(&e)));
-            }
-            let run = move || {
-                let (_, mut s) = side.session()?;
-                let good = ask::proves(&mut s, &role, &password)?;
-                if !good {
-                    let text = format!("password authentication failed for user \"{role}\"");
-                    outside::log(&SqlError::message(Severity::Log, states::INVALID_PASSWORD, text));
-                }
-                Ok(good)
-            };
-            let proved = sql_thread::run(crate::sql::group::known(), run).await?;
-            Ok(proved.map_err(|e: SqlError| {
-                outside::log(&e);
-                error(&e)
-            }))
-        })
-    })
-}
-
-/// Answers a command about a statement; `None` for any other. It runs in an engine thread. The statement stops when
-/// `given_up` turns true.
-pub fn answer(
+/// The one of the statement, or the node takes no session now.
+pub fn run(
     who: &Who,
     database: &str,
-    command: &Document,
+    ask: Ask,
     given_up: &Arc<AtomicBool>,
-) -> Option<Document> {
-    let done = match Order::read(command) {
-        Ok(None) => return None,
-        Ok(Some(order)) => obey(who, database, order, given_up),
-        Err(e) => Err(e),
-    };
-    Some(done.unwrap_or_else(|e| e.to_document()))
+) -> Result<Batch, CommandError> {
+    let shard = wait::this_shard().unwrap_or_default();
+    let (who, database, given_up) = (who.clone(), database.to_owned(), given_up.clone());
+    at(shard, move |side| make_coroutine(begin(side, who, database, ask, given_up)))
 }
 
-fn obey(who: &Who, database: &str, order: Order, given_up: &Arc<AtomicBool>) -> Answered {
-    match order {
-        Order::Run(ask) => {
-            let shard = wait::this_shard().unwrap_or_default();
-            let (who, database, given_up) = (who.clone(), database.to_owned(), given_up.clone());
-            at(shard, move |side| make_coroutine(begin(side, who, database, ask, given_up)))
-        }
-        Order::More(id, batch) => {
-            let shard = shard_of(id).ok_or_else(|| no_cursor(id))?;
-            let (role, given_up) = (who.role.clone(), given_up.clone());
-            at(shard, move |side| make_coroutine(more(side, role, id, batch, given_up)))
-        }
-        Order::Kill(ids) => {
-            let (mut gone, mut missing) = (Vec::new(), Vec::new());
-            for id in ids {
-                let role = who.role.clone();
-                let was_there = match shard_of(id) {
-                    Some(shard) => at(shard, move |side| make_coroutine(kill(side, role, id)))?,
-                    None => false,
-                };
-                if was_there { &mut gone } else { &mut missing }.push(id);
-            }
-            Ok(killed(&gone, &missing))
-        }
-    }
+/// The next rows of a cursor of this node, `rows` at most. Its statement stops when `given_up` turns true.
+///
+/// # Errors
+///
+/// The one of the statement, or this role has no such cursor.
+pub fn next(
+    who: &Who,
+    id: i64,
+    rows: usize,
+    given_up: &Arc<AtomicBool>,
+) -> Result<Batch, CommandError> {
+    let shard = shard_of(id).ok_or_else(|| no_cursor(id))?;
+    let (whose, given_up) = ((who.role.clone(), who.door), given_up.clone());
+    at(shard, move |side| make_coroutine(more(side, whose, id, rows, given_up)))
 }
 
-/// Whether a cursor is there.
-pub fn has_cursor(id: i64) -> bool {
+/// Ends a cursor of this node.
+///
+/// # Errors
+///
+/// This role has no such cursor.
+pub fn kill(who: &Who, id: i64) -> Result<(), CommandError> {
+    let shard = shard_of(id).ok_or_else(|| no_cursor(id))?;
+    let role = who.role.clone();
+    let was_there = at(shard, move |side| make_coroutine(end(side, role, id)))?;
+    was_there.then_some(()).ok_or_else(|| no_cursor(id))
+}
+
+/// The database where a cursor of this node was opened.
+pub(super) fn database_of(id: i64) -> Option<String> {
     let look = move |side: Rc<Side>| {
-        let is_there = side.cursors.idle.borrow().contains_key(&id)
-            || side.cursors.read.borrow().contains_key(&id);
-        make_coroutine(async move { Ok(Ok(is_there)) })
+        let idle = side.cursors.idle.borrow().get(&id).map(|of| of.database.clone());
+        let found =
+            idle.or_else(|| side.cursors.read.borrow().get(&id).map(|of| of.database.clone()));
+        make_coroutine(async move { Ok(Ok(found)) })
     };
-    shard_of(id).is_some_and(|shard| at(shard, look).unwrap_or(false))
+    at(shard_of(id)?, look).ok().flatten()
+}
+
+/// Who asks for a statement, as a role in a database.
+pub(super) fn asker(who: &Who, role: &str, database: String) -> Asker {
+    Asker {
+        user: role.to_owned(),
+        database,
+        settings: Vec::new(),
+        address: who.peer.map(|p| (p.ip(), p.port())),
+        encrypted: who.encrypted,
+        certificate: who.certificate.clone(),
+        proof: who.proof.clone(),
+        door: Some(who.door),
+    }
 }
 
 type Done<T> = Result<Result<T, CommandError>, ExceptionPtr>;
@@ -231,7 +236,7 @@ async fn begin(
     database: String,
     ask: Ask,
     given_up: Arc<AtomicBool>,
-) -> Done<Document> {
+) -> Done<Batch> {
     if let Some(e) = side.node.refusal() {
         return Ok(Err(error(&e)));
     }
@@ -240,6 +245,7 @@ async fn begin(
     let conn = Conn::asker(&side);
     conn.answers(given_up);
     let key = side.enter(&conn, PROTOCOL);
+    let named = database.clone();
     let (number, role) = {
         let mut sessions = side.node.sessions();
         let encryption = who.encrypted.then(Encryption::default);
@@ -252,24 +258,34 @@ async fn begin(
         Ok(_place) => {
             let conn = conn.clone();
             let run = move || start(&conn, (key, number), who, database, ask);
-            sql_thread::run(crate::sql::group::known(), run).await
+            sql_thread::run(crate::sql_group::known(), run).await
         }
         Err(e) => Err(e),
     };
     match started {
-        Ok(Ok((batch, rows, mut shape))) => {
+        Ok(Ok((batch, rows, columns, idle))) => {
             // Nobody would read the cursor of a request that was given up.
             let id = if rows.is_over() || conn.is_gone() { 0 } else { new_cursor(&side) };
-            let answer = shape.first(&batch, id);
-            if id == 0 || answer.is_err() {
+            let batch = Batch { columns: columns.clone(), rows: batch, cursor: id };
+            if id == 0 {
                 conn.close(number).await?;
             } else {
                 conn.answered();
                 let used = Instant::now();
-                let open = Open { conn, number, rows, shape, who: role, used, _counted: counted };
+                let open = Open {
+                    conn,
+                    number,
+                    rows,
+                    columns,
+                    who: role,
+                    database: named,
+                    used,
+                    idle,
+                    _counted: counted,
+                };
                 side.cursors.idle.borrow_mut().insert(id, open);
             }
-            Ok(answer)
+            Ok(Ok(batch))
         }
         Ok(Err(e)) => {
             conn.close(number).await?;
@@ -295,7 +311,7 @@ fn new_cursor(side: &Side) -> i64 {
     }
 }
 
-type Started = Result<(Vec<ask::Values>, Statement, Shape), CommandError>;
+type Started = Result<(Vec<Row>, Statement, Vec<Column>, Duration), CommandError>;
 
 fn start(
     conn: &Rc<Conn>,
@@ -314,30 +330,32 @@ fn start(
     if ask.read_only {
         settings.push(("default_transaction_read_only".to_owned(), "on".to_owned()));
     }
-    let asker = Asker {
-        user: who.role.unwrap_or_else(|| PRODUCT_LOWER.to_owned()),
-        database,
-        settings,
-        address: who.peer.map(|p| (p.ip(), p.port())),
-        encrypted: who.encrypted,
-    };
-    let site = NodeSite { side: conn.side.clone(), conn: conn.clone() };
+    let role = who.role.as_deref().unwrap_or(PRODUCT_LOWER);
+    let asker = Asker { settings, ..asker(&who, role, database) };
+    let site = NodeSite { side: conn.side.clone(), conn: conn.clone(), resource: None };
+    let (user, name) = (asker.user.clone(), asker.database.clone());
+    let log = conn.side.node.handle.audit.as_ref();
+    let trail = Trail::new(log, (&user, &name), (None, who.peer), random());
+    let trail = trail.map(|trail| Rc::new(trail.known()));
     let sent = || conn.kept();
     let went = conn.hold(|s| {
-        ask::enter(s, &sent, &site, key, asker).map_err(|e| refused(&e))?;
+        let is_proved = asker.proof.is_some();
+        let entered = ask::enter(s, &sent, &site, key, asker);
+        let superuser = entered.map_err(|e| refused(&e, is_proved))?;
+        conn.entered(s, superuser, trail);
         let values: Vec<Option<&str>> = ask.values.iter().map(Option::as_deref).collect();
         let ran = Statement::run(s, &sent, &ask.text, &values, ask.batch);
         let read = ran.and_then(|mut rows| Ok((rows.next(s, &sent, ask.batch, BYTES)?, rows)));
-        read.map_err(|e| error(&e))
+        read.map(|(batch, rows)| (batch, rows, idle(s))).map_err(|e| error(&e))
     });
-    let (batch, rows) = went.ok_or_else(|| broken("it is not there"))??;
+    let (batch, rows, idle) = went.ok_or_else(|| broken("it is not there"))??;
     let column = |c: &ask::Column| Column {
         name: c.name.clone(),
         kind: c.kind.0,
         type_name: c.type_name.clone(),
     };
-    let shape = Shape::new(rows.columns.iter().map(column).collect(), ask.arrow);
-    Ok((batch, rows, shape))
+    let columns = rows.columns.iter().map(column).collect();
+    Ok((batch, rows, columns, idle))
 }
 
 /// Takes a cursor from its shard if it is of who asks: nobody else reads it meanwhile.
@@ -351,15 +369,16 @@ fn take(side: &Side, role: &Option<String>, id: i64) -> Option<Open> {
 
 async fn more(
     side: Rc<Side>,
-    role: Option<String>,
+    (role, door): (Option<String>, Door),
     id: i64,
     batch: usize,
     given_up: Arc<AtomicBool>,
-) -> Done<Document> {
+) -> Done<Batch> {
     let Some(mut open) = take(&side, &role, id) else { return Ok(Err(no_cursor(id))) };
     let (conn, number) = (open.conn.clone(), open.number);
     conn.answers(given_up);
-    side.cursors.read.borrow_mut().insert(id, (role, conn.clone()));
+    let read = Read { who: role, database: open.database.clone(), conn: conn.clone() };
+    side.cursors.read.borrow_mut().insert(id, read);
     // Its transaction is in course: others may wait for it.
     let place = match Place::take(&side, true).await {
         Ok(place) => place,
@@ -369,11 +388,15 @@ async fn more(
             return Err(e);
         }
     };
-    let ran = sql_thread::run(crate::sql::group::known(), move || {
+    let ran = sql_thread::run(crate::sql_group::known(), move || {
         let conn = open.conn.clone();
         let sent = || conn.kept();
         let rows = &mut open.rows;
-        let read = conn.hold(|s| rows.next(s, &sent, batch, BYTES));
+        let read = conn.hold(|s| {
+            ask::goes_on(s, door)?;
+            let read = rows.next(s, &sent, batch, BYTES)?;
+            Ok((read, idle(s)))
+        });
         (open, read)
     });
     let ran = ran.await;
@@ -387,14 +410,17 @@ async fn more(
         }
     };
     let rows = match read {
-        Some(Ok(rows)) => Ok(rows),
+        Some(Ok((rows, idle))) => {
+            open.idle = idle;
+            Ok(rows)
+        }
         Some(Err(e)) => Err(error(&e)),
         None => Err(no_cursor(id)),
     };
     let goes_on = rows.is_ok() && !open.rows.is_over() && !open.conn.is_gone();
     let next = if goes_on { id } else { 0 };
-    let answer = rows.and_then(|rows| open.shape.next(&rows, next));
-    if next == 0 || answer.is_err() {
+    let answer = rows.map(|rows| Batch { columns: open.columns.clone(), rows, cursor: next });
+    if next == 0 {
         open.conn.close(open.number).await?;
     } else {
         open.conn.answered();
@@ -404,13 +430,13 @@ async fn more(
     Ok(answer)
 }
 
-async fn kill(side: Rc<Side>, role: Option<String>, id: i64) -> Done<bool> {
-    if let Some((whose, conn)) = side.cursors.read.borrow().get(&id) {
+async fn end(side: Rc<Side>, role: Option<String>, id: i64) -> Done<bool> {
+    if let Some(read) = side.cursors.read.borrow().get(&id) {
         // Whoever reads it finds its statement stopped, and ends it.
-        if *whose == role {
-            conn.leave();
+        if read.who == role {
+            read.conn.leave();
         }
-        return Ok(Ok(*whose == role));
+        return Ok(Ok(read.who == role));
     }
     let Some(open) = take(&side, &role, id) else { return Ok(Ok(false)) };
     open.conn.close(open.number).await?;

@@ -36,7 +36,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("teseladb.memoryLimit", Kind::Option("memory-limit")),
     ("teseladb.directIo", Kind::Option("direct-io")),
     ("teseladb.idlePollUs", Kind::Option(crate::cli::IDLE_POLL_US)),
-    ("teseladb.netXdp", Kind::Option(crate::cli::NET_XDP)),
+    ("teseladb.netXdp", Kind::Option("net-xdp")),
     (teseladb_names::CONFIG_BLOCK_COMPRESSOR, Kind::Option(crate::cli::BLOCK_COMPRESSOR)),
     ("teseladb.cpuList", Kind::Option("cpu-list")),
     ("teseladb.peerListen", Kind::Option("peer-listen")),
@@ -47,10 +47,8 @@ const KEYS: &[(&str, Kind)] = &[
     ("teseladb.sql.port", Kind::Option(crate::cli::SQL_PORT)),
     ("teseladb.sql.hbaFile", Kind::Option(crate::cli::SQL_HBA_FILE)),
     ("teseladb.sql.passwordFile", Kind::Option(crate::cli::SQL_PASSWORD_FILE)),
-    ("teseladb.bi.port", Kind::Option(crate::cli::BI_PORT)),
     ("teseladb.sql.stackSize", Kind::Option(crate::cli::SQL_STACK_SIZE.name)),
     ("teseladb.sql.bind", Kind::Option(crate::cli::SQL_BIND)),
-    ("teseladb.flight.port", Kind::Option(crate::cli::FLIGHT_PORT)),
     ("teseladb.join", Kind::List("join")),
     ("teseladb.nonVoting", Kind::Option(crate::cli::NON_VOTING)),
     ("teseladb.waitForRestore", Kind::Option(crate::cli::WAIT_FOR_RESTORE)),
@@ -60,12 +58,8 @@ const KEYS: &[(&str, Kind)] = &[
     ("teseladb.insecureAllowRemote", Kind::Option("insecure-allow-remote")),
     ("teseladb.archive.url", Kind::Option(crate::cli::ARCHIVE_URL)),
     ("teseladb.logFormat", Kind::Option("log-format")),
-    ("teseladb.embed.queryCacheBytes", Kind::Option(crate::cli::EMBED_QUERY_CACHE_BYTES)),
     ("teseladb.embed.stepTokens", Kind::Option(crate::cli::EMBED_STEP_TOKENS)),
-    ("teseladb.embed.jobMemoryBytes", Kind::Option(crate::cli::EMBED_JOB_MEMORY_BYTES)),
     ("teseladb.embed.modelMemoryBytes", Kind::Option(crate::cli::EMBED_MODEL_MEMORY_BYTES)),
-    ("teseladb.embed.queueBytes", Kind::Option(crate::cli::EMBED_QUEUE_BYTES)),
-    ("teseladb.embed.providerFailAfter", Kind::Option(crate::cli::EMBED_PROVIDER_FAIL_AFTER)),
     (
         "teseladb.embed.providerAllowedNetworks",
         Kind::List(crate::cli::EMBED_PROVIDER_ALLOWED_NETWORKS),
@@ -75,7 +69,6 @@ const KEYS: &[(&str, Kind)] = &[
     ("teseladb.inference.cpuQuota", Kind::Option(crate::cli::INFERENCE_CPU_QUOTA)),
     ("teseladb.inference.memoryBytes", Kind::Option(crate::cli::INFERENCE_MEMORY_BYTES)),
     ("teseladb.inference.jobThreads", Kind::Option(crate::cli::INFERENCE_JOB_THREADS)),
-    ("setParameter.enableTestCommands", Kind::Parameter("enableTestCommands")),
     ("net.tls.mode", Kind::Option(crate::cli::TLS_MODE)),
     ("net.tls.certificateKeyFile", Kind::Option(crate::cli::TLS_CERTIFICATE_KEY_FILE)),
     ("net.tls.publicCertificateKeyFile", Kind::Option(crate::cli::TLS_PUBLIC_CERTIFICATE_KEY_FILE)),
@@ -132,29 +125,21 @@ const KEYS: &[(&str, Kind)] = &[
     ("security.ldap.userToDNMapping", Kind::Option(crate::cli::LDAP_USER_TO_DN_MAPPING)),
     ("security.ldap.timeoutMS", Kind::Option(crate::cli::LDAP_TIMEOUT_MS)),
     ("security.ldap.authz.queryTemplate", Kind::Option(crate::cli::LDAP_AUTHZ_QUERY_TEMPLATE)),
-    ("setParameter.awsSTSUrl", Kind::Parameter("awsSTSUrl")),
-    ("setParameter.oidcIdentityProviders", Kind::Parameter("oidcIdentityProviders")),
+    ("setParameter.ocspEnabled", Kind::Parameter(crate::cli::OCSP_ENABLED)),
+    ("setParameter.awsSTSUrl", Kind::Parameter(crate::cli::AWS_STS_URL)),
+    ("setParameter.oidcIdentityProviders", Kind::Parameter(crate::cli::OIDC_IDENTITY_PROVIDERS)),
     (
         "setParameter.ldapUserCacheInvalidationInterval",
-        Kind::Parameter("ldapUserCacheInvalidationInterval"),
-    ),
-    ("setParameter.authenticationMechanisms", Kind::Parameter("authenticationMechanisms")),
-    (
-        "setParameter.transactionLifetimeLimitSeconds",
-        Kind::Parameter("transactionLifetimeLimitSeconds"),
+        Kind::Parameter(crate::cli::LDAP_CACHE_INTERVAL),
     ),
     (
-        "setParameter.maxConcurrentMultiDocumentTransactions",
-        Kind::Parameter("maxConcurrentMultiDocumentTransactions"),
+        "setParameter.authenticationMechanisms",
+        Kind::Parameter(crate::cli::AUTHENTICATION_MECHANISMS),
     ),
-    ("setParameter.sqlEnabled", Kind::Parameter("sqlEnabled")),
-    ("setParameter.sqlMaxConcurrentStatements", Kind::Parameter("sqlMaxConcurrentStatements")),
-    ("setParameter.sqlStatementMemoryLimitBytes", Kind::Parameter("sqlStatementMemoryLimitBytes")),
-    ("setParameter.sqlBatchRows", Kind::Parameter("sqlBatchRows")),
-    ("setParameter.sqlExchangeCreditBytes", Kind::Parameter("sqlExchangeCreditBytes")),
-    ("setParameter.sqlStepBudgetMicros", Kind::Parameter("sqlStepBudgetMicros")),
-    ("setParameter.sqlShares", Kind::Parameter("sqlShares")),
-    ("setParameter.sqlSchemaSampleSize", Kind::Parameter("sqlSchemaSampleSize")),
+    (
+        "setParameter.auditAuthorizationSuccess",
+        Kind::Parameter(crate::cli::AUDIT_AUTHORIZATION_SUCCESS),
+    ),
 ];
 
 /// Most verbose level of `systemLog.verbosity`, as in the reference server.
@@ -236,4 +221,23 @@ pub fn yaml_args(text: &[u8]) -> Result<Vec<String>, String> {
         return Err("`systemLog.destination: file` needs `systemLog.path`".into());
     }
     Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_file_has_the_parameters_of_the_command_line() {
+        let mut found: Vec<&str> = Vec::new();
+        for (key, kind) in KEYS {
+            let Kind::Parameter(name) = kind else { continue };
+            assert_eq!(*key, format!("setParameter.{name}"));
+            found.push(name);
+        }
+        let mut known = crate::cli::PARAMETERS;
+        known.sort_unstable();
+        found.sort_unstable();
+        assert_eq!(found, known);
+    }
 }

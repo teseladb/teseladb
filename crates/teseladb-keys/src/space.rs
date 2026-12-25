@@ -115,6 +115,8 @@ pub fn derived_index_interval(index: u64) -> (Vec<u8>, Vec<u8>) {
 /// models (026 FR-014, FR-018), the first of the system space: a backup's interval reaches it and
 /// no other system table.
 pub const EMBEDDING_WEIGHTS: u32 = 0;
+/// The system table of the loads of models in progress, which no backup copies: a cluster that takes one has none.
+pub const EMBEDDING_LOADS: u32 = 1;
 
 /// The index number of a collection's documents.
 pub const DOCUMENTS: u32 = 0;

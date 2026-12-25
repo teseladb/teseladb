@@ -1,8 +1,6 @@
 //! Non-voting nodes (025 FR-080, T195): a node started with `--non-voting` joins Group 0 as a
 //! learner, records its voting state before its start, and is never promoted; every node knows it
-//! as a permanent learner. In the replica set presentation it is a member with `votes: 0` and
-//! `priority: 0`, and a `replSetReconfig` that gives or takes those values to a node takes it out
-//! of Group 0's voters or lets it be promoted again.
+//! as a permanent learner.
 
 #[cfg(target_os = "linux")]
 mod common;
@@ -16,9 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use common::{Client, ok, until};
-#[cfg(target_os = "linux")]
-use teseladb_bson::{Document, Value};
+use common::{config, until};
 #[cfg(target_os = "linux")]
 use teseladb_server::logic::Group0View;
 #[cfg(target_os = "linux")]
@@ -37,10 +33,6 @@ fn main() {
                 a_non_voting_node_joins_as_a_learner_and_is_never_promoted,
             ),
             (
-                "a_reconfig_without_votes_takes_a_voter_out_and_one_with_a_vote_brings_it_back",
-                a_reconfig_without_votes_takes_a_voter_out_and_one_with_a_vote_brings_it_back,
-            ),
-            (
                 "writes_commit_with_the_non_voting_node_and_a_voter_down",
                 writes_commit_with_the_non_voting_node_and_a_voter_down,
             ),
@@ -50,20 +42,6 @@ fn main() {
             ("non_voting", |a| NodeConfig { non_voting: true, ..config(a.join.clone()) }),
         ],
     );
-}
-
-/// The clients' port on a free port the node announces as its host (`config.shards`), which the
-/// replica set presentation lists.
-#[cfg(target_os = "linux")]
-fn config(join: Vec<String>) -> NodeConfig {
-    use teseladb_server::client_listener::ClientConfig;
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    NodeConfig {
-        client: Some(ClientConfig { addrs: vec![addr], ..ClientConfig::new(Vec::new()) }),
-        native_addr: addr.to_string(),
-        ..common::config(join)
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -123,7 +101,7 @@ fn a_non_voting_node_joins_as_a_learner_and_is_never_promoted() {
     nodes.into_iter().for_each(|n| assert!(n.stop().success()));
 }
 
-/// The key of document `i` in the data range.
+/// The key of value `i` in the data range.
 #[cfg(target_os = "linux")]
 fn key(i: u32) -> Vec<u8> {
     [&teseladb_meta::bootstrap::DATA_START[..], format!("doc-{i:05}").as_bytes()].concat()
@@ -172,92 +150,6 @@ fn writes_commit_with_the_non_voting_node_and_a_voter_down() {
     for i in 1..20 {
         put(&up, i);
     }
-    nodes.into_iter().for_each(|n| assert!(n.stop().success()));
-}
-
-/// The `config.shards` host of node `n`: the address of its clients' port, which it announces.
-#[cfg(target_os = "linux")]
-fn host_of(c: &mut Client, n: &NodeProc) -> String {
-    let host = n.client_addrs()[0].to_string();
-    until(&format!("{host} in config.shards"), || {
-        let r = c.run("config", Document::new().with("find", "shards"));
-        let shards = common::batch(&r, "firstBatch");
-        shards
-            .iter()
-            .any(|d| match d {
-                Value::Document(d) => d.get("host") == Some(&Value::from(host.as_str())),
-                _ => false,
-            })
-            .then_some(())
-    });
-    host
-}
-
-#[cfg(target_os = "linux")]
-fn reconfig(c: &mut Client, version: i32, hosts: &[String], third_votes: i32) -> Document {
-    let members: Vec<Value> = hosts
-        .iter()
-        .enumerate()
-        .map(|(i, h)| {
-            let m = Document::new().with("_id", i as i32).with("host", h.as_str());
-            Value::Document(match i {
-                2 if third_votes == 0 => m.with("votes", 0).with("priority", 0),
-                _ => m,
-            })
-        })
-        .collect();
-    let conf = Document::new().with("_id", "rs0").with("version", version).with("members", members);
-    c.run("admin", Document::new().with("replSetReconfig", conf))
-}
-
-#[cfg(target_os = "linux")]
-fn member(r: &Document, i: usize, field: &str) -> Value {
-    let Some(Value::Document(conf)) = r.get("config") else { panic!("{r:?}") };
-    let Some(Value::Array(ms)) = conf.get("members") else { panic!("{r:?}") };
-    let Value::Document(m) = &ms[i] else { panic!("{r:?}") };
-    m.get(field).cloned().unwrap_or(Value::Null)
-}
-
-#[cfg(target_os = "linux")]
-fn a_reconfig_without_votes_takes_a_voter_out_and_one_with_a_vote_brings_it_back() {
-    let nodes = three_voters();
-    let mut c = Client::new(&nodes[0]);
-    // `config.shards` lists the nodes in the router presentation only.
-    let hosts: Vec<String> = nodes.iter().map(|n| host_of(&mut c, n)).collect();
-    let value = Document::new().with("mode", "replicaset").with("setName", "rs0");
-    let cmd = Document::new()
-        .with("setClusterParameter", Document::new().with("topologyPresentation", value));
-    let r = c.run("admin", cmd);
-    assert!(ok(&r), "{r:?}");
-    let third = nodes[2].node_id();
-    let version = until("the replica set presentation", || {
-        let r = c.run("admin", Document::new().with("replSetGetConfig", 1));
-        let Some(Value::Document(conf)) = r.get("config") else { return None };
-        match conf.get("version") {
-            Some(Value::Int32(v)) => Some(*v),
-            _ => None,
-        }
-    });
-
-    let r = reconfig(&mut c, version + 1, &hosts, 0);
-    assert!(ok(&r), "{r:?}");
-    until("the third node out of the voters", || {
-        let v = view(&nodes[0])?;
-        (v.non_voting == [third] && !v.voters.contains(&third) && v.learners.contains(&third))
-            .then_some(())
-    });
-    let r = c.run("admin", Document::new().with("replSetGetConfig", 1));
-    assert_eq!(member(&r, 2, "votes"), Value::Int32(0), "{r:?}");
-    assert_eq!(member(&r, 2, "priority"), Value::Int32(0), "{r:?}");
-
-    let r = reconfig(&mut c, version + 2, &hosts, 1);
-    assert!(ok(&r), "{r:?}");
-    until("the third node a voter again", || {
-        let v = view(&nodes[0])?;
-        (v.non_voting.is_empty() && v.voters.contains(&third)).then_some(())
-    });
-    let r = c.run("admin", Document::new().with("replSetGetConfig", 1));
-    assert_eq!(member(&r, 2, "votes"), Value::Int32(1), "{r:?}");
     nodes.into_iter().for_each(|n| assert!(n.stop().success()));
 }
 

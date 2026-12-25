@@ -1,7 +1,0 @@
-[{"$search":{"text":{"query":"x","path":"a"}}}]	!! 31082	${name:ERR_SEARCH_NOT_CONFIGURED}
-[{"$searchMeta":{"text":{"query":"x","path":"a"}}}]	!! 31082	${name:ERR_SEARCH_NOT_CONFIGURED}
-[{"$vectorSearch":{"index":"i","path":"v","queryVector":[1],"numCandidates":1,"limit":1}}]	!! 31082	${name:ERR_SEARCH_NOT_CONFIGURED}
-[{"$search":{}}]	!! 31082	${name:ERR_SEARCH_NOT_CONFIGURED}
-[{"$search":"x"}]	!! 9	$search value must be an object. Found: string
-[{"$searchMeta":"x"}]	!! 9	$searchMeta value must be an object. Found: string
-[{"$vectorSearch":"x"}]	!! 9	$vectorSearch value must be an object. Found: string

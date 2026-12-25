@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::cluster_parameters::http::HttpOptions;
 use teseladb::engine::core::condition_variable::ConditionVariable;
 use teseladb::engine::core::coroutine::make_coroutine;
 use teseladb::engine::core::future::{ExceptionPtr, Future, make_exception_future};
@@ -34,7 +35,6 @@ use teseladb_http::http2;
 use teseladb_http::limits::{HEADER_TIMEOUT_MS, RateLimiter, RateLimits};
 use teseladb_http::metrics::HttpMetrics;
 use teseladb_http::server::{Conn, Incoming, Response, Settings};
-use teseladb_wire::commands::http_parameters::HttpOptions;
 
 use super::{Caller, HttpPortConfig, MAX_CONNECTIONS, PREFLIGHT, ROUTES, UNROUTED};
 use crate::shard_port::{Link, Port, PortConfig, packet};

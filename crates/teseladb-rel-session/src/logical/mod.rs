@@ -6,6 +6,7 @@ pub mod apply;
 mod changes;
 mod decoding;
 mod functions;
+mod history;
 pub(crate) mod log;
 pub(crate) mod node;
 pub mod origin;

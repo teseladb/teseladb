@@ -2,6 +2,8 @@
 
 mod cluster;
 
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 
 use cluster::TestCluster;
@@ -37,7 +39,7 @@ fn write(t: &mut Client, puts: &[Put]) -> Name {
 /// What a transaction sees at a mark, with its own writes.
 fn read(t: &mut Client, mark: &Mark, key: &[u8]) -> Option<String> {
     let v = t.get(mark, None, &[key.to_vec()]).unwrap().remove(0)?;
-    Some(String::from_utf8(v.bytes).unwrap())
+    Some(String::from_utf8(v.bytes.to_vec()).unwrap())
 }
 
 fn now(c: &Rc<TestCluster>) -> Rc<Mark> {
@@ -146,9 +148,9 @@ fn a_command_does_not_see_its_own_writes() {
         let below = Some(t.orders.seen());
         t.get(&mark, below, &[A.to_vec()]).unwrap().remove(0).unwrap().bytes
     };
-    assert_eq!(seen(&mut t), b"a0");
+    assert_eq!(*seen(&mut t), *b"a0");
     t.orders.advance();
-    assert_eq!(seen(&mut t), b"one");
+    assert_eq!(*seen(&mut t), *b"one");
 }
 
 #[test]
@@ -158,12 +160,26 @@ fn a_batch_refused_in_one_range_leaves_nothing_in_the_other() {
     write(&mut t, &[put(A, "mine")]);
     let puts = [put(A, "x"), Put { wants: Wants::Absent, ..put(B, "x") }];
     let Written::Exists { at, value } = t.write(&puts, &[], WAIT).unwrap() else { panic!() };
-    assert_eq!((at, value.bytes.as_slice()), (1, &b"b0"[..]));
+    assert_eq!((at, &*value.bytes), (1, &b"b0"[..]));
     let mark = now(&c);
     assert_eq!([A, B].map(|k| read(&mut t, &mark, k)), [some("mine"), some("b0")]);
     t.commit(None, false).unwrap();
     let mark = now(&c);
     assert_eq!([A, B].map(|k| read(&mut t, &mark, k)), [some("mine"), some("b0")]);
+}
+
+#[test]
+fn a_batch_refused_in_two_ranges_says_the_first_of_whoever_wrote_it() {
+    let c = seeded();
+    let absent = |key| Put { wants: Wants::Absent, ..put(key, "x") };
+    for (keys, found) in [([A, B], "a0"), ([B, A], "b0")] {
+        let mut t = client(&c);
+        let Written::Exists { at, value } = t.write(&keys.map(absent), &[], WAIT).unwrap() else {
+            panic!()
+        };
+        assert_eq!((at, &value.bytes[..]), (0, found.as_bytes()));
+        t.abort().unwrap();
+    }
 }
 
 #[test]
@@ -181,7 +197,7 @@ fn a_write_over_a_row_that_changed_says_so() {
         panic!()
     };
     let value = value.unwrap();
-    assert_eq!((value.bytes.as_slice(), value.name, own), (&b"a1"[..], new, false));
+    assert_eq!((&*value.bytes, value.name, own), (&b"a1"[..], new, false));
     let update = Put { wants: Wants::Name(new), ..put(A, "a2") };
     write(&mut second, &[update]);
     second.commit(None, false).unwrap();
@@ -201,7 +217,7 @@ fn a_weak_write_leaves_the_value_of_who_committed_and_was_not_released() {
         let Written::Changed { value: Some(value), own: false, .. } = written else {
             panic!("{written:?}")
         };
-        assert_eq!((value.bytes.as_slice(), value.name), (&b"a1"[..], new));
+        assert_eq!((&*value.bytes, value.name), (&b"a1"[..], new));
         second.abort().unwrap();
         c.let_go();
         assert_eq!(read(&mut client(&c), &now(&c), A), some("a1"));
@@ -283,6 +299,227 @@ fn of_two_that_read_what_the_other_writes_only_one_commits() {
     two.commit(Some(&mark), false).unwrap();
 }
 
+/// The keys of a load, those of a batch after those of another one.
+fn load() -> Vec<Vec<Vec<u8>>> {
+    let key = |at: &[u8], batch: u8, i: u8| [at, &[batch, i]].concat();
+    let batch = |b: u8| (0..100).flat_map(|i| [key(A, b, i), key(B, b, i)]).collect();
+    (0..4).map(batch).collect()
+}
+
+fn puts(keys: &[Vec<u8>], v: &str) -> Vec<Put> {
+    keys.iter().map(|k| put(k, v)).collect()
+}
+
+/// A load whose node fell before its end, which nobody undid yet, and its transaction.
+fn fallen_load(c: &Rc<TestCluster>) -> Client {
+    let mut fallen = client(c);
+    for keys in load() {
+        write(&mut fallen, &puts(&keys, "fallen"));
+    }
+    c.pass(6_000);
+    fallen
+}
+
+/// What an operation may ask of the ranges for each batch: far less than one request for each of its 200 keys.
+const FEW: usize = 12;
+
+/// A load done again over the same keys as one that fell: what that one left in a batch goes at once, and not a key each
+/// time that the whole batch is sent.
+#[test]
+fn a_load_over_what_one_that_fell_left_asks_a_few_times_for_each_batch() {
+    for waits in [WAIT, NOWAIT] {
+        let c = seeded();
+        let mut fallen = fallen_load(&c);
+        let mut t = client(&c);
+        for keys in load() {
+            let before = c.asked();
+            let done = t.write(&puts(&keys, "whole"), &[], waits).unwrap();
+            assert!(matches!(done, Written::Done(_)), "{done:?}");
+            assert!(c.asked() - before <= FEW, "{} requests", c.asked() - before);
+        }
+        t.commit(None, false).unwrap();
+        let (mut reader, mark) = (client(&c), now(&c));
+        assert!(load().concat().iter().all(|k| read(&mut reader, &mark, k) == some("whole")));
+        assert!(fallen.commit(None, false).is_err());
+    }
+}
+
+/// Who locks rows over what one that fell left holds them all, also without waiting.
+#[test]
+fn locks_over_what_one_that_fell_left_ask_a_few_times_for_each_batch() {
+    for waits in [WAIT, NOWAIT] {
+        let c = seeded();
+        let _fallen = fallen_load(&c);
+        let mut t = client(&c);
+        for keys in load() {
+            let before = c.asked();
+            let got = t.lock(&keys, LockMode::Update, waits).unwrap();
+            assert!(got.iter().all(|held| *held));
+            assert!(c.asked() - before <= FEW, "{} requests", c.asked() - before);
+        }
+    }
+}
+
+/// A reader asks once what became of the one that fell, and goes past all that it left.
+#[test]
+fn a_reader_asks_once_about_one_that_fell() {
+    let c = seeded();
+    let _fallen = fallen_load(&c);
+    let (mut t, mark, before) = (client(&c), now(&c), c.asked());
+    let (rows, _) = t.scan(&mark, None, (b"\x01", b"\x01z"), 1_000, false).unwrap();
+    assert_eq!(rows.len(), 1);
+    for keys in load() {
+        assert!(t.get(&mark, None, &keys).unwrap().iter().all(Option::is_none));
+    }
+    assert!(c.asked() - before <= FEW, "{} requests", c.asked() - before);
+}
+
+/// The entries of a row in two unique indexes, each in a range: the one of the first index is in the last range.
+fn entries(v: &str) -> [Put; 2] {
+    [b"\x01x1", b"\x01b1"].map(|k| Put { wants: Wants::Absent, ..put(k, v) })
+}
+
+/// Two sessions put the same row, and the second got to the range of the first index before. The other one waits there
+/// without anything of what comes after in its row, so nobody waits for it, and then finds the row.
+#[test]
+fn who_waits_for_a_key_has_nothing_of_what_comes_after_it() {
+    let c = seeded();
+    let (mut one, mut two) = (client(&c), client(&c));
+    let [first, second] = entries("two");
+    assert!(matches!(two.write(&[first], &[], WAIT).unwrap(), Written::Done(_)));
+    c.later(50, move || {
+        assert!(matches!(two.write(&[second], &[], WAIT).unwrap(), Written::Done(_)));
+        two.commit(None, false).unwrap();
+    });
+    let got = one.write(&entries("one"), &[], WAIT).unwrap();
+    assert!(matches!(got, Written::Exists { at: 0, .. }), "{got:?}");
+    one.commit(None, false).unwrap();
+    let (mut reader, mark) = (client(&c), now(&c));
+    assert!(entries("").iter().all(|p| read(&mut reader, &mark, &p.key) == some("two")));
+}
+
+/// Who waits for a key goes on holding what comes before it in its row.
+#[test]
+fn who_waits_for_a_key_keeps_what_comes_before_it() {
+    let c = seeded();
+    let (mut one, mut two, mut three) = (client(&c), client(&c), client(&c));
+    let [first, second] = entries("two");
+    let last = put(b"\x01c1", "one");
+    write(&mut two, &[second]);
+    let looked = Rc::new(Cell::new(0));
+    let seen = looked.clone();
+    c.later(50, move || {
+        let got = three.write(&[first, put(b"\x01c1", "three")], &[], NOWAIT).unwrap();
+        assert!(matches!(got, Written::Blocked { at: 0 }), "{got:?}");
+        seen.set(1);
+        two.abort().unwrap();
+    });
+    let puts = [&entries("one")[..], &[last]].concat();
+    write(&mut one, &puts);
+    assert_eq!(looked.get(), 1);
+    one.commit(None, false).unwrap();
+    let (mut reader, mark) = (client(&c), now(&c));
+    assert!(puts.iter().all(|p| read(&mut reader, &mark, &p.key) == some("one")));
+}
+
+/// A row that was there, in the first range, and what a session that has to wait writes: the key of another one, in the
+/// last range, and then others that it can write.
+const OLD: &[u8] = b"\x01c1";
+
+fn seeded_row() -> (Rc<TestCluster>, Vec<Put>) {
+    let c = seeded();
+    let mut t = client(&c);
+    write(&mut t, &[put(OLD, "old")]);
+    t.commit(None, false).unwrap();
+    (c, [&entries("one")[..], &[put(OLD, "one")]].concat())
+}
+
+/// Nobody takes for good what a batch undid and is still in its keys: a reader sees what was there, and who writes finds
+/// the keys held. Once it is taken away they are free for others while the batch waits.
+#[test]
+fn what_a_batch_undid_does_not_count_before_it_is_taken_away() {
+    let (c, puts) = seeded_row();
+    let (mut one, mut two, mut three) = (client(&c), client(&c), client(&c));
+    let [first, second] = entries("two");
+    write(&mut two, &[first]);
+    let looked = Rc::new(Cell::new(0));
+    let (seen, node) = (looked.clone(), c.clone());
+    c.at_undo(move || {
+        let (mut reader, mark) = (client(&node), now(&node));
+        assert_eq!(read(&mut reader, &mark, &second.key), None);
+        assert_eq!(read(&mut reader, &mark, OLD), some("old"));
+        for p in [second, put(OLD, "other")] {
+            let got = client(&node).write(&[p], &[], NOWAIT).unwrap();
+            assert!(matches!(got, Written::Blocked { at: 0 }), "{got:?}");
+        }
+        seen.set(seen.get() + 1);
+    });
+    let seen = looked.clone();
+    c.later(50, move || {
+        let got = three.write(&[put(OLD, "three")], &[], NOWAIT).unwrap();
+        assert!(matches!(got, Written::Done(_)), "{got:?}");
+        three.commit(None, false).unwrap();
+        seen.set(seen.get() + 1);
+        two.abort().unwrap();
+    });
+    write(&mut one, &puts);
+    assert_eq!(looked.get(), 2);
+    let (mut reader, mark) = (client(&c), now(&c));
+    assert_eq!(read(&mut reader, &mark, OLD), some("three"));
+    one.commit(None, false).unwrap();
+    let mark = now(&c);
+    assert!(puts.iter().all(|p| read(&mut reader, &mark, &p.key) == some("one")));
+}
+
+/// A node that falls with what its batch undid still in the keys leaves nothing that counts nor that holds them for ever.
+#[test]
+fn a_node_that_falls_before_it_takes_away_what_it_undid_leaves_nothing() {
+    let (c, puts) = seeded_row();
+    let (mut one, mut two) = (client(&c), client(&c));
+    let [first, _] = entries("two");
+    write(&mut two, &[first]);
+    c.at_undo(|| resume_unwind(Box::new("the node falls")));
+    let fell = catch_unwind(AssertUnwindSafe(|| one.write(&puts, &[], WAIT)));
+    assert!(fell.is_err());
+    two.abort().unwrap();
+    let (mut reader, mark) = (client(&c), now(&c));
+    assert_eq!(read(&mut reader, &mark, OLD), some("old"));
+    c.pass(6_000);
+    let (mut three, mark) = (client(&c), now(&c));
+    assert_eq!(read(&mut reader, &mark, OLD), some("old"));
+    let again = [&entries("three")[..], &[put(OLD, "three")]].concat();
+    write(&mut three, &again);
+    three.commit(None, false).unwrap();
+    assert!(one.commit(None, false).is_err());
+    let mark = now(&c);
+    assert!(again.iter().all(|p| read(&mut reader, &mark, &p.key) == some("three")));
+}
+
+/// To let go of what it wrote and send it again costs the same whatever the size of the batch.
+#[test]
+fn a_large_batch_that_waits_is_sent_again_a_few_times() {
+    let c = seeded();
+    let (mut one, mut two) = (client(&c), client(&c));
+    let [first, _] = entries("two");
+    write(&mut two, std::slice::from_ref(&first));
+    c.later(50, move || two.abort().unwrap());
+    let before = c.asked();
+    let puts = [&[first][..], &puts(&load().concat(), "one")].concat();
+    write(&mut one, &puts);
+    assert!(c.asked() - before < 30, "{} requests", c.asked() - before);
+}
+
+/// A batch that nobody is in the way of asks once in each range.
+#[test]
+fn a_batch_without_others_asks_once_in_each_range() {
+    let c = seeded();
+    let mut t = client(&c);
+    write(&mut t, &[put(A, "first")]);
+    let before = c.asked();
+    write(&mut t, &puts(&load().concat(), "one"));
+    assert_eq!(c.asked() - before, 2);
+}
+
 /// A write that was there before the mark and had not ended is not looked for among the changes after it.
 #[test]
 fn a_write_from_before_the_mark_that_commits_after_it_counts_as_a_change() {
@@ -332,7 +569,7 @@ fn the_last_state_shows_who_is_writing() {
     let xid = one.xid().unwrap();
     let last = |t: &mut Client, dirty| {
         let (rows, _) = t.latest((A, b"\x01b"), 10, dirty).unwrap();
-        rows.into_iter().map(|(_, v)| (v.bytes, v.pending)).collect::<Vec<_>>()
+        rows.into_iter().map(|(_, v)| (v.bytes.to_vec(), v.pending)).collect::<Vec<_>>()
     };
     assert_eq!(last(&mut two, false), [(b"a0".to_vec(), None)]);
     assert_eq!(last(&mut two, true), [(b"a1".to_vec(), Some(xid))]);

@@ -5,9 +5,11 @@
 
 use std::sync::{Arc, PoisonError, RwLock};
 
+use teseladb_crypto::HashAlgorithm;
+use teseladb_io::engine::tls_stream::TlsSession;
 use teseladb_tls::{CertifiedKey, ClientAuth, ServerConfig, SniIdentity, Trust, Version};
 use teseladb_x509::ext::GeneralName;
-use teseladb_x509::{Certificate, Crl, CrlCheck, PrivateKey};
+use teseladb_x509::{Certificate, Crl, CrlCheck, PrivateKey, SignatureAlgorithm};
 
 use crate::cli::{
     TLS_CA_FILE, TLS_CERTIFICATE_KEY_FILE, TLS_CRL_FILE, TLS_PUBLIC_CERTIFICATE_KEY_FILE, TlsOpts,
@@ -292,6 +294,39 @@ pub fn admin(opts: &TlsOpts, pki: &Pki) -> Result<TlsPort, String> {
 /// `config` limited to FIPS-approved algorithms when `on` (`--tlsFIPSMode`, 013 FR-029).
 fn fips(config: ServerConfig, on: bool) -> ServerConfig {
     if on { config.fips() } else { config }
+}
+
+/// The data of the channel binding `tls-server-end-point` (RFC 5929, 4.1) of a session served with `config`: the hash
+/// of the certificate served, with the hash of its signature, SHA-256 for MD5 and SHA-1 and for the signatures without
+/// one (Ed25519).
+#[must_use]
+pub fn end_point(config: &ServerConfig, session: &TlsSession) -> Vec<u8> {
+    let name = session.server_name();
+    let Some(leaf) = config.identity_for(name.as_deref()).chain.first() else {
+        return Vec::new();
+    };
+    let hash = match leaf.signature_algorithm {
+        SignatureAlgorithm::RsaPkcs1(h)
+        | SignatureAlgorithm::Ecdsa(h)
+        | SignatureAlgorithm::RsaPss { hash: h, .. } => h,
+        SignatureAlgorithm::Ed25519 => HashAlgorithm::Sha256,
+    };
+    let hash = match hash {
+        HashAlgorithm::Sha1 => HashAlgorithm::Sha256,
+        other => other,
+    };
+    hash.hash(leaf.der()).as_ref().to_vec()
+}
+
+/// What a mode of `--tlsMode` given at the start lets in that the default does not, for the log (constitution IX).
+#[must_use]
+pub fn relaxation(mode: Option<TlsMode>) -> Option<(String, &'static str)> {
+    let effect = match mode? {
+        TlsMode::AllowTls | TlsMode::PreferTls => "clients may connect without TLS",
+        TlsMode::Disabled => "the clients' ports have no TLS",
+        TlsMode::RequireTls => return None,
+    };
+    Some((format!("--tlsMode {}", mode?.as_str()), effect))
 }
 
 #[cfg(test)]

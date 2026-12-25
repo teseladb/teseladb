@@ -1,6 +1,7 @@
 //! `SELECT … FOR UPDATE` and its kin. Translated from executor/nodeLockRows.c and from `CheckValidRowMarkRel` of
 //! executor/execMain.c of the reference (see NOTICE).
 
+use std::any::Any;
 use std::rc::Rc;
 
 use teseladb_rel_core::ids::pg_class;
@@ -17,6 +18,8 @@ pub(crate) struct LockRowsNode {
     child: PlanNode,
     locks: Vec<Mark>,
     recheck: Recheck,
+    /// The rows that are read of the tables until they are locked.
+    kept: Vec<Rc<dyn Any>>,
 }
 
 impl LockRowsNode {
@@ -26,7 +29,8 @@ impl LockRowsNode {
         let marks = Mark::all(s, es, &n.row_marks, list)?;
         let (locks, others) = marks.into_iter().partition(|m| m.lock().is_some());
         let child = build(s, es, below)?;
-        Ok(LockRowsNode { child, locks, recheck: Recheck::new(below.clone(), others) })
+        let (recheck, kept) = (Recheck::new(below.clone(), others), Vec::new());
+        Ok(LockRowsNode { child, locks, recheck, kept })
     }
 
     /// The row once all its locks are taken; `None` when it is left out.
@@ -64,6 +68,11 @@ impl ExecNode for LockRowsNode {
         es: &Rc<EState>,
         direction: Direction,
     ) -> SqlResult<Option<Slot>> {
+        if self.kept.is_empty() {
+            let store = s.store();
+            let tables = self.locks.iter().filter_map(|m| m.rel.as_ref());
+            self.kept = tables.filter_map(|rel| store.keep_rows(s, rel)).collect();
+        }
         loop {
             s.check()?;
             let Some(row) = self.child.next(s, es, direction)? else { return Ok(None) };

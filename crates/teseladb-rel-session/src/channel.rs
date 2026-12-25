@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use teseladb_rel_core::services::SchemaInUse;
 use teseladb_rel_core::{Env, Session, Severity, SqlError, SqlResult, SqlState, states};
 use teseladb_rel_txn::client::Client;
 use teseladb_sqlwire::rel::frame::Message;
@@ -49,6 +50,16 @@ pub trait Port {
     }
     /// Writes to the log of the node.
     fn log(&self, message: &SqlError);
+    /// Writes to the log of the node an error with the text of its statement.
+    fn log_statement(&self, message: &SqlError, _statement: &str) {
+        self.log(message);
+    }
+    /// Whether the node keeps an audit of the statements of the session.
+    fn audits(&self) -> bool {
+        false
+    }
+    /// Leaves in the audit a statement that ended, with its error if it failed.
+    fn audit(&self, _statement: &str, _failed: Option<SqlState>) {}
     /// The settings of the cluster, by the name of their variables and in the order they were written, as they were at some
     /// moment.
     fn settings(&self, at: Moment) -> Vec<(String, String)>;
@@ -109,6 +120,18 @@ struct Deadlines {
     transaction: Option<i64>,
 }
 
+/// What a session has in the ranges, which others undo once it says nothing for too long.
+trait GoesOn {
+    /// Says that it goes on, if it is time to.
+    fn beat(&mut self) -> SqlResult<()>;
+}
+
+impl GoesOn for Client {
+    fn beat(&mut self) -> SqlResult<()> {
+        Client::beat(self)
+    }
+}
+
 /// The client of a session.
 pub struct Channel {
     port: Rc<dyn Port>,
@@ -125,10 +148,19 @@ pub struct Channel {
     transaction_start: Cell<i64>,
     deadlines: Cell<Deadlines>,
     stop: Cell<Stop>,
-    client: RefCell<Option<Rc<RefCell<Client>>>>,
+    client: RefCell<Option<Rc<RefCell<dyn GoesOn>>>>,
     /// When the transaction last said that it goes on.
     beat: Cell<i64>,
+    /// When the transaction of the session this one works for began.
+    lent_start: Cell<Option<i64>>,
+    /// Who takes the notices of a session that works for another one.
+    redirect: RefCell<Option<Redirect>>,
+    /// The versions of the schemas the statement works at, which it leaves before it waits.
+    schema: RefCell<SchemaInUse>,
 }
+
+/// What takes a notice.
+type Redirect = Rc<dyn Fn(&SqlError)>;
 
 /// The channel of a session, in its slot.
 #[derive(Default)]
@@ -149,6 +181,11 @@ pub(crate) fn tell(s: &mut Session) {
 
 fn canceled(why: &str) -> SqlError {
     SqlError::new(states::QUERY_CANCELED, format!("canceling statement due to {why}"))
+}
+
+/// The error of a transaction with no time left.
+fn overlong() -> SqlError {
+    terminated(states::TRANSACTION_TIMEOUT, "transaction timeout")
 }
 
 fn terminated(code: SqlState, why: &str) -> SqlError {
@@ -174,12 +211,20 @@ impl Channel {
             stop: Cell::default(),
             client: RefCell::default(),
             beat: Cell::new(now),
+            lent_start: Cell::default(),
+            redirect: RefCell::default(),
+            schema: RefCell::default(),
         }
     }
 
     /// Gives the channel to its session.
     pub fn attach(self: &Rc<Self>, s: &mut Session) {
         s.slot::<Slot>().0 = Some(self.clone());
+    }
+
+    /// The statements of the session work at these versions of the schemas.
+    pub(crate) fn works_at(&self, schema: SchemaInUse) {
+        self.schema.replace(schema);
     }
 
     /// The node.
@@ -212,6 +257,8 @@ impl Channel {
         if bytes.is_empty() {
             return Ok(());
         }
+        // The client may read nothing until others go on.
+        self.schema.borrow().let_go();
         let sent = self.port.send(&mut bytes);
         bytes.clear();
         let mut out = self.out.borrow_mut();
@@ -245,7 +292,17 @@ impl Channel {
 
     /// Tells the client and the log of the error of a statement.
     pub fn error(&self, s: &mut Session, e: &SqlError) -> SqlResult<()> {
-        self.port.log(e);
+        self.failed(s, e, None)
+    }
+
+    /// The same with the text of the statement, for the log.
+    pub fn failed(&self, s: &mut Session, e: &SqlError, statement: Option<&str>) -> SqlResult<()> {
+        if e.severity >= self.log_level.get() {
+            match statement {
+                Some(statement) => self.port.log_statement(e, statement),
+                None => self.port.log(e),
+            }
+        }
         crate::stat::failed(s, e);
         self.write_pending(s)?;
         self.write_error(s, e);
@@ -255,6 +312,7 @@ impl Channel {
     /// The next message, after sending what waits.
     pub fn receive(&self, s: &mut Session) -> SqlResult<Option<Message>> {
         self.flush(s)?;
+        self.schema.borrow().let_go();
         self.port.receive()
     }
 
@@ -279,9 +337,25 @@ impl Channel {
         self.statement_start.set(self.port.now());
     }
 
+    /// The session works for the statement of another one: its statement and its transaction began when those did.
+    pub(crate) fn works_for(&self, statement: i64, transaction: i64) {
+        self.statement_start.set(statement);
+        self.lent_start.set(Some(transaction));
+    }
+
+    /// From here on another session tells the client and the log of the notices of this one.
+    pub(crate) fn redirect(&self, to: Redirect) {
+        self.redirect.replace(Some(to));
+    }
+
     /// A transaction starts and ends before some microseconds, 0 for no limit. It has the time of the statement in course,
     /// or the present one when it is not the first of its statement: a procedure ended the one before.
     pub fn transaction_started(&self, timeout: i64, within: bool) {
+        if let Some(start) = self.lent_start.get() {
+            // The session it works for watches its time.
+            self.transaction_start.set(start);
+            return;
+        }
         let start = if within { self.port.now() } else { self.statement_start.get() };
         self.transaction_start.set(start);
         let transaction = (timeout > 0).then(|| self.port.now() + timeout);
@@ -290,7 +364,7 @@ impl Channel {
 
     /// What of the session in the ranges has to say that it goes on while its statement runs.
     pub(crate) fn keep_alive(&self, client: Option<Rc<RefCell<Client>>>) {
-        self.client.replace(client);
+        self.client.replace(client.map(|c| c as Rc<RefCell<dyn GoesOn>>));
         self.beat.set(self.port.now());
     }
 
@@ -300,13 +374,15 @@ impl Channel {
         if now < self.beat.get().saturating_add(BEAT) {
             return Ok(());
         }
-        self.beat.set(now);
         let client = self.client.borrow().clone();
-        // One that is borrowed is doing something, which already says it.
-        match client.as_ref().and_then(|c| c.try_borrow_mut().ok()) {
-            Some(mut client) => client.beat(),
-            None => Ok(()),
+        if let Some(client) = client {
+            // One that is borrowed is waiting for a range. It says it once it has its answer, and if it does not, the
+            // next look does.
+            let Ok(mut client) = client.try_borrow_mut() else { return Ok(()) };
+            client.beat()?;
         }
+        self.beat.set(now);
+        Ok(())
     }
 
     /// The transaction ended.
@@ -324,6 +400,20 @@ impl Channel {
             None => Some(self.port.now() + timeout),
         };
         self.deadlines.set(Deadlines { statement, ..old });
+    }
+
+    /// How long is left to what has a limit of time, in microseconds, and the error then: the transaction, and the
+    /// statement if `with_statement`.
+    pub(crate) fn time_left(&self, with_statement: bool) -> Option<(i64, SqlError)> {
+        let limits = self.deadlines.get();
+        let statement = limits.statement.filter(|_| with_statement);
+        let left = |end: i64| end.saturating_sub(self.port.now()).max(0);
+        match (limits.transaction, statement) {
+            (Some(end), other) if other.is_none_or(|other| end <= other) => {
+                Some((left(end), overlong()))
+            }
+            (_, end) => end.map(|end| (left(end), canceled("statement timeout"))),
+        }
     }
 
     /// Whether the time of a statement counts.
@@ -371,6 +461,10 @@ impl Env for Channel {
         self.port.random()
     }
 
+    fn backend(&self) -> i32 {
+        self.port.backend()
+    }
+
     fn sleep(&self, micros: u64) -> SqlResult<()> {
         let end = self.now().saturating_add(i64::try_from(micros).unwrap_or(i64::MAX));
         loop {
@@ -382,6 +476,7 @@ impl Env for Channel {
             let limits = self.deadlines.get();
             let next =
                 [limits.statement, limits.transaction].into_iter().flatten().fold(end, i64::min);
+            self.schema.borrow().let_go();
             self.port.sleep(next.saturating_sub(now).max(1) as u64);
         }
     }
@@ -420,7 +515,7 @@ impl Env for Channel {
         }
         let now = self.port.now();
         if limits.transaction.is_some_and(|end| now >= end) {
-            return Err(terminated(states::TRANSACTION_TIMEOUT, "transaction timeout"));
+            return Err(overlong());
         }
         if limits.statement.is_some_and(|end| now >= end) {
             self.unlimit_statement();
@@ -439,10 +534,19 @@ impl Env for Channel {
 
     fn notice(&self, notice: SqlError) {
         let level = notice.severity;
-        if level >= self.log_level.get() || level == Severity::Log {
+        let is_logged = level >= self.log_level.get() || level == Severity::Log;
+        let is_told = level >= self.client_level.get() || level == Severity::Info;
+        let redirect = self.redirect.borrow().clone();
+        if let Some(redirect) = redirect {
+            if is_logged || is_told {
+                redirect(&notice);
+            }
+            return;
+        }
+        if is_logged {
             self.port.log(&notice);
         }
-        if level < self.client_level.get() && level != Severity::Info {
+        if !is_told {
             return;
         }
         if !self.pending.borrow().is_empty() {
@@ -510,6 +614,30 @@ mod tests {
         port.now.set(port.now.get() + BEAT);
         assert!(c.check().is_ok());
         assert_eq!(c.beat.get(), port.now.get(), "it says that it goes on");
+    }
+
+    /// It is lent while it waits for a range, and then nothing said that it goes on.
+    #[test]
+    fn what_could_not_be_said_is_said_at_the_next_look() {
+        struct Said(u32);
+        impl GoesOn for Said {
+            fn beat(&mut self) -> SqlResult<()> {
+                self.0 += 1;
+                Ok(())
+            }
+        }
+        let port = Rc::new(TestPort::default());
+        let c = Channel::new(port.clone());
+        let said = Rc::new(RefCell::new(Said(0)));
+        c.client.replace(Some(said.clone()));
+        port.now.set(port.now.get() + BEAT);
+        let lent = said.borrow_mut();
+        assert!(c.check().is_ok());
+        drop(lent);
+        assert!(c.check().is_ok());
+        assert_eq!(said.borrow().0, 1, "with no more time gone by");
+        assert!(c.check().is_ok());
+        assert_eq!(said.borrow().0, 1, "once each time");
     }
 
     #[test]

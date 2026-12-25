@@ -988,7 +988,7 @@ fn errors() {
 #[test]
 fn documents_over_16_mib_are_the_servers_to_refuse() {
     // The update itself goes past 16 MiB: the server refuses to store it with the reference
-    // server's words for an update or an upsert (003 T009, teseladb-wire `stored_bytes`).
+    // server's words for an update or an upsert (003 T009).
     let big = "x".repeat(9 * 1024 * 1024);
     let doc = format!(r#"{{"a": "{big}"}}"#);
     let update = parse(&format!(r#"{{"$set": {{"b": "{big}"}}}}"#), None).unwrap();

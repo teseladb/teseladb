@@ -20,8 +20,6 @@ mod load;
 #[cfg(target_os = "linux")]
 mod nodes;
 #[cfg(target_os = "linux")]
-mod open_loop;
-#[cfg(target_os = "linux")]
 mod report;
 #[cfg(target_os = "linux")]
 mod scenarios;

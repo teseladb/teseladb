@@ -99,6 +99,8 @@ struct NumericState {
     nans: i64,
     infinities: i64,
     negative_infinities: i64,
+    /// Where the digits of the next value go, so that a row needs no memory of its own.
+    room: Vec<i16>,
 }
 
 impl NumericState {
@@ -328,10 +330,12 @@ fn deserialize(message: &[u8], squares: bool) -> SqlResult<NumericState> {
 }
 
 fn accumulate(call: &mut FnCall<'_>, squares: bool) -> Ret {
-    let value: Option<Numeric> = get_opt(call.args, 1)?;
+    let args = call.args;
     let state = agg_state(call, || NumericState::new(squares))?;
-    if let Some(value) = value {
+    if let Some(Some(value)) = args.get(1) {
+        let value = Numeric::read_into(value.as_bytes()?, std::mem::take(&mut state.room))?;
         state.add(&value);
+        state.room = value.digits;
     }
     Ok(None)
 }

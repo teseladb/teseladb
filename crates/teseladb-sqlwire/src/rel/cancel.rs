@@ -25,6 +25,12 @@ impl BackendId {
         BackendId(((node << NUMBER_BITS) | number) as i32)
     }
 
+    /// How many times the numbers of the nodes went round before that of this one. Two sessions that are there at once
+    /// have the same identifier only if this tells them apart.
+    pub fn round(node: u64) -> u64 {
+        node >> NODE_BITS
+    }
+
     /// Whether the session may be of this node.
     pub fn may_be_of(self, node: u64) -> bool {
         self.0 > 0 && (self.0 as u32 >> NUMBER_BITS) == (node & ((1 << NODE_BITS) - 1)) as u32
@@ -69,6 +75,7 @@ mod tests {
             let id = BackendId::new(node, number);
             assert!(id.0 > 0 && id.may_be_of(node), "{node} {number}");
             assert!(!id.may_be_of(node + 1));
+            assert_eq!(BackendId::round(node), node / 1024);
         }
         assert!(!BackendId(-5).may_be_of(1));
     }

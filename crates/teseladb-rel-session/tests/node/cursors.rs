@@ -141,3 +141,23 @@ fn the_plan_of_a_cursor_cannot_close_it() {
     assert_eq!(c.send(count), "count\n0\n[SELECT 1]\n");
     c.send("commit");
 }
+
+/// The client hears of the parameters of a statement and then of what is not there any more.
+#[test]
+fn a_statement_that_reads_what_is_gone_has_no_columns() {
+    let c = &mut Client::new();
+    c.send("begin; declare c cursor for select 1 n; prepare p as select 2 m");
+    for (text, message) in [
+        ("fetch 1 from c", "cursor \"c\" does not exist"),
+        ("execute p", "prepared statement \"p\" does not exist"),
+    ] {
+        c.send("savepoint a");
+        assert_eq!(c.message(b'P', &[b"f\0", text.as_bytes(), b"\0\0\0"].concat()), "");
+        assert!(!c.message(b'D', b"Sf\0").contains("ERROR"), "{text}");
+        c.send(if text.starts_with("fetch") { "close c" } else { "deallocate p" });
+        assert_eq!(c.message(b'D', b"Sf\0"), format!("ERROR: {message}\n"), "{text}");
+        c.message(b'S', b"");
+        c.send("rollback to a");
+        c.message(b'C', b"Sf\0");
+    }
+}

@@ -12,7 +12,7 @@
 //! `min(x)` and `max(x)` without a filter are answered the same way ([`bounds_only`], [`bound_states`]), from the
 //! bounds the column blocks keep of each field type by type (`teseladb_keys::columns::Bounds`): the node of the range
 //! gives them when every document of a piece at the mark is in a block the scan takes whole, each keeping the
-//! field's bounds, and the type of the column can be read from them (`teseladb_sql::source::bounds`). The zone maps
+//! field's bounds, and the type of the column can be read from them. The zone maps
 //! are not used: they hold every version of a block and compare the stored values across types, where a column of
 //! the statement takes only the values of its types.
 //!
@@ -102,7 +102,7 @@ impl ArchiveShape {
 
 /// What the fragment `spec`, which adds the archive of its range's collection (`archive`), may answer from
 /// statistics, when its coordinator lets it: the row groups of the archived files it takes whole are answered from
-/// their statistics and the rest read (`teseladb_sql::archive::ArchiveStatistics`), and the local part answers
+/// their statistics and the rest read, and the local part answers
 /// from its own statistics ([`counts_only`], [`bounds_only`] of the same fragment without the archive) or is read.
 /// Each part sends its states; the coordinator's final half merges them, so the result is the scan's.
 #[must_use]

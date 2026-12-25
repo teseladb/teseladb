@@ -11,11 +11,11 @@
 
 use std::sync::Arc;
 
+use crate::error::{CommandError, INTERNAL_ERROR, INVALID_OPTIONS};
 use teseladb_crypto::at_rest::Encryption;
 use teseladb_meta::embedding_providers::{
     KeyUse, ProviderConfig, SealedSecret, open_secret, seal_secret, secret_aad,
 };
-use teseladb_wire::error::{CommandError, INTERNAL_ERROR, INVALID_OPTIONS};
 
 use crate::archive_keys::{KeyCell, NodeRings};
 
@@ -57,7 +57,7 @@ fn failed(what: impl std::fmt::Display) -> CommandError {
 ///
 /// [`UNSHARED`] and [`NO_KEY`] as `InvalidOptions`; Group 0 does not answer.
 pub fn seal(
-    backend: &mut crate::backend::ServerBackend,
+    node: &crate::node_client::NodeClient,
     rings: Option<&Arc<ProviderRings>>,
     (tenant, provider, key): (u32, &str, KeyUse),
     plain: &[u8],
@@ -66,14 +66,14 @@ pub fn seal(
     if rings.shared.is_none() {
         return Err(CommandError::new(INVALID_OPTIONS, UNSHARED));
     }
-    crate::archive_keys::refresh(backend, rings.node_rings(), &rings.keys)?;
+    crate::archive_keys::refresh(node, rings.node_rings(), &rings.keys)?;
     if rings.keys.current().is_none() {
         if rings.own.is_none() {
             return Err(CommandError::new(INVALID_OPTIONS, NO_KEY));
         }
-        let keys = backend.archive_keys()?;
-        crate::archive_keys::add_key(backend, rings.node_rings(), &keys)?;
-        crate::archive_keys::refresh(backend, rings.node_rings(), &rings.keys)?;
+        let keys = node.cluster_keys()?;
+        crate::archive_keys::add_key(node, rings.node_rings(), &keys)?;
+        crate::archive_keys::refresh(node, rings.node_rings(), &rings.keys)?;
     }
     let (key_id, ring) =
         rings.keys.current().ok_or_else(|| failed("this node has not taken the cluster's key"))?;
@@ -90,7 +90,7 @@ pub fn seal(
 ///
 /// Group 0 does not answer.
 pub fn take_for(
-    backend: &mut crate::backend::ServerBackend,
+    node: &crate::node_client::NodeClient,
     rings: Option<&Arc<ProviderRings>>,
     config: &ProviderConfig,
 ) -> Result<(), CommandError> {
@@ -99,7 +99,7 @@ pub fn take_for(
     if sealed.into_iter().flatten().all(|s| rings.keys.ring(s.key_id).is_some()) {
         return Ok(());
     }
-    crate::archive_keys::refresh(backend, rings.node_rings(), &rings.keys)
+    crate::archive_keys::refresh(node, rings.node_rings(), &rings.keys)
 }
 
 /// The key `sealed` of provider `provider` of tenant `tenant` for `key`, opened with the archive key it names.

@@ -25,7 +25,7 @@ fn named(name: Option<&String>) -> SqlResult<&str> {
     })
 }
 
-pub(super) fn undefined(name: &str) -> SqlError {
+pub(crate) fn undefined(name: &str) -> SqlError {
     SqlError::new(states::UNDEFINED_CURSOR, format!("cursor \"{name}\" does not exist"))
 }
 

@@ -10,6 +10,7 @@
 
 use std::rc::Rc;
 
+use crate::HashMap;
 use crate::bytes::{ByteReader, pad};
 use crate::datum::{Datum, Oid};
 use crate::error::{Severity, SqlError, SqlResult};
@@ -106,9 +107,56 @@ impl Record {
     }
 }
 
-/// The descriptions of the `record` types of the session, by their number.
+/// How many numbers a session that works for another one has for its own `record` types.
+const BLOCK: i32 = 1 << 16;
+
+/// The descriptions of the `record` types of the session, in the order it knew of them, and the place of each number. The
+/// sessions of a parallel plan give numbers of different blocks, so that a value is read the same in all of them.
 #[derive(Default)]
-struct RecordTypes(Vec<Rc<TupleDesc>>);
+struct RecordTypes {
+    known: Vec<Rc<TupleDesc>>,
+    places: HashMap<i32, usize>,
+    next: i32,
+    blocks: i32,
+}
+
+impl RecordTypes {
+    fn add(&mut self, desc: Rc<TupleDesc>) {
+        self.places.insert(desc.type_mod, self.known.len());
+        self.known.push(desc);
+    }
+
+    fn get(&self, number: i32) -> Option<&Rc<TupleDesc>> {
+        self.places.get(&number).and_then(|place| self.known.get(*place))
+    }
+}
+
+/// The first number of the `record` types of a session that is going to work for this one.
+pub fn reserve_numbers(s: &mut Session) -> i32 {
+    let types = s.slot::<RecordTypes>();
+    types.blocks = types.blocks % (i32::MAX / BLOCK - 1) + 1;
+    types.blocks * BLOCK
+}
+
+/// Leaves the session with the `record` types of the one it is going to work for, and gives those it makes the numbers from
+/// `first`.
+pub fn begin(s: &mut Session, first: i32, known: Vec<TupleDesc>) {
+    *s.slot::<RecordTypes>() = RecordTypes { next: first, ..RecordTypes::default() };
+    known.into_iter().for_each(|desc| learn(s, desc));
+}
+
+/// The `record` types the session knows of, without the first ones.
+pub fn known_after(s: &mut Session, first: usize) -> Vec<Rc<TupleDesc>> {
+    s.slot::<RecordTypes>().known.get(first..).unwrap_or_default().to_vec()
+}
+
+/// Takes the description of a `record` type that another session gave its number.
+pub fn learn(s: &mut Session, desc: TupleDesc) {
+    let types = s.slot::<RecordTypes>();
+    if types.get(desc.type_mod).is_none_or(|known| !same_columns(known, &desc)) {
+        types.add(Rc::new(desc));
+    }
+}
 
 /// The layouts of the columns of a description. A dropped column has the one its values had, or that of an integer when
 /// nobody knows it, as it is always null.
@@ -134,28 +182,23 @@ pub fn bless(s: &mut Session, desc: &TupleDesc) -> Rc<TupleDesc> {
     if desc.type_oid.is_valid() && desc.type_oid != pg_type::RECORDOID {
         return Rc::new(desc.clone());
     }
-    let types = &mut s.slot::<RecordTypes>().0;
-    if let Some(known) = types.iter().find(|t| same_columns(t, desc)) {
+    let types = s.slot::<RecordTypes>();
+    if let Some(known) = types.known.iter().find(|t| same_columns(t, desc)) {
         return known.clone();
     }
-    let desc = Rc::new(TupleDesc {
-        type_oid: pg_type::RECORDOID,
-        type_mod: types.len() as i32,
-        ..desc.clone()
-    });
-    types.push(desc.clone());
+    let desc =
+        Rc::new(TupleDesc { type_oid: pg_type::RECORDOID, type_mod: types.next, ..desc.clone() });
+    types.next += 1;
+    types.add(desc.clone());
     desc
 }
 
 /// The columns of a composite type, of a domain over one or of a `record` of the session.
 pub fn row_type(s: &mut Session, type_oid: Oid, type_mod: i32) -> SqlResult<Rc<TupleDesc>> {
     if type_oid == pg_type::RECORDOID {
-        return usize::try_from(type_mod)
-            .ok()
-            .and_then(|n| s.slot::<RecordTypes>().0.get(n).cloned())
-            .ok_or_else(|| {
-                SqlError::new(states::WRONG_OBJECT_TYPE, "record type has not been registered")
-            });
+        return s.slot::<RecordTypes>().get(type_mod).cloned().ok_or_else(|| {
+            SqlError::new(states::WRONG_OBJECT_TYPE, "record type has not been registered")
+        });
     }
     let info = s.type_info(type_oid)?;
     if info.kind == pg_type::TYPTYPE_DOMAIN {

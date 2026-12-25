@@ -1,6 +1,6 @@
 use teseladb_rel_core::ids::pg_index;
 use teseladb_rel_core::ids::pg_type::{INT4OID, TEXTOID};
-use teseladb_rel_core::services::{RowId, RowLock, ScanSpec, WaitPolicy, WriteOutcome};
+use teseladb_rel_core::services::{Change, RowId, RowLock, ScanSpec, WaitPolicy, WriteOutcome};
 use teseladb_rel_core::{Datum, Oid, Row};
 
 use super::ctid;
@@ -32,6 +32,169 @@ fn two(key: &[&str], unique: bool) -> (Db, Db, Oid) {
         assert_eq!(b.kit.index(table, "t_name", &[2], true), index);
     }
     (a, b, table)
+}
+
+#[test]
+fn rows_added_together_are_one_batch() {
+    for key in [&[][..], &["id"]] {
+        let kv = MemoryKv::new();
+        let mut a = Db::new(&kv);
+        let t = a.table(&COLUMNS, key);
+        a.index(t, "t_name", &[2], true);
+        let rows: Vec<Row> = (0..500).map(|i| Row(row(i, &format!("n{i}")))).collect();
+        a.begin();
+        let before = kv.batches();
+        let ids = a.insert_all(t, &rows).unwrap();
+        assert_eq!(kv.batches() - before, 1, "each row waited for its own write");
+        a.next();
+        let mut all = a.all(t);
+        all.sort_by_key(|r| ids.iter().position(|id| *id == r.id));
+        assert_eq!(all.iter().map(|r| r.row.clone()).collect::<Vec<_>>(), rows);
+        // Each one is where it says.
+        done(a.delete(t, &ids[7]));
+        a.commit();
+        assert_eq!(a.all(t).len(), 499);
+    }
+}
+
+#[test]
+fn rows_added_together_say_which_one_was_there() {
+    let (mut a, _, t) = two(&["id"], true);
+    a.rows(t, vec![row(1, "a"), row(2, "b")]);
+    let index = a.rel(t).indexes[1];
+    let owner = a.rel(t).indexes[0];
+    let first = a.all(t)[0].id.clone();
+    let some =
+        |rows: &[(i32, &str)]| rows.iter().map(|(id, n)| Row(row(*id, n))).collect::<Vec<_>>();
+    // The key of another row, in its place; the name of another; and two of them with the same key, the first of all to fail.
+    let cases = [
+        (some(&[(3, "c"), (4, "d"), (1, "e"), (5, "a")]), 2, owner, Some(first.clone())),
+        (some(&[(3, "c"), (4, "a"), (5, "e")]), 1, index, Some(first)),
+        (some(&[(3, "c"), (4, "d"), (3, "e"), (1, "f")]), 2, owner, None),
+        (some(&[(3, "c"), (4, "c")]), 1, index, None),
+    ];
+    for (rows, place, of, holder) in cases {
+        a.begin();
+        let (at, outcome) = a.insert_all(t, &rows).unwrap_err();
+        let WriteOutcome::Duplicate { index, existing } = outcome else { panic!("{outcome:?}") };
+        assert_eq!((at, index), (place, of));
+        if holder.is_some() {
+            assert_eq!(existing, holder);
+        }
+        a.rollback();
+    }
+    assert_eq!(a.all(t).len(), 2);
+}
+
+#[test]
+fn changes_made_together_are_one_batch() {
+    for key in [&[][..], &["id"]] {
+        let (mut a, _, t) = two(key, true);
+        a.rows(t, (0..300).map(|i| row(i, &format!("n{i}"))).collect());
+        let old = a.all(t);
+        let changes: Vec<Change> = (0..300)
+            .zip(&old)
+            .map(|(i, stored)| match i % 3 {
+                0 => Change::Update(stored.id.clone(), Row(row(i, &format!("m{i}")))),
+                1 => Change::Update(stored.id.clone(), Row(row(i + 1000, &format!("n{i}")))),
+                _ => Change::Delete(stored.id.clone()),
+            })
+            .chain([Change::Insert(Row(row(5000, "new")))])
+            .collect();
+        a.begin();
+        let ids = a.change_all(t, &changes).unwrap();
+        assert_eq!(ids.len(), 301);
+        a.next();
+        let mut left = a.firsts(t, ScanSpec::default());
+        left.sort_unstable();
+        let mut wanted: Vec<i32> =
+            (0..100).flat_map(|i| [3 * i, 3 * i + 1001]).chain([5000]).collect();
+        wanted.sort_unstable();
+        assert_eq!(left, wanted);
+        // Each one is where it says, and the names that were left can be used again.
+        done(a.delete(t, &ids[1]));
+        done(a.insert(t, row(9000, "n0")));
+        a.commit();
+        assert_eq!(a.all(t).len(), 201);
+    }
+}
+
+#[test]
+fn a_change_does_not_wait_for_a_lock_of_its_own() {
+    let kv = MemoryKv::new();
+    let mut a = Db::new(&kv);
+    let t = a.table(&COLUMNS, &["id"]);
+    a.rows(t, (0..40).map(|i| row(i, "a")).collect());
+    let all = a.all(t);
+    a.begin();
+    for (count, changes) in [(1, 0..1), (1, 1..2), (1, 2..30)] {
+        let before = kv.batches();
+        match changes.len() {
+            1 if changes.start == 0 => drop(done(a.update(t, &all[0].id, row(0, "b")))),
+            1 => drop(done(a.delete(t, &all[1].id))),
+            _ => {
+                let changes: Vec<_> = changes.map(|i| Change::Delete(all[i].id.clone())).collect();
+                a.change_all(t, &changes).unwrap();
+            }
+        }
+        assert_eq!(kv.batches() - before, count);
+    }
+    a.commit();
+    assert_eq!(a.all(t).len(), 11);
+}
+
+#[test]
+fn changes_that_cannot_go_together_write_nothing() {
+    let (mut a, mut b, t) = two(&["id"], true);
+    a.rows(t, vec![row(1, "a"), row(2, "b"), row(3, "c"), row(4, "d")]);
+    let old = a.all(t);
+    b.begin();
+    let changed = b.all(t);
+    done(b.update(t, &changed[3].id, row(4, "e")));
+    b.commit();
+    let update = |at: usize, id, name: &str| Change::Update(old[at].id.clone(), Row(row(id, name)));
+    let delete = |at: usize| Change::Delete(old[at].id.clone());
+    for wrong in [
+        // The key of a row that stays, that of one that goes with it, the name of another, the same row twice, and a row that
+        // another transaction changed.
+        update(1, 3, "b"),
+        update(1, 1, "b"),
+        update(1, 2, "c"),
+        delete(0),
+        delete(3),
+    ] {
+        a.begin();
+        assert_eq!(a.change_all(t, &[delete(0), wrong]), None);
+        a.next();
+        assert_eq!(a.firsts(t, ScanSpec::default()), [1, 2, 3, 4]);
+        a.commit();
+    }
+}
+
+#[test]
+fn the_rows_that_have_the_keys_of_new_ones_are_found_together() {
+    let (mut a, _, t) = two(&["id"], true);
+    let (key, name) = (a.rel(t).indexes[0], a.rel(t).indexes[1]);
+    a.rows(t, vec![row(1, "a"), row(2, "b"), row(3, "c")]);
+    let old = a.all(t);
+    let id = |at: usize| Some(old[at].id.clone());
+    let new = [Row(row(1, "z")), Row(row(9, "b")), Row(row(8, "y")), Row(row(3, "a"))];
+    a.begin();
+    let found = a.holders(t, &new, &[key]).unwrap();
+    assert_eq!(found, [id(0), None, None, id(2)]);
+    let found = a.holders(t, &new, &[name]).unwrap();
+    assert_eq!(found, [None, id(1), None, id(0)]);
+    // Of two indexes, any of the rows will do: the change that is made with it says the rest.
+    let found = a.holders(t, &new, &[key, name]).unwrap();
+    assert_eq!(found[..3], [id(0), id(1), None]);
+    assert!(found[3] == id(0) || found[3] == id(2));
+    a.commit();
+    // A row that moved is left for each one to say.
+    a.begin();
+    done(a.update(t, &old[0].id, row(7, "a")));
+    a.next();
+    assert_eq!(a.holders(t, &new, &[key]), None);
+    a.commit();
 }
 
 #[test]

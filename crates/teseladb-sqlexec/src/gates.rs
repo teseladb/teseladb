@@ -9,9 +9,7 @@
 pub fn every_node_at_least(recorded: impl IntoIterator<Item = Option<u16>>, least: u16) -> bool {
     recorded.into_iter().all(|protocol| match protocol {
         Some(protocol) => protocol >= least,
-        // Faulty variant (025 FR-056, lane SIM1): a node that recorded nothing counts as reading every protocol; the
-        // simulator's `sql-exchange` workload sends a chained stage to a node of the build before that just joined.
-        None => cfg!(teseladb_bug = "sql_gate_counts_unrecorded_nodes"),
+        None => false,
     })
 }
 

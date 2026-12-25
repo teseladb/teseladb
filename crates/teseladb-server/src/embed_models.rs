@@ -6,7 +6,7 @@
 //!   ([`put_part`]) and has the whole file checked here ([`check_part`]); the other nodes make theirs from the system
 //!   collection. A node kept in memory holds its copies in memory.
 //! - The keeper ([`spawn`]), a task of shard 0, reads the catalog every [`EVERY`]: it checks the copy of each loaded
-//!   model at its start, makes it again from the system collection when it is missing or does not match, maps it once
+//!   model at its start, makes it again from the store of the node when it is missing or does not match, maps it once
 //!   per process read-only, and in the pool of blocking calls (023 FR-029) pages it in and locks it with `mlock`, with
 //!   a warning in the log when the system refuses the lock, before it announces the copy with its memory of models
 //!   left; it drops the copies of the models that retire, and deletes the loads that got no portion for
@@ -40,17 +40,31 @@ use teseladb_io::engine::CoreInput;
 use teseladb_io::engine::wait::off_shard;
 use teseladb_meta::command::{Group0Command, NodeState};
 use teseladb_meta::embedding_models::{
-    ArchValue, ModelCopy, ModelEntry, ModelKind, ModelLevel, ModelSource, ModelState, StateChange,
+    ArchValue, EmbeddingModels, ModelCopy, ModelEntry, ModelKind, ModelLevel, ModelSource,
+    ModelState, StateChange,
 };
 use teseladb_meta::group0::Group0Sm;
 use teseladb_sys::model_map::ModelMap;
-use teseladb_wire::commands::Backend;
-use teseladb_wire::commands::embedding_models::{EmbedModelsView, hex, read_portion, sweep};
+use teseladb_types::NodeId;
 
-use crate::backend::{NodeHandle, ServerBackend};
 use crate::catalog_ops::{CatalogAnswer, CatalogReq};
 use crate::embed_prepare::{ModelBytes, PreparedGraph};
 use crate::logic::NodeMsg;
+use crate::model_catalog::{hex, sweep};
+use crate::model_store::ModelStore;
+use crate::node_client::NodeClient;
+use crate::node_handle::NodeHandle;
+
+/// What the node reads of Group 0: the catalog with what each node announced, and the nodes that are not removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmbedModelsView {
+    /// The catalog.
+    pub models: EmbeddingModels,
+    /// The nodes that are not removed.
+    pub live: Vec<NodeId>,
+    /// The embedding providers of every tenant, their keys sealed (FR-062).
+    pub providers: teseladb_meta::embedding_providers::EmbeddingProviders,
+}
 
 /// The folder of the copies in the data directory.
 pub const COPIES_DIR: &str = "embed-models";
@@ -157,22 +171,13 @@ pub fn pin_builtin_tables(tables: &[&'static [u8]]) {
     }
 }
 
-/// What the commands read of `sm`: the catalog, the nodes that are not removed, and the namespace and name of the
-/// search indexes the models' pins name.
+/// What the commands read of `sm`: the catalog and the nodes that are not removed.
 #[must_use]
 pub fn view_of(sm: &Group0Sm) -> EmbedModelsView {
     let live = sm.nodes.values().filter(|n| n.state != NodeState::Removed).map(|n| n.id).collect();
-    let pins: BTreeSet<_> =
-        sm.embedding_models.models.values().flat_map(|e| e.pinned_by.keys().copied()).collect();
-    let mut pinned_names = BTreeMap::new();
-    for s in sm.indexes.search.values().filter(|s| pins.contains(&s.id)) {
-        let ns = sm.catalog.by_number(s.collection).map(|(ns, _)| format!("{}.{}", ns.db, ns.coll));
-        pinned_names.insert(s.id, (ns.unwrap_or_default(), s.name.clone()));
-    }
     EmbedModelsView {
         models: (*sm.embedding_models).clone(),
         live,
-        pinned_names,
         providers: (*sm.embedding_providers).clone(),
     }
 }
@@ -446,7 +451,7 @@ pub fn spawn(h: NodeHandle, keep: Keep) -> Option<crate::client_tasks::Task> {
     let body = Box::new(move |stop: &crate::client_tasks::TaskStop| {
         let mut k = Keeper {
             dir: h.data_dir.clone(),
-            backend: ServerBackend::new(h.clone(), u64::MAX - 26).cancelled_by(stop.flag()),
+            client: NodeClient::new(h.clone(), u64::MAX - 26).cancelled_by(stop.flag()),
             h,
             keep,
             held: BTreeMap::new(),
@@ -466,7 +471,7 @@ pub fn spawn(h: NodeHandle, keep: Keep) -> Option<crate::client_tasks::Task> {
 struct Keeper {
     h: NodeHandle,
     dir: Option<PathBuf>,
-    backend: ServerBackend,
+    client: NodeClient,
     keep: Keep,
     held: BTreeMap<[u8; 32], Held>,
     announced: Option<(BTreeSet<ModelCopy>, u64)>,
@@ -478,9 +483,7 @@ struct Keeper {
 
 impl Keeper {
     fn pass(&mut self) {
-        let view = self.backend.embed_models();
-        self.backend.end_operation();
-        let Ok(view) = view else { return };
+        let Ok(view) = self.client.models() else { return };
         let wanted: BTreeMap<[u8; 32], ModelEntry> = view
             .models
             .models
@@ -512,10 +515,9 @@ impl Keeper {
         }
         self.announce();
         if Instant::now() >= self.next_sweep {
-            let now = i64::try_from(self.backend.wall_ms()).unwrap_or(i64::MAX);
             let abandon = u64::try_from(self.keep.abandon.as_millis()).unwrap_or(u64::MAX);
-            let _ = sweep(&mut self.backend, &self.h.sessions, now, abandon);
-            self.backend.end_operation();
+            // One that failed is swept by the next pass, or by another node.
+            let _ = sweep(&mut self.client, crate::clock::wall_ms(), abandon);
             self.next_sweep = Instant::now() + SWEEP_EVERY;
         }
     }
@@ -539,8 +541,8 @@ impl Keeper {
         });
     }
 
-    /// The copy of `e`: the file of the data directory if it matches, else made again from the system collection;
-    /// `None` while the collection does not have every portion yet.
+    /// The copy of `e`: the file of the data directory if it matches, else made again from the store of the node;
+    /// `None` while the store does not have every portion yet.
     fn make(&mut self, e: &ModelEntry) -> Result<Option<Held>, String> {
         let copy = ModelCopy { name: e.name.clone(), version: e.version, sha256: e.sha256 };
         let sha = e.sha256;
@@ -579,7 +581,7 @@ impl Keeper {
                 }
                 let b = ModelBytes::Heap(heap);
                 if !ModelFile::parse(b.bytes()).is_ok_and(|m| *m.digest() == sha) {
-                    return Err("the system collection's portions do not make the file".to_owned());
+                    return Err("the portions of the store do not make the file".to_owned());
                 }
                 b
             }
@@ -603,14 +605,13 @@ impl Keeper {
         Ok(Some(held))
     }
 
-    /// Reads the portions of the file `sha` from the system collection in order, up to the length its header gives,
+    /// Reads the portions of the file `sha` from the store of the node in order, up to the length its header gives,
     /// and hands each to `put`; `false` while one is missing.
     fn rebuild(
         &mut self,
         sha: &[u8; 32],
         mut put: impl FnMut(u64, &[u8]) -> Result<(), String>,
     ) -> Result<bool, String> {
-        let shared = self.h.sessions.clone();
         let (mut at, mut head) = (0u64, Vec::with_capacity(HEADER_TOTAL.end));
         loop {
             let total = head
@@ -620,8 +621,7 @@ impl Keeper {
             if total.is_some_and(|t| at >= t) {
                 return Ok(true);
             }
-            let portion = read_portion(&mut self.backend, &shared, sha, at);
-            self.backend.end_operation();
+            let portion = ModelStore(&mut self.client).portion(sha, at);
             let Some(bytes) = portion.map_err(|e| e.errmsg)?.filter(|b| !b.is_empty()) else {
                 return Ok(false);
             };

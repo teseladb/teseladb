@@ -18,7 +18,7 @@ use teseladb::engine::core::coroutine::make_coroutine;
 use teseladb::engine::core::future::{ExceptionPtr, Future, make_ready_future};
 use teseladb::engine::core::reactor::engine_is_ready;
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
-use teseladb_io::engine::{EngineConfig, EnginePost, NodeEngine};
+use teseladb_io::engine::{AioShare, EngineConfig, EnginePost, NodeEngine};
 
 /// The error of [`call`] and [`spawn`] when no engine runs in the process.
 pub const NO_ENGINE: &str = "the node's engine is not running";
@@ -72,8 +72,12 @@ pub fn with_engine<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     if runner().is_ok() {
         return Ok(f());
     }
-    let cfg =
-        EngineConfig { shards: 1, memory: Some(START_ENGINE_MEMORY), ..EngineConfig::default() };
+    let cfg = EngineConfig {
+        shards: 1,
+        memory: Some(START_ENGINE_MEMORY),
+        aio: AioShare::Command,
+        ..EngineConfig::default()
+    };
     let engine = NodeEngine::start(&cfg).map_err(|e| format!("the engine: {e}"))?;
     install(Arc::new(NodeRunner(engine.poster())));
     let out = f();

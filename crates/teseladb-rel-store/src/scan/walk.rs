@@ -91,6 +91,32 @@ impl Walk {
 
     /// The next key in a direction with its value.
     pub fn next(&mut self, direction: Direction) -> SqlResult<Option<(Vec<u8>, KvValue)>> {
+        let Some((at, key, value)) = self.step(direction)? else { return Ok(None) };
+        self.place = Place::At(at, key.clone());
+        Ok(Some((key, value)))
+    }
+
+    /// Reads up to so many keys in a direction, each with its place and its value.
+    pub fn read(
+        &mut self,
+        direction: Direction,
+        most: usize,
+    ) -> SqlResult<Vec<(usize, Vec<u8>, KvValue)>> {
+        let mut found = Vec::new();
+        while found.len() < most {
+            match self.step(direction)? {
+                Some(entry) => found.push(entry),
+                None => return Ok(found),
+            }
+        }
+        if let Some((at, key, _)) = found.last() {
+            self.place = Place::At(*at, key.clone());
+        }
+        Ok(found)
+    }
+
+    /// The next key with its span and its value. The place stays where it was, unless there are no more.
+    fn step(&mut self, direction: Direction) -> SqlResult<Option<(usize, Vec<u8>, KvValue)>> {
         if self.cursor.as_ref().is_some_and(|(_, _, d)| *d != direction) {
             self.cursor = None;
         }
@@ -111,8 +137,7 @@ impl Walk {
                 None => None,
             };
             if let Some((key, value)) = found {
-                self.place = Place::At(at, key.clone());
-                return Ok(Some((key, value)));
+                return Ok(Some((at, key, value)));
             }
             self.cursor = None;
             span = match direction {

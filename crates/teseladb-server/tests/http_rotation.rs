@@ -1,6 +1,6 @@
-//! 013 T052 (FR-036, SC-008): after `rotateCertificates` the HTTP port of 019 serves the new
-//! certificate to the new connections, and so does `teseladb admin cert rotate`, over HTTP/1.1 and HTTP/2 with their protocol still agreed,
-//! and a request on a connection open before the rotation still gets its answer.
+//! 013 T052 (FR-036, SC-008): after `teseladb admin cert rotate` the HTTP port of 019 serves the new certificate to the new
+//! connections, over HTTP/1.1 and HTTP/2 with their protocol still agreed, and a request on a connection open before the
+//! rotation still gets its answer.
 #![cfg(target_os = "linux")]
 
 mod started;
@@ -11,20 +11,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use started::{dir, now_ms, ok, root_client, run_once, start_with};
-use teseladb_bson::Document;
-use teseladb_server::pki::{CA_CERT, NODE_CERT, renew_node};
+use started::{ca_of, dir, free, now_ms, run_once, start_with};
+use teseladb_server::pki::NODE_CERT;
 use teseladb_tls::{Connection, ENTROPY_LEN, Trust};
 use teseladb_x509::Certificate;
-use teseladb_x509::ext::GeneralName;
 
 const H2: &[u8] = b"h2";
 const HTTP11: &[u8] = b"http/1.1";
-
-/// A port no one listens on now.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
 
 fn disk_leaf(data: &Path) -> Vec<u8> {
     let pem = std::fs::read_to_string(data.join(NODE_CERT)).unwrap();
@@ -97,12 +90,9 @@ fn a_rotation_reaches_the_http_port_without_cutting_its_requests() {
     let d = dir("http-rotation");
     let data = d.0.join("data");
     let log = d.0.join("node.log");
-    let http = free_port();
+    let http = free().port();
     let node = start_with(&data, &log, &["--http-port", &http.to_string()]);
-    let ca = Certificate::from_pem_all(&std::fs::read_to_string(data.join(CA_CERT)).unwrap())
-        .unwrap()
-        .remove(0);
-    let mut root = root_client(node.port, &ca, &data);
+    let ca = ca_of(&data);
     let first = disk_leaf(&data);
     for protocol in [HTTP11, H2] {
         let c = Https::open(http, &ca, protocol);
@@ -112,10 +102,10 @@ fn a_rotation_reaches_the_http_port_without_cutting_its_requests() {
     // A request begins before the rotation and ends after it.
     let mut open = Https::open(http, &ca, HTTP11);
     open.send(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n");
-    let names = vec![GeneralName::Dns("localhost".to_owned()), GeneralName::Ip(vec![127, 0, 0, 1])];
-    renew_node(&data, names, now_ms() / 1000, &mut |b| teseladb_sys::fill_random(b)).unwrap();
-    let r = root.command("admin", Document::new().with("rotateCertificates", 1));
-    assert!(ok(&r), "{r:?}");
+    let data_arg = data.to_str().unwrap();
+    let (code, err) =
+        run_once(&["admin", "--node", &node.admin, "--dbpath", data_arg, "cert", "rotate"]);
+    assert_eq!(code, 0, "{err}");
     let renewed = disk_leaf(&data);
     assert_ne!(renewed, first);
     // Every new connection gets the new certificate, with its protocol.
@@ -123,16 +113,6 @@ fn a_rotation_reaches_the_http_port_without_cutting_its_requests() {
         let c = Https::open(http, &ca, protocol);
         assert_eq!(c.leaf(), renewed, "{}", String::from_utf8_lossy(protocol));
         assert_eq!(c.tls.alpn_protocol(), Some(protocol));
-    }
-    // `teseladb admin cert rotate` renews the node's certificate and reaches the port too.
-    let data_arg = data.to_str().unwrap();
-    let (code, err) =
-        run_once(&["admin", "--node", &node.admin, "--dbpath", data_arg, "cert", "rotate"]);
-    assert_eq!(code, 0, "{err}");
-    let third = disk_leaf(&data);
-    assert_ne!(third, renewed);
-    for protocol in [HTTP11, H2] {
-        assert_eq!(Https::open(http, &ca, protocol).leaf(), third);
     }
     // The connection of before keeps its certificate and gets its answer.
     open.send(b"\r\n");

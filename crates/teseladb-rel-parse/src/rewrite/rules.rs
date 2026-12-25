@@ -182,8 +182,8 @@ impl InsteadTriggers {
             return Ok(found);
         }
         let filter = [(pg_trigger::TGRELID, relation.oid.into())];
-        for row in s.catalog().scan(s, pg_trigger::TRIGGER_RELATION_ID, &filter)? {
-            let kind = i32::from(PgTrigger::of(&row)?.tgtype);
+        for row in s.catalog().known(s, pg_trigger::TRIGGER_RELATION_ID, &filter)?.iter() {
+            let kind = i32::from(PgTrigger::of(row)?.tgtype);
             let has = |bits: i32| kind & bits == bits;
             if has(pg_trigger::TRIGGER_TYPE_ROW | pg_trigger::TRIGGER_TYPE_INSTEAD) {
                 found.insert |= has(pg_trigger::TRIGGER_TYPE_INSERT);

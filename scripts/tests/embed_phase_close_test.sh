@@ -155,7 +155,7 @@ cp "$graph" "$d/.tools/embed-exported/m/onnx/model.onnx"
 out=$(run "$d" T053 2>&1) && rc=0 || rc=$?
 check "T053 passes once the graphs match their list (exit $rc)" "$rc" "$out"
 expect_gates T143 "cargo run -q --offline --release -p teseladb-sim -- --seeds 500 --workload embed"
-expect_gates T166 "check-sql-import.sh" "cargo run -q --offline --release -p teseladb-sim -- --seeds 500 --workload sql"
+expect_gates T166 "check-sql-import.sh"
 expect_gates T206 "tlc.sh spec/tla/EmbedDerived.tla" \
   "cargo run -q --offline --release -p teseladb-sim -- --seeds 1000 --workload embed"
 expect_gates T339 "miri-embed.sh" "miri-infer.sh" "check-runtime-import.sh" "test-x86_64.sh teseladb-embed" \

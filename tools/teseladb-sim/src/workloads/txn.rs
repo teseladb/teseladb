@@ -29,8 +29,7 @@ use teseladb_types::{GroupId, Nanos, NodeId};
 use teseladb_raftlog::Completions;
 
 use crate::checkers::Violation;
-use crate::checkers::doc_counts::{self, Checked};
-use crate::node::{NodeOutput, NodeSm, SmKind};
+use crate::node::{NodeOutput, SmKind};
 use crate::workloads::Workload;
 use crate::workloads::data_ship::Shipper;
 use crate::world::{Event as WorldEvent, World};
@@ -40,15 +39,9 @@ const START: &[u8] = b"\x01";
 /// Where the second range starts.
 pub const CUT: &[u8] = b"\x01m";
 const END: &[u8] = b"\x03";
+/// Value type of a transaction's write.
+const VALUE_TYPE: u8 = 1;
 const MAJORITY: WriteConcern = WriteConcern { w: W::Majority, j: true };
-/// Versions of one node and mark that a failed counts check notes at most.
-const MAX_KEY_NOTES: usize = 2_000;
-
-/// `bytes` in hexadecimal, for the notes of a trace.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// One step of a client's transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -56,8 +49,6 @@ pub enum Step {
     Read(Vec<u8>),
     /// Writes a value computed from what the transaction read so far.
     Write(Vec<u8>),
-    /// Asks the script for the steps that follow, from what the transaction read so far.
-    Expand,
     /// Commits.
     Commit,
     /// Writes the key outside the transaction with the value it has (008 T032): a plain write
@@ -65,15 +56,6 @@ pub enum Step {
     /// never fails because of them. A transaction with intents must not run it: it would wait
     /// for itself.
     Touch(Vec<u8>),
-    /// A plain write of a document mutation of `teseladb-wire` (an encoded `Bound`), outside the
-    /// transaction, routed by its first key: its answer goes to [`Script::mutated`] (015 T002).
-    Mutate(Vec<u8>),
-    /// A plain write of the value [`Script::value`] gives at the key, outside the transaction
-    /// (018): its mark, or the range's error, goes to [`Script::put`].
-    Put(Vec<u8>),
-    /// Raises the write fence of `[.0, .1)` on the range of `.0` (018 FR-002): its mark, or the
-    /// range's error, goes to [`Script::fenced`].
-    Fence(Vec<u8>, Vec<u8>),
 }
 
 /// Name of the check that no plain write fails because of an intent (008 FR-002, T032).
@@ -87,9 +69,6 @@ pub const TXN_RECOVERY: &str = "txn_recovery";
 const RECOVERY_RACE: f64 = 0.1;
 /// How often the reaper reads the records (008 FR-007 and record GC), in the run's time.
 const REAP_EVERY: Nanos = Nanos::from_millis(500);
-/// How often every live replica's counts of documents are checked (`doc_counts`, 007 FR-039),
-/// besides once right after each restart.
-const COUNTS_CHECK_EVERY: Nanos = Nanos::from_millis(25);
 /// How long a client transaction's record stays after its last activity: the reference server's 30
 /// minutes would outlast a run, so the reaper also removes records by age within it; most go
 /// earlier, once their session's next transaction exists. The checkers run with them gone.
@@ -97,16 +76,6 @@ const RECORD_TTL_MS: u64 = 10_000;
 /// How far the reaper's clock may be from the run's real time when it judges a record's age: the
 /// heavy plan jumps clocks by up to 2 s.
 const CLOCK_SLACK: Nanos = Nanos::from_millis(3_000);
-
-/// A plain write of value `.2` (type `.1`) at key `.0`.
-struct PutValue(Vec<u8>, u8, Vec<u8>);
-
-impl Mutation for PutValue {
-    fn eval(&self, _: &[Option<(u8, &[u8])>], _: Hlc) -> Result<Change, MutationError> {
-        let put = Put { key: self.0.clone(), value_type: self.1, value: self.2.clone() };
-        Ok(Change { puts: vec![put], deletes: Vec::new(), change: Vec::new(), result: Vec::new() })
-    }
-}
 
 /// A plain write that rewrites key `.0` with the value it has.
 struct Touch(Vec<u8>);
@@ -139,22 +108,6 @@ pub trait Script {
         key: &[u8],
         read: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     ) -> Option<Vec<u8>>;
-    /// The steps that follow a [`Step::Expand`], from what the transaction read so far.
-    fn expand(&mut self, _client: u32, _read: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Vec<Step> {
-        Vec::new()
-    }
-    /// The answer to a [`Step::Mutate`] of a client: the mutation's result, or the range's error.
-    fn mutated(&mut self, _client: u32, _r: Result<Vec<u8>, RangeError>) {}
-    /// The answer to a [`Step::Put`] of a client: the write's mark, or the range's error.
-    fn put(&mut self, _client: u32, _r: Result<Hlc, RangeError>) {}
-    /// The answer to a [`Step::Fence`] of a client: the fence's mark, or the range's error.
-    fn fenced(&mut self, _client: u32, _r: Result<Hlc, RangeError>) {}
-    /// The fault window ended.
-    fn healed(&mut self) {}
-    /// The value type a write at `key` stores.
-    fn value_type(&self, _key: &[u8]) -> u8 {
-        1
-    }
     /// A transaction ended: what it read and wrote, in order, and how it ended.
     fn ended(&mut self, client: u32, done: Finished);
     /// At the end of the run: the workload's checks.
@@ -188,13 +141,12 @@ pub struct Finished {
     pub in_window: bool,
 }
 
-/// Keys below the cut ([`CUT`] unless the workload sets another) are in the first range, the
-/// rest in the second.
-struct Ranges(GroupId, GroupId, &'static [u8]);
+/// Keys below the cut ([`CUT`]) are in the first range, the rest in the second.
+struct Ranges(GroupId, GroupId);
 
 impl Route for Ranges {
     fn range_of(&self, key: &[u8]) -> Option<GroupId> {
-        Some(if key < self.2 { self.0 } else { self.1 })
+        Some(if key < CUT { self.0 } else { self.1 })
     }
 }
 
@@ -208,8 +160,6 @@ enum Waiting {
     Ended,
     /// A plain write of the key.
     Touch(Vec<u8>),
-    /// A plain write of a document mutation.
-    Mutated,
 }
 
 struct Client {
@@ -234,12 +184,6 @@ enum Asker {
     Touch(u32),
     /// The push of the owner of an intent a client's plain write met.
     TouchPush(u32),
-    /// A client's plain write of a document mutation.
-    Mutate(u32),
-    /// A client's plain write of a value.
-    Put(u32),
-    /// A client's write fence.
-    Fence(u32),
     /// A lazy resolution nobody waits for.
     Nobody,
     /// A recovery of a transaction's decision, and its request.
@@ -255,8 +199,6 @@ pub struct TxnDriver {
     nodes: u32,
     core: u16,
     ranges: (GroupId, GroupId),
-    /// Where the second range starts.
-    cut: &'static [u8],
     hosts: BTreeMap<u32, RangeHost>,
     pending: BTreeMap<(u32, ReqId), Asker>,
     /// Plain writes that failed because of an intent.
@@ -292,11 +234,6 @@ pub struct TxnDriver {
     last_number: BTreeMap<u128, i64>,
     /// The first record the reaper removed without a rule that allows it.
     early: Option<String>,
-    /// When the replicas' counts of documents are checked next, how many checks compared them
-    /// with a scan, and the first that did not hold (`doc_counts`).
-    next_counts_check: Nanos,
-    counts_compared: u64,
-    counts_failure: Option<String>,
 }
 
 impl TxnDriver {
@@ -308,7 +245,6 @@ impl TxnDriver {
             nodes,
             core: (first.0 % u64::from(cores)) as u16,
             ranges: (first, second),
-            cut: CUT,
             hosts: BTreeMap::new(),
             pending: BTreeMap::new(),
             plain_failures: Vec::new(),
@@ -328,120 +264,11 @@ impl TxnDriver {
             ended_at: BTreeMap::new(),
             last_number: BTreeMap::new(),
             early: None,
-            next_counts_check: Nanos::ZERO,
-            counts_compared: 0,
-            counts_failure: None,
-        }
-    }
-
-    /// Runs the `doc_counts` check on the replicas of both ranges on `nodes` that are alive: their
-    /// exact counts against a scan, and the counts' key against the intents unresolved.
-    fn check_counts(&mut self, w: &mut World, nodes: impl IntoIterator<Item = u32>) {
-        let failed_before = self.counts_failure.is_some();
-        for node in nodes {
-            if self.counts_failure.is_some() || !w.nodes[node as usize].alive {
-                continue;
-            }
-            let Some(lsm) = w.nodes[node as usize].cores[self.core as usize].lsm.clone() else {
-                continue;
-            };
-            let Some(c) = w.paused_core(node, self.core) else { continue };
-            for g in [self.ranges.0, self.ranges.1] {
-                // A replica whose snapshot waits for its data keeps the state machine it had while
-                // its LSM is cleared and the snapshot's data ingested (data_ship): its counts are
-                // those of its old state, and say nothing of what the LSM holds until the snapshot
-                // is restored (seed 3 of `special-collections`: the isolated leader, back with
-                // its counts at entry 8, was compared with its range already cleared).
-                if c.awaited_snapshot(g).is_some() {
-                    continue;
-                }
-                let Some(NodeSm::Range(sm)) = c.state_machine(g) else { continue };
-                match doc_counts::check(g, sm, &lsm) {
-                    Ok(Checked::Compared) => self.counts_compared += 1,
-                    Ok(Checked::Skipped) => {}
-                    Err(detail) => {
-                        self.counts_failure = Some(format!("node {node}: {detail}"));
-                        break;
-                    }
-                }
-            }
-        }
-        if !failed_before && let Some(failure) = self.counts_failure.clone() {
-            self.note_keys(w, &failure);
-        }
-    }
-
-    /// Notes in a kept trace, when the counts check fails, each node's versions of the first
-    /// range: key, mark, kind, first byte of the value (its type) and length, read at the newest
-    /// mark (as the check's scan reads) and one tick below it (where a clearing's tombstones, at
-    /// the newest mark, hide nothing). It runs only in a kept trace, once the run has already
-    /// failed; a block that is not in memory ends that node's dump (its read is then queued, as
-    /// any reader's would be).
-    fn note_keys(&self, w: &mut World, failure: &str) {
-        if !w.trace.keeps() {
-            return;
-        }
-        let now = w.now();
-        w.trace.note(now, &format!("keys of the first range after the counts check: {failure}"));
-        let newest = Hlc { physical: u64::MAX, logical: u32::MAX };
-        let below = Hlc { physical: u64::MAX, logical: u32::MAX - 1 };
-        for node in 0..self.nodes {
-            let flushed = w.nodes[node as usize].cores[self.core as usize]
-                .lsm
-                .as_ref()
-                .and_then(|l| l.try_borrow().ok().map(|l| l.flushed_index(self.ranges.0)));
-            let state = w
-                .paused_core(node, self.core)
-                .map(|c| (c.awaited_snapshot(self.ranges.0).is_some(), c.status(self.ranges.0)));
-            let line =
-                format!("keys n{node} flushed {flushed:?} (awaited snapshot, status) {state:?}");
-            w.trace.note(now, &line);
-            let Some(lsm) = w.nodes[node as usize].cores[self.core as usize].lsm.clone() else {
-                w.trace.note(now, &format!("keys n{node}: no LSM open"));
-                continue;
-            };
-            for (label, at) in [("newest", newest), ("below-newest", below)] {
-                let mut lines = Vec::new();
-                let mut scan = lsm.borrow().view().scan(START, self.cut, at);
-                loop {
-                    if lines.len() >= MAX_KEY_NOTES {
-                        lines.push(format!("keys n{node} {label}: more than {MAX_KEY_NOTES}"));
-                        break;
-                    }
-                    let step = scan.next(&mut lsm.borrow_mut());
-                    match step {
-                        teseladb_lsm::Step::Item(i) => lines.push(format!(
-                            "keys n{node} {label} {} ts {}.{} {:?} type {:?} len {}",
-                            hex(&i.key),
-                            i.ts.physical,
-                            i.ts.logical,
-                            i.kind,
-                            i.value.first(),
-                            i.value.len()
-                        )),
-                        teseladb_lsm::Step::Done => {
-                            lines.push(format!("keys n{node} {label}: end"));
-                            break;
-                        }
-                        teseladb_lsm::Step::Miss(_) => {
-                            lines.push(format!("keys n{node} {label}: a block on the disk, stop"));
-                            break;
-                        }
-                        teseladb_lsm::Step::Failed(e) => {
-                            lines.push(format!("keys n{node} {label}: failed {e}"));
-                            break;
-                        }
-                    }
-                }
-                for line in &lines {
-                    w.trace.note(now, line);
-                }
-            }
         }
     }
 
     fn route(&self) -> Ranges {
-        Ranges(self.ranges.0, self.ranges.1, self.cut)
+        Ranges(self.ranges.0, self.ranges.1)
     }
 
     fn open_host(&mut self, w: &World, node: u32) {
@@ -450,14 +277,12 @@ impl TxnDriver {
             n.cores[self.core as usize].lsm.clone().expect("a core with a range opens its LSM");
         let mut host = RangeHost::new(lsm, n.hlc.clone());
         // Half the nodes write the counted format (007 FR-039), as during an upgrade: plain writes
-        // and commits of transactions both. A counted commit that resolves one transaction's
-        // intents while another's stay keeps the counts exact with intents unresolved, which the
-        // counts' key has to carry (`doc_counts`).
+        // and commits of transactions both.
         let counted = node.is_multiple_of(2);
         host.set_counted_writes(counted);
         host.set_counted_resolutions(counted);
-        host.add_range(self.ranges.0, START.to_vec(), self.cut.to_vec());
-        host.add_range(self.ranges.1, self.cut.to_vec(), END.to_vec());
+        host.add_range(self.ranges.0, START.to_vec(), CUT.to_vec());
+        host.add_range(self.ranges.1, CUT.to_vec(), END.to_vec());
         self.hosts.insert(node, host);
     }
 
@@ -476,9 +301,9 @@ impl TxnDriver {
         let (a, b) = self.ranges;
         w.add_group(
             GroupDesc { group: a, voters: voters.clone(), learners: vec![] },
-            SmKind::Range(START, self.cut),
+            SmKind::Range(START, CUT),
         );
-        w.add_group(GroupDesc { group: b, voters, learners: vec![] }, SmKind::Range(self.cut, END));
+        w.add_group(GroupDesc { group: b, voters, learners: vec![] }, SmKind::Range(CUT, END));
         for node in 0..self.nodes {
             if w.nodes[node as usize].alive {
                 self.open_host(w, node);
@@ -632,138 +457,6 @@ impl TxnDriver {
         None
     }
 
-    /// Sends a client's document mutation `bound` (encoded) to the leader of its first key's range.
-    fn mutate(
-        &mut self,
-        w: &mut World,
-        client: u32,
-        bound: &[u8],
-    ) -> Option<(Asker, Result<Reply, RangeError>)> {
-        let refused =
-            |e: String| Some((Asker::Mutate(client), Err(RangeError::Mutation(MutationError(e)))));
-        let bound = match teseladb_wire::commands::mutation::Bound::decode(bound) {
-            Ok(b) => b,
-            Err(e) => return refused(e.errmsg),
-        };
-        let keys = bound.latch_keys();
-        let Some(first) = keys.first() else { return refused("a mutation without keys".into()) };
-        let g = self.route().range_of(first).expect("every key has a range");
-        let Some(node) = self.leader(w, g) else {
-            return Some((Asker::Mutate(client), Err(RangeError::NotLeader { hint: NodeId(0) })));
-        };
-        let (now, wall) = Self::times(w, node);
-        let host = self.hosts.get_mut(&node).expect("a live node has its host");
-        let core = w.cluster_core(node, self.core).expect("alive");
-        let req = WriteReq { g, keys, m: Box::new(bound), dedup: None, wc: MAJORITY };
-        let id = host.mutate(core, req, now, wall);
-        self.pending.insert((node, id), Asker::Mutate(client));
-        None
-    }
-
-    /// Sends a client's plain write `m` of `key` to the leader of its range.
-    fn plain(
-        &mut self,
-        w: &mut World,
-        (_, asker): (u32, Asker),
-        key: Vec<u8>,
-        m: Box<dyn Mutation>,
-    ) -> Option<(Asker, Result<Reply, RangeError>)> {
-        let g = self.route().range_of(&key).expect("every key has a range");
-        let Some(node) = self.leader(w, g) else {
-            return Some((asker, Err(RangeError::NotLeader { hint: NodeId(0) })));
-        };
-        let (now, wall) = Self::times(w, node);
-        let host = self.hosts.get_mut(&node).expect("a live node has its host");
-        let core = w.cluster_core(node, self.core).expect("alive");
-        let req = WriteReq { g, keys: vec![key], m, dedup: None, wc: MAJORITY };
-        let id = host.mutate(core, req, now, wall);
-        self.pending.insert((node, id), asker);
-        None
-    }
-
-    /// Sends a client's write fence of `[start, end)` to the leader of the range of `start`.
-    fn fence(
-        &mut self,
-        w: &mut World,
-        client: u32,
-        start: Vec<u8>,
-        end: Vec<u8>,
-    ) -> Option<(Asker, Result<Reply, RangeError>)> {
-        let g = self.route().range_of(&start).expect("every key has a range");
-        let Some(node) = self.leader(w, g) else {
-            return Some((Asker::Fence(client), Err(RangeError::NotLeader { hint: NodeId(0) })));
-        };
-        let (now, _) = Self::times(w, node);
-        let host = self.hosts.get_mut(&node).expect("a live node has its host");
-        let core = w.cluster_core(node, self.core).expect("alive");
-        let id = host.fence(core, (g, start, end), true, now);
-        self.pending.insert((node, id), Asker::Fence(client));
-        None
-    }
-
-    /// The answer to a client's plain write of a value.
-    fn put_done(
-        &mut self,
-        w: &mut World,
-        client: u32,
-        r: Result<Reply, RangeError>,
-        script: &mut dyn Script,
-    ) {
-        let Some(c) = self.clients.get_mut(&client) else { return };
-        if c.waiting != Waiting::Mutated {
-            return;
-        }
-        let r = r.and_then(|reply| match reply {
-            Reply::Mutated { ts, .. } => Ok(ts),
-            other => Err(RangeError::Mutation(MutationError(format!("{other:?}")))),
-        });
-        script.put(client, r);
-        c.waiting = Waiting::Nothing;
-        self.advance(w, client, script);
-    }
-
-    /// The answer to a client's write fence.
-    fn fence_done(
-        &mut self,
-        w: &mut World,
-        client: u32,
-        r: Result<Reply, RangeError>,
-        script: &mut dyn Script,
-    ) {
-        let Some(c) = self.clients.get_mut(&client) else { return };
-        if c.waiting != Waiting::Mutated {
-            return;
-        }
-        let r = r.and_then(|reply| match reply {
-            Reply::Fenced { ts } => Ok(ts),
-            other => Err(RangeError::Mutation(MutationError(format!("{other:?}")))),
-        });
-        script.fenced(client, r);
-        c.waiting = Waiting::Nothing;
-        self.advance(w, client, script);
-    }
-
-    /// The answer to a client's document mutation: the script takes it and the client goes on.
-    fn mutate_done(
-        &mut self,
-        w: &mut World,
-        client: u32,
-        r: Result<Reply, RangeError>,
-        script: &mut dyn Script,
-    ) {
-        let Some(c) = self.clients.get_mut(&client) else { return };
-        if c.waiting != Waiting::Mutated {
-            return;
-        }
-        let result = r.and_then(|reply| match reply {
-            Reply::Mutated { result, .. } => Ok(result),
-            other => Err(RangeError::Mutation(MutationError(format!("{other:?}")))),
-        });
-        script.mutated(client, result);
-        c.waiting = Waiting::Nothing;
-        self.advance(w, client, script);
-    }
-
     /// The answer to a client's plain write: done, a wait for the owner of an intent, or a
     /// failure because of it, which the check reports.
     fn touch_done(
@@ -834,49 +527,20 @@ impl TxnDriver {
             }
             Step::Write(key) => {
                 let value = script.value(client, &key, &c.read);
-                let value_type = script.value_type(&key);
-                let op = value
-                    .clone()
-                    .map_or(IntentOp::Delete, |v| IntentOp::Put { value_type, value: v });
+                let op = value.clone().map_or(IntentOp::Delete, |v| IntentOp::Put {
+                    value_type: VALUE_TYPE,
+                    value: v,
+                });
                 c.done.ops.push(Op::Write(key.clone(), value));
-                let route = Ranges(self.ranges.0, self.ranges.1, self.cut);
+                let route = Ranges(self.ranges.0, self.ranges.1);
                 match c.coord.write(&route, vec![(key, op)]) {
                     Ok(_) => c.waiting = Waiting::Written,
                     Err(_) => self.fail(w, client),
                 }
             }
-            Step::Expand => {
-                let more = script.expand(client, &c.read);
-                let at = c.at;
-                c.steps.splice(at..at, more);
-                return self.advance(w, client, script);
-            }
             Step::Touch(key) => {
                 c.waiting = Waiting::Touch(key.clone());
                 if let Some((asker, r)) = self.touch(w, client, key) {
-                    self.answer(w, asker, r, script);
-                }
-                return;
-            }
-            Step::Mutate(bound) => {
-                c.waiting = Waiting::Mutated;
-                if let Some((asker, r)) = self.mutate(w, client, &bound) {
-                    self.answer(w, asker, r, script);
-                }
-                return;
-            }
-            Step::Put(key) => {
-                c.waiting = Waiting::Mutated;
-                let value = script.value(client, &key, &c.read).unwrap_or_default();
-                let m = Box::new(PutValue(key.clone(), script.value_type(&key), value));
-                if let Some((asker, r)) = self.plain(w, (client, Asker::Put(client)), key, m) {
-                    self.answer(w, asker, r, script);
-                }
-                return;
-            }
-            Step::Fence(start, end) => {
-                c.waiting = Waiting::Mutated;
-                if let Some((asker, r)) = self.fence(w, client, start, end) {
                     self.answer(w, asker, r, script);
                 }
                 return;
@@ -992,7 +656,7 @@ impl TxnDriver {
             Asker::Nobody => {}
             Asker::Coord(client, no) => {
                 if let Some(c) = self.clients.get_mut(&client) {
-                    c.coord.on_reply(&Ranges(self.ranges.0, self.ranges.1, self.cut), no, r);
+                    c.coord.on_reply(&Ranges(self.ranges.0, self.ranges.1), no, r);
                     self.flush(w, client, script);
                 }
             }
@@ -1010,9 +674,6 @@ impl TxnDriver {
             Asker::Push(client) => self.push_done(w, client, r, script),
             Asker::Touch(client) => self.touch_done(w, client, r, script),
             Asker::TouchPush(client) => self.touch_pushed(w, client, r, script),
-            Asker::Mutate(client) => self.mutate_done(w, client, r, script),
-            Asker::Put(client) => self.put_done(w, client, r, script),
-            Asker::Fence(client) => self.fence_done(w, client, r, script),
         }
     }
 
@@ -1096,10 +757,6 @@ impl TxnDriver {
         }
         self.step_recoveries(w);
         self.reap(w);
-        if w.now() >= self.next_counts_check {
-            self.next_counts_check = w.now() + COUNTS_CHECK_EVERY;
-            self.check_counts(w, 0..self.nodes);
-        }
         let clients: Vec<u32> = self.clients.keys().copied().collect();
         for client in clients {
             let route = self.route();
@@ -1147,8 +804,6 @@ impl TxnDriver {
             w.settle(node, core);
         }
         self.open_host(w, node);
-        // The ranges as the node opened them again, from their local keys.
-        self.check_counts(w, [node]);
     }
 
     /// Reads the records on their range's leader when it is time.
@@ -1313,21 +968,9 @@ impl<S: Script> TxnWorkload<S> {
         TxnWorkload { name, driver: TxnDriver::new(nodes, cores), script, clients }
     }
 
-    /// The workload with its second range starting at `cut`.
-    pub fn with_cut(mut self, cut: &'static [u8]) -> Self {
-        self.driver.cut = cut;
-        self
-    }
-
     /// Transactions committed, aborted and of unknown end so far.
     pub fn counts(&self) -> (u64, u64, u64) {
         self.driver.counts
-    }
-
-    /// Checks of the replicas' counts of documents that compared them with a scan so far
-    /// (`doc_counts`).
-    pub fn counts_compared(&self) -> u64 {
-        self.driver.counts_compared
     }
 }
 
@@ -1373,9 +1016,7 @@ impl<S: Script> Workload for TxnWorkload<S> {
         Ok(())
     }
 
-    fn on_heal(&mut self, _w: &mut World) {
-        self.script.healed();
-    }
+    fn on_heal(&mut self, _w: &mut World) {}
 
     fn finish(&mut self, _w: &mut World) -> Result<(), Violation> {
         if let Some(first) = self.driver.plain_failures.first() {
@@ -1387,9 +1028,6 @@ impl<S: Script> Workload for TxnWorkload<S> {
             });
         }
         self.driver.check_recoveries()?;
-        if let Some(detail) = &self.driver.counts_failure {
-            return Err(Violation::safety(doc_counts::CHECKER, detail.clone()));
-        }
         self.script.finish()
     }
 }
@@ -1470,9 +1108,6 @@ mod tests {
         let mut s = Quiet::default();
         let err = || Err(RangeError::Timeout);
         // No such client: every answer is dropped.
-        d.put_done(&mut w, 9, err(), &mut s);
-        d.fence_done(&mut w, 9, err(), &mut s);
-        d.mutate_done(&mut w, 9, err(), &mut s);
         d.touch_done(&mut w, 9, err(), &mut s);
         d.touch_pushed(&mut w, 9, err(), &mut s);
         d.read_done(&mut w, 9, err(), &mut s);
@@ -1485,9 +1120,6 @@ mod tests {
         assert!(d.clients.is_empty() && s.ended.is_empty());
         // A client that waits for something else keeps waiting for it.
         client(&mut d, &w, 1, vec![Step::Commit], Waiting::Written);
-        d.put_done(&mut w, 1, err(), &mut s);
-        d.fence_done(&mut w, 1, err(), &mut s);
-        d.mutate_done(&mut w, 1, err(), &mut s);
         d.touch_done(&mut w, 1, err(), &mut s);
         d.touch_pushed(&mut w, 1, err(), &mut s);
         d.read_done(&mut w, 1, err(), &mut s);
@@ -1500,42 +1132,10 @@ mod tests {
     }
 
     #[test]
-    fn plain_answers_reach_the_script_s_defaults() {
+    fn a_client_without_steps_begins_nothing_and_a_running_one_is_not_retired() {
         let (mut w, mut d) = setup();
         let mut s = Quiet::default();
-        let ts = Hlc { physical: 5, logical: 0 };
-        for (i, answer) in [
-            Ok(Reply::Mutated { ts, change: vec![], result: vec![], entry: None }),
-            Ok(Reply::Fenced { ts }),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            client(&mut d, &w, 1, vec![], Waiting::Mutated);
-            match i {
-                0 => d.put_done(&mut w, 1, answer.clone(), &mut s),
-                _ => d.fence_done(&mut w, 1, answer.clone(), &mut s),
-            }
-            assert_eq!(waiting(&d, 1), Waiting::Nothing);
-            client(&mut d, &w, 1, vec![], Waiting::Mutated);
-            d.mutate_done(&mut w, 1, answer, &mut s);
-            assert_eq!(waiting(&d, 1), Waiting::Nothing);
-        }
-        // An expansion with the default script adds nothing.
-        client(&mut d, &w, 3, vec![Step::Expand], Waiting::Nothing);
-        d.advance(&mut w, 3, &mut s);
-        assert_eq!(d.clients[&3].steps.len(), 1);
-    }
-
-    #[test]
-    fn mutations_without_a_bound_or_a_leader_are_refused_at_once() {
-        let (mut w, mut d) = setup();
-        let (asker, r) = d.mutate(&mut w, 1, &[1, 2, 3]).expect("refused");
-        assert_eq!(asker, Asker::Mutate(1));
-        assert!(matches!(r, Err(RangeError::Mutation(_))), "{r:?}");
-        // Nobody leads yet: a mutation of a key is refused as for no leader.
-        let mut s = Quiet::default();
-        client(&mut d, &w, 1, vec![], Waiting::Mutated);
+        client(&mut d, &w, 1, vec![], Waiting::Written);
         d.begin(&mut w, 2, vec![]);
         assert!(!d.clients.contains_key(&2), "no steps, no transaction");
         d.retire(1, &mut s);
@@ -1624,16 +1224,5 @@ mod tests {
         wl.driver.plain_failures.push("t=1 client 0".into());
         let v = wl.finish(&mut w).expect_err("failed");
         assert_eq!(v.checker, PLAIN_WRITES);
-    }
-
-    #[test]
-    fn counts_that_differ_from_a_scan_fail_the_workload_under_their_checker() {
-        let mut wl = TxnWorkload::new("probe", (3, 1), 1, Quiet::default());
-        assert_eq!(wl.counts_compared(), 0);
-        let mut w = World::cluster(1, 3, 1, false);
-        wl.finish(&mut w).expect("nothing failed");
-        wl.driver.counts_failure = Some("node 1: range 1 at entry 9: ...".into());
-        let v = wl.finish(&mut w).expect_err("failed");
-        assert_eq!((v.checker, v.liveness), (doc_counts::CHECKER, false));
     }
 }

@@ -23,6 +23,8 @@ use teseladb_rel_store::kv::{Expect, KvSource, KvWrite, Op, ReadAt, See, WriteBa
 use teseladb_rel_store::online::alone;
 
 use super::alone::{Alone, Pairs};
+use crate::channel;
+use crate::txn::keep_alive;
 
 /// The keys of a new cluster with their values, and how many numbers its counters gave.
 type Whole = (Pairs, Vec<(Vec<u8>, u64)>);
@@ -248,31 +250,48 @@ impl Founder<'_> {
     ///
     /// The statement was cancelled, or a range does not answer.
     pub fn found(&self, s: &mut Session) -> SqlResult<bool> {
-        let txn = s.txn();
         let mut rows = None;
         while self.host.committed(s, Oid::INVALID)? == 0 {
             let rows = match &rows {
                 Some(rows) => rows,
                 None => rows.insert(self.gather()?),
             };
-            txn.begin(s, Isolation::ReadCommitted, false, false)?;
-            let done = match self.write(s, rows) {
-                Ok(true) => txn.commit(s).map(|()| true),
-                Ok(false) => txn.rollback(s).map(|()| false),
-                Err(e) => {
-                    txn.rollback(s)?;
-                    Err(e)
-                }
-            };
-            match done {
+            match self.attempt(s, rows) {
                 Ok(true) => return Ok(true),
                 Ok(false) => {}
                 Err(e) if was_second(&e) => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    // Whatever got in its way, another node may have made it meanwhile.
+                    let made =
+                        self.host.committed(s, Oid::INVALID).is_ok_and(|version| version > 0);
+                    return if made { Ok(false) } else { Err(e) };
+                }
             }
             s.check()?;
         }
         Ok(false)
+    }
+
+    /// Makes it in one transaction, which says that it goes on while it lasts and is undone wherever it fails, its commit
+    /// too. `false` when another node did it first.
+    fn attempt(&self, s: &mut Session, rows: &Whole) -> SqlResult<bool> {
+        let txn = s.txn();
+        txn.begin(s, Isolation::ReadCommitted, false, false)?;
+        let written = keep_alive(s).and_then(|()| self.write(s, rows));
+        let done = match written {
+            Ok(true) => txn.commit(s).map(|()| true),
+            other => other,
+        };
+        channel::of(s)?.transaction_ended();
+        if matches!(done, Ok(true)) {
+            return done;
+        }
+        match txn.rollback(s) {
+            // The answer to its commit was lost, and it was made: the next look finds it.
+            Err(e) if e.code == states::TRANSACTION_RESOLUTION_UNKNOWN => Ok(false),
+            // The first error is the one that counts.
+            undone => done.and_then(|made| undone.map(|()| made)),
+        }
     }
 
     fn databases(&self) -> SqlResult<Vec<Oid>> {

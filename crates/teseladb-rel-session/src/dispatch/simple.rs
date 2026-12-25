@@ -12,7 +12,7 @@ use teseladb_sqlwire::rel::out;
 use teseladb_rel_txn::xact::block;
 
 use super::output::ToClient;
-use super::{check_block, ends_block, finish_command, start_command, tag, utility};
+use super::{check_block, ends_block, finish_command, logged, start_command, tag, trees, utility};
 use crate::node::activity;
 use crate::portal::{self, Completion, Definition, Same};
 use crate::{channel, encoding, prepare};
@@ -27,6 +27,8 @@ pub(super) fn query(s: &mut Session, text: &[u8]) -> SqlResult<()> {
     let text: Rc<str> = Rc::from(&*text);
     let parse = s.slot::<Pipeline>().parse;
     let statements = parse(s, &text)?;
+    trees::raw(s, &statements);
+    let was_logged = logged::query(s, &text, &statements);
     let last = statements.len().saturating_sub(1);
     for (i, raw) in statements.iter().enumerate() {
         statement(s, raw, &text, last > 0, i == last)?;
@@ -35,6 +37,7 @@ pub(super) fn query(s: &mut Session, text: &[u8]) -> SqlResult<()> {
     if statements.is_empty() {
         channel.write(s, out::empty_query)?;
     }
+    logged::query_ended(s, was_logged, &text, &statements);
     Ok(())
 }
 
@@ -58,7 +61,7 @@ fn statement(
     let (queries, _) =
         if utility::is_analyzed(raw) { portal::with_snapshot(s, analyze)? } else { analyze(s)? };
     let origin = PlannedStmtOrigin::PlanStmtStandard;
-    let statements = prepare::plan(s, &queries, CURSOR_OPT_PARALLEL_OK, None, origin)?;
+    let statements = prepare::plan(s, queries, CURSOR_OPT_PARALLEL_OK, None, origin)?;
     s.check()?;
     let tag = raw.stmt.as_ref().map_or("", tag::of);
     let (text, params) = (text.clone(), Params::default());

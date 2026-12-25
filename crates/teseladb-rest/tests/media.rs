@@ -3,7 +3,8 @@
 
 use teseladb_bson::{Document, Value};
 use teseladb_rest::media::{
-    BSON, CANONICAL_JSON, Format, JSON, MediaError, decode, encode, request_format, response_format,
+    ARROW_STREAM, BSON, CANONICAL_JSON, Format, JSON, MediaError, decode, encode, request_format,
+    response_format, wants_arrow,
 };
 
 #[test]
@@ -93,4 +94,15 @@ fn bodies_up_to_the_message_size() {
     let huge = Document::new().with("a", "x".repeat(49_000_000));
     assert!(matches!(encode(&huge, Format::Relaxed), Err(MediaError::ReplyTooLarge)));
     assert_eq!(MediaError::ReplyTooLarge.status(), 500);
+}
+
+#[test]
+fn the_arrow_reply_is_chosen_by_accept() {
+    assert_eq!(ARROW_STREAM, "application/vnd.apache.arrow.stream");
+    assert!(wants_arrow(Some("application/vnd.apache.arrow.stream")));
+    assert!(wants_arrow(Some("application/json;q=0.5, application/vnd.apache.arrow.stream")));
+    assert!(!wants_arrow(Some("application/json, application/vnd.apache.arrow.stream;q=0.5")));
+    assert!(!wants_arrow(Some("application/vnd.apache.arrow.stream;q=0")));
+    assert!(!wants_arrow(Some("*/*")), "a wildcard keeps the JSON reply");
+    assert!(!wants_arrow(None));
 }

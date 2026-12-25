@@ -7,13 +7,15 @@ use std::time::Instant;
 
 use teseladb_io::engine::answer::channel;
 use teseladb_io::engine::wait;
-use teseladb_rel_catalog::lease::MAX_SKEW;
+use teseladb_rel_catalog::lease::{MAX_SKEW, Notices};
+use teseladb_rel_core::services::SchemaSeen;
 use teseladb_rel_core::{Oid, SqlError, SqlResult, states};
 use teseladb_rel_session::logical::workers::Job;
 use teseladb_rel_session::node::{Activity, Answer, Ask, Peers, shared};
 use teseladb_types::NodeId;
 
 use super::conn::Conn;
+use super::crew;
 use super::ranges::{Check, DEADLINE, PAUSE};
 use super::side::Side;
 use crate::clock::wall_ms;
@@ -34,7 +36,7 @@ pub(super) struct NodePeers {
 }
 
 /// What came of a question to a node.
-enum Asked {
+pub(super) enum Asked {
     Answered(Box<Answer>),
     /// It has no sessions of the relational layer.
     Nothing,
@@ -48,23 +50,53 @@ fn no_answer(node: NodeId) -> SqlError {
 }
 
 /// The nodes of the cluster but this one.
-fn others(side: &Side, check: Check<'_>) -> SqlResult<Vec<NodeId>> {
+pub(super) fn others(side: &Side, check: Check<'_>) -> SqlResult<Vec<NodeId>> {
     if side.node.handle.routes.nodes() <= 1 {
         return Ok(Vec::new());
     }
+    named(side, check)
+}
+
+/// The same, as Group 0 names them now.
+fn named(side: &Side, check: Check<'_>) -> SqlResult<Vec<NodeId>> {
     let (tx, rx) = channel();
     side.ranges.tell(0, NodeMsg::OtherNodes(tx));
     let nodes = side.ranges.answer(&rx, Instant::now() + DEADLINE, check)?;
     nodes.ok_or_else(|| SqlError::internal("the node does not know the others"))
 }
 
+/// Asks the others which changes of the schemas they were told of, for a node that missed some or may have. Those it did
+/// not know are told to its cores.
+pub(super) fn learn_changes(side: &Rc<Side>) -> SqlResult<()> {
+    let named = named(side, &|| Ok(()))?;
+    let peers = NodePeers { side: side.clone(), conn: None };
+    let mut answers = peers.ask(&Ask::Told(side.node.handle.node.0))?;
+    // The first one is of this node.
+    answers.remove(0);
+    if answers.iter().any(|a| matches!(a, Answer::Found(_))) {
+        // One of them does not tell this node of anything yet.
+        return Ok(());
+    }
+    // Those that are there answered.
+    let (now, mut gone) = (super::now(), None);
+    for node in named {
+        let until = shared::there_until(&side.cluster(), &side.node.root, node.0)?;
+        gone = gone.max(until.filter(|until| *until <= now));
+    }
+    let new = side.node.sessions().learn(answers, gone, now);
+    for (database, version) in new {
+        super::on_every_shard(move |side| side.schema_changes(database, version));
+    }
+    Ok(())
+}
+
 /// Whether a node is there, or may be: one that says nothing is only when its time is not over.
-fn may_be_there(side: &Rc<Side>, node: NodeId) -> SqlResult<bool> {
+pub(super) fn may_be_there(side: &Rc<Side>, node: NodeId) -> SqlResult<bool> {
     let until = shared::there_until(&side.cluster(), &side.node.root, node.0)?;
     Ok(until.is_some_and(|until| until + MAX_SKEW > super::now()))
 }
 
-fn ask_one(side: &Side, node: NodeId, ask: &[u8], check: Check<'_>) -> SqlResult<Asked> {
+pub(super) fn ask_one(side: &Side, node: NodeId, ask: &[u8], check: Check<'_>) -> SqlResult<Asked> {
     let (tx, rx) = channel();
     side.ranges.tell(0, NodeMsg::AskRel(node, ask.to_vec(), tx));
     Ok(match side.ranges.answer(&rx, Instant::now() + DEADLINE, check)?.flatten().as_deref() {
@@ -77,7 +109,7 @@ fn ask_one(side: &Side, node: NodeId, ask: &[u8], check: Check<'_>) -> SqlResult
 }
 
 /// Asks a node until it answers or its time is over.
-fn ask_until(
+pub(super) fn ask_until(
     side: &Rc<Side>,
     node: NodeId,
     ask: &[u8],
@@ -126,14 +158,28 @@ pub(super) fn answer_here(side: &Rc<Side>, ask: &Ask) -> Answer {
         Ask::Clock => return Answer::Clock(node.handle.clock.0.peek()),
         // It does not have those of the others yet.
         Ask::Strong if !node.knows_locks() => return Answer::Found(false),
+        Ask::Hire(terms, count) => return Answer::Boxes(crew::engage(side, terms, *count)),
+        Ask::Boxes { from, at, bytes } => {
+            return Answer::Boxes(crew::land(node, *from, *at, bytes));
+        }
+        // Its next change has to find who asks.
+        Ask::Told(from) if *from != node.handle.node.0 => {
+            let finds = others(side, &|| Ok(())).is_ok_and(|all| all.contains(&NodeId(*from)));
+            if !finds {
+                return Answer::Found(false);
+            }
+        }
         _ => {}
     }
-    let answer = node.sessions().answer(ask, wall_ms());
+    let mut answer = node.sessions().answer(ask, wall_ms());
+    if let Answer::Told(hears, _) = &mut answer {
+        *hears &= node.is_there();
+    }
     side.tell_over();
     match ask {
-        Ask::Changing(database) => {
-            let database = *database;
-            super::on_every_shard(move |side| side.schema_changes(database));
+        Ask::Changing(database, version) => {
+            let (database, version) = (*database, *version);
+            super::on_every_shard(move |side| side.schema_changes(database, version));
         }
         Ask::Notified(database, _) => {
             let sessions = node.sessions();
@@ -213,8 +259,11 @@ impl Peers for NodePeers {
         }
     }
 
-    fn changes(&self, database: Oid) -> u64 {
-        self.side.node.sessions().changes(database)
+    fn changes(&self, database: Oid) -> Notices {
+        // First whether it is there: when it is again, it says that it misses changes before.
+        let there = self.side.node.is_there();
+        let told = self.side.node.sessions().changes(database);
+        Notices { since: told.since.filter(|_| there), ..told }
     }
 
     fn notified(&self, database: Oid) -> u64 {
@@ -231,6 +280,14 @@ impl Peers for NodePeers {
 
     fn start(&self, job: &Job) -> bool {
         self.side.start_worker(job)
+    }
+
+    fn round(&self) -> u64 {
+        self.side.node.sessions().round()
+    }
+
+    fn schema_of(&self, backend: i32) -> Option<Rc<dyn SchemaSeen>> {
+        self.side.node.sessions().schema_of(backend)
     }
 
     fn note(&self, backend: i32, change: &mut dyn FnMut(&mut Activity)) {

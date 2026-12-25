@@ -12,6 +12,6 @@ pub mod service;
 pub mod shared;
 pub mod size;
 pub mod snapshot;
-mod stall;
+pub mod stall;
 pub mod xact;
 pub mod xid;

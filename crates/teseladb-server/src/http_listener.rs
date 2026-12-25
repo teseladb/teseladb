@@ -12,10 +12,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use crate::cluster_parameters::http::HttpOptions;
 use teseladb_http::http1::Request;
 use teseladb_http::metrics::Family;
 use teseladb_http::server::{Response, Settings};
-use teseladb_wire::commands::http_parameters::HttpOptions;
 use teseladb_x509::Certificate;
 
 use crate::tls_port::TlsPort;

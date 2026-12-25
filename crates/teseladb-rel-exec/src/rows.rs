@@ -117,6 +117,53 @@ pub(crate) fn decode(r: &mut ByteReader<'_>) -> SqlResult<Slot> {
     Ok(Slot::with_system(row, System { id, ctid, xmin, xmax: 0, table, bare: false }))
 }
 
+/// What a scan that is repeated gave first, up to `work_mem`. The scan itself stays after the last of it.
+pub(crate) struct Kept<T> {
+    items: Vec<T>,
+    /// The place of the one given last, from 1; one past the end when there were no more.
+    at: usize,
+    /// Whether they are all.
+    whole: bool,
+    /// The bytes they take and may take.
+    used: usize,
+    most: usize,
+}
+
+impl<T: Clone> Kept<T> {
+    /// Nothing yet.
+    pub fn new(s: &Session) -> Kept<T> {
+        Kept { items: Vec::new(), at: 0, whole: false, used: 0, most: work_mem(s) }
+    }
+
+    /// Goes back to the start.
+    pub fn restart(&mut self) {
+        self.at = 0;
+    }
+
+    /// The next one in a direction; `None` when it has to be read.
+    pub fn next(&mut self, direction: Direction) -> Option<Option<&T>> {
+        self.at = match direction {
+            Direction::Backward => self.at.saturating_sub(1),
+            Direction::Forward if self.at < self.items.len() => self.at + 1,
+            Direction::Forward if self.whole => self.items.len() + 1,
+            Direction::Forward => return None,
+        };
+        Some(self.at.checked_sub(1).and_then(|at| self.items.get(at)))
+    }
+
+    /// Keeps the one just read, or that there are no more; `false` when there is no room for it.
+    pub fn keep(&mut self, item: Option<&T>, size: impl Fn(&T) -> usize) -> bool {
+        self.at = self.items.len() + 1;
+        let Some(item) = item else {
+            self.whole = true;
+            return true;
+        };
+        self.used += size(item);
+        self.items.push(item.clone());
+        self.used <= self.most
+    }
+}
+
 /// The next place of a list in a direction, when the ones before `at` were given.
 pub(crate) fn step(at: &mut usize, length: usize, direction: Direction) -> Option<usize> {
     match direction {

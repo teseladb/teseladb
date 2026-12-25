@@ -41,9 +41,6 @@ targets=(
   "teseladb-sqlexec exchange_marks_fuzz"
   "teseladb-sqlexec counters_fuzz"
   "teseladb-io sql_frames_fuzz"
-  "teseladb-sql syntax_fuzz"
-  "teseladb-sql vars_fuzz"
-  "teseladb-sql archive_nans_fuzz"
   "teseladb-sqlwire placeholders_fuzz"
   "teseladb-sqlwire negotiation_fuzz"
   "teseladb-sqlwire bind_formats_fuzz"
@@ -60,6 +57,8 @@ targets=(
   "teseladb-rel-parse parse_fuzz"
   "teseladb-rel-data input_fuzz"
   "teseladb-rel-types input_fuzz"
+  "teseladb-rel-session lib:input_fuzz"
+  "teseladb-rest input_fuzz"
 )
 # The crates that build only on Linux (023 FR-007).
 linux_only=" teseladb-io teseladb-server "

@@ -4,19 +4,24 @@
 #![cfg(target_os = "linux")]
 
 mod common;
+#[path = "common/ranges.rs"]
+mod ranges;
+#[path = "common/rel_client.rs"]
+mod rel_client;
 
 use std::fs;
 use std::path::PathBuf;
 
-use common::{Client, READY, batch, config, docs, ok, until};
-use teseladb_bson::{Document, Value};
+use common::{READY, config, local};
+use rel_client::Client;
 use teseladb_io::device_log::format;
 use teseladb_io::engine::disk::DiskPlace;
 use teseladb_server::node::{Node, NodeConfig, lock_dir};
 
-const DB: &str = "logs";
 const CORES: u16 = 4;
-const DOCS: i32 = 400;
+/// Where the table is cut: a range for each core.
+const CUTS: [&str; 3] = ["(100)", "(200)", "(300)"];
+const ROWS: usize = 400;
 
 /// A data directory removed when the test ends.
 struct Dir(PathBuf);
@@ -41,6 +46,7 @@ fn start(dir: &Dir, on_thread: bool) -> Node {
         data_dir: Some(dir.0.clone()),
         cores: Some(CORES),
         log_on_thread: Some(on_thread),
+        admin_listen: Some(local()),
         ..config(Vec::new())
     };
     let lock = lock_dir(&dir.0).expect("locks the directory");
@@ -49,9 +55,16 @@ fn start(dir: &Dir, on_thread: bool) -> Node {
     node
 }
 
-fn count(c: &mut Client, coll: &str) -> Option<Value> {
-    let r = c.run(DB, Document::new().with("count", coll));
-    ok(&r).then(|| r.get("n").cloned()).flatten()
+/// Makes the table, with a range on each core: every one writes.
+fn table(node: &Node, c: &mut Client) {
+    c.run("create table c (id int primary key, v int)");
+    let at = node.admin_addr().unwrap().to_string();
+    ranges::cut(&at, "c", &CUTS);
+    ranges::spread(&at, "c", CORES);
+}
+
+fn count(c: &mut Client) -> usize {
+    c.one("select count(*) from c").parse().unwrap()
 }
 
 /// The threads of this process named `name`.
@@ -63,13 +76,12 @@ fn threads_named(name: &str) -> usize {
         .count()
 }
 
-/// Inserts `DOCS` documents from `from` on, across the partitions of the node's cores.
-fn insert(c: &mut Client, from: i32) {
-    for at in (from..from + DOCS).step_by(100) {
-        let insert = Document::new().with("insert", "c").with("documents", docs(at..at + 100));
-        let r = c.run(DB, insert);
-        assert!(ok(&r), "{r:?}");
-    }
+/// Inserts `ROWS` rows from `from` on, across the ranges of the node's cores.
+fn insert(c: &mut Client, from: usize) {
+    c.run(&format!(
+        "insert into c select i, i from generate_series({from}, {}) i",
+        from + ROWS - 1
+    ));
 }
 
 #[test]
@@ -77,14 +89,10 @@ fn a_node_with_its_log_on_a_thread_keeps_what_it_wrote_whichever_writer_starts_n
     let dir = Dir::new("restart");
     let node = start(&dir, true);
     assert_eq!(threads_named("teseladb-log"), 1, "the log's writer has its thread");
-    let mut c = Client::new(&node);
-    // A collection over the partitions of the node's cores (D-186): every core writes.
-    let r = c.run(DB, Document::new().with("create", "c"));
-    assert!(ok(&r), "{r:?}");
+    let mut c = Client::of(&node);
+    table(&node, &mut c);
     insert(&mut c, 0);
-    until("the count of what was written", || {
-        (count(&mut c, "c") == Some(Value::Int32(DOCS))).then_some(())
-    });
+    assert_eq!(count(&mut c), ROWS);
     drop(c);
     node.stop();
     assert_eq!(threads_named("teseladb-log"), 0, "the thread ends with the node");
@@ -94,24 +102,18 @@ fn a_node_with_its_log_on_a_thread_keeps_what_it_wrote_whichever_writer_starts_n
     // The writer on shard 0 reads what the thread wrote, and writes more.
     let node = start(&dir, false);
     assert_eq!(threads_named("teseladb-log"), 0);
-    let mut c = Client::new(&node);
-    until("a count after the restart", || count(&mut c, "c"));
-    assert_eq!(count(&mut c, "c"), Some(Value::Int32(DOCS)), "the documents written before");
-    insert(&mut c, DOCS);
-    until("the count of both writes", || {
-        (count(&mut c, "c") == Some(Value::Int32(2 * DOCS))).then_some(())
-    });
+    let mut c = Client::of(&node);
+    assert_eq!(count(&mut c), ROWS, "the rows written before");
+    insert(&mut c, ROWS);
+    assert_eq!(count(&mut c), 2 * ROWS);
     drop(c);
     node.stop();
 
     // And the thread reads what both wrote.
     let node = start(&dir, true);
-    let mut c = Client::new(&node);
-    until("a count after the second restart", || count(&mut c, "c"));
-    assert_eq!(count(&mut c, "c"), Some(Value::Int32(2 * DOCS)));
-    let r = c.run(DB, Document::new().with("find", "c").with("limit", 5));
-    assert!(ok(&r), "{r:?}");
-    assert_eq!(batch(&r, "firstBatch").len(), 5);
+    let mut c = Client::of(&node);
+    assert_eq!(count(&mut c), 2 * ROWS);
+    assert_eq!(c.rows("select id, v from c where id % 80 = 0").len(), 10);
     drop(c);
     node.stop();
 }

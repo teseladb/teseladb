@@ -2,7 +2,7 @@
 //! gives the changes of a slot as they are committed. There is no copy of the log of a server, so what a server that follows
 //! another asks for is refused.
 
-mod command;
+pub(crate) mod command;
 pub(crate) mod status;
 mod stream;
 

@@ -1,91 +1,61 @@
-//! `ycsb-a` to `ycsb-f` (002 FR-018, FR-019): the YCSB workloads over the wire protocol against
-//! `--target` (TeselaDB or the reference server, with the same client) or against a local cluster.
-//! The load phase inserts `--records` records of ten fields of 100 bytes; the timed phase runs the
-//! workload's mix with `--concurrency` connections, in a closed loop or at `--rate`.
+//! `ycsb-a` to `ycsb-f` (002 FR-018, FR-019): the YCSB workloads over the port of SQL against `--target`
+//! (TeselaDB or the reference server, with the same client) or against a local cluster. The load phase inserts
+//! `--records` rows of ten fields of 100 bytes; the timed phase runs the workload's mix of prepared statements with
+//! `--concurrency` connections, in a closed loop or at `--rate`.
 
-use teseladb_bson::{Document, Value};
-
+use super::tables;
 use super::ycsb_gen::{AckedCounter, FIELDS, KeyChooser, MAX_SCAN, Op, Rng, Workload, field, key};
 use crate::cli::Args;
-use crate::client::{Client, Target, doc, durable};
+use crate::client::{Client, Failure, Target, described, literal, number};
 use crate::load::{Load, drive};
 use crate::report::Report;
 
-/// Database and collection of the records.
-const DB: &str = "ycsb";
-const COLLECTION: &str = "usertable";
+/// The table of the records.
+const TABLE: &str = "usertable";
 /// Records per insert during the load phase.
 const LOAD_BATCH: u64 = 1000;
 /// Seed of the workers' sources (worker `w` uses `SEED + w`).
 const SEED: u64 = 0x5943_5342;
+/// The prepared statements of a worker: a record by its key, the records from a key on and a new record. The update of
+/// field `n` is [`update_name`].
+const READ: &str = "read";
+const SCAN: &str = "scan";
+const INSERT: &str = "insert";
 
-pub(crate) fn record(i: u64, rng: &mut Rng) -> Value {
-    Value::Document(record_doc(i, rng))
+fn update_name(field: usize) -> String {
+    format!("update{field}")
 }
 
-/// Record `i`: its key and ten fields of 100 bytes.
-pub(crate) fn record_doc(i: u64, rng: &mut Rng) -> Document {
-    let mut pairs = vec![("_id", Value::String(key(i)))];
-    let names: Vec<String> = (0..FIELDS).map(|f| format!("field{f}")).collect();
-    for n in &names {
-        pairs.push((n.as_str(), Value::String(field(rng))));
+fn columns() -> String {
+    let fields: Vec<String> = (0..FIELDS).map(|f| format!("field{f} text")).collect();
+    format!("ycsb_key text primary key, {}", fields.join(", "))
+}
+
+/// The values of record `i`: its key and ten fields of 100 bytes.
+fn record(i: u64, rng: &mut Rng) -> Vec<String> {
+    std::iter::once(key(i)).chain((0..FIELDS).map(|_| field(rng))).collect()
+}
+
+/// A worker's session, with its statements prepared.
+fn worker(addr: std::net::SocketAddr) -> Result<Client, String> {
+    let mut c = Client::connect(addr)?;
+    c.prepare(READ, &format!("select * from {TABLE} where ycsb_key = $1"))?;
+    c.prepare(
+        SCAN,
+        &format!("select * from {TABLE} where ycsb_key >= $1 order by ycsb_key limit $2"),
+    )?;
+    let params: Vec<String> = (0..=FIELDS).map(|p| format!("${}", p + 1)).collect();
+    c.prepare(INSERT, &format!("insert into {TABLE} values ({})", params.join(", ")))?;
+    for f in 0..FIELDS {
+        let text = format!("update {TABLE} set field{f} = $1 where ycsb_key = $2");
+        c.prepare(&update_name(f), &text)?;
     }
-    doc(pairs)
+    Ok(c)
 }
 
-fn insert(c: &mut Client, docs: Vec<Value>) -> Result<(), String> {
-    c.command(DB, insert_command(docs)).map(drop)
-}
-
-/// The insert of `docs` into the YCSB collection.
-fn insert_command(docs: Vec<Value>) -> Document {
-    durable(doc(vec![
-        ("insert", Value::String(COLLECTION.into())),
-        ("documents", Value::Array(docs)),
-    ]))
-}
-
-/// Inserts `docs` into the YCSB collection of a node that may still be electing its leaders.
-pub(crate) fn insert_when_ready(c: &mut Client, docs: Vec<Value>) -> Result<(), String> {
-    c.until_ready(DB, insert_command(docs))
-}
-
-fn find(c: &mut Client, filter: Value, limit: u64) -> Result<(), String> {
-    let mut pairs = vec![("find", Value::String(COLLECTION.into())), ("filter", filter)];
-    pairs.push(("sort", Value::Document(doc(vec![("_id", Value::Int32(1))]))));
-    pairs.push(("limit", Value::Int64(limit as i64)));
-    c.command(DB, doc(pairs)).map(drop)
-}
-
-fn by_id(k: String) -> Value {
-    Value::Document(doc(vec![("_id", Value::String(k))]))
-}
-
-fn update(c: &mut Client, k: String, rng: &mut Rng) -> Result<(), String> {
-    let name = format!("field{}", rng.below(FIELDS as u64));
-    let set = doc(vec![(name.as_str(), Value::String(field(rng)))]);
-    let u = doc(vec![("$set", Value::Document(set))]);
-    let one = doc(vec![("q", by_id(k)), ("u", Value::Document(u))]);
-    c.command(
-        DB,
-        durable(doc(vec![
-            ("update", Value::String(COLLECTION.into())),
-            ("updates", Value::Array(vec![Value::Document(one)])),
-        ])),
-    )
-    .map(drop)
-}
-
-/// The records of the collection (`count`), each a key YCSB numbered in order.
-fn count(c: &mut Client) -> Result<u64, String> {
-    let reply = c.command(DB, doc(vec![("count", Value::String(COLLECTION.into()))]))?;
-    let raw = teseladb_bson::RawDoc::from_bytes(&reply).map_err(|e| format!("{e:?}"))?;
-    let n = match raw.get("n") {
-        Some(teseladb_bson::RawValue::Int32(n)) => i64::from(n),
-        Some(teseladb_bson::RawValue::Int64(n)) => n,
-        other => return Err(format!("count without n: {other:?}")),
-    };
-    u64::try_from(n).map_err(|_| format!("a negative count: {n}"))
+fn update(c: &mut Client, k: &str, rng: &mut Rng) -> Result<(), Failure> {
+    let name = update_name(rng.below(FIELDS as u64) as usize);
+    c.execute(&name, &[&field(rng), k]).map(drop)
 }
 
 /// Runs workload `letter`.
@@ -99,10 +69,7 @@ pub fn run(args: &Args, letter: char) -> Result<Report, String> {
     report.push("throughput", "op/s", out.throughput(), None);
     report.push("errors", "op", out.errors as f64, None);
     report.notes.extend(notes);
-    report.notes.push(format!(
-        "target {}",
-        args.target.as_deref().unwrap_or("local cluster of three nodes")
-    ));
+    report.notes.push(described(args));
     Ok(report)
 }
 
@@ -117,22 +84,22 @@ pub fn run_on(
     let workload =
         Workload::new(letter, records).ok_or(format!("unknown YCSB workload {letter}"))?;
     let addr = target.addr()?;
+    let mut setup = Client::connect(addr)?;
     // With `--skip-load` the run phase reads and writes the records a run before loaded.
     if !args.skip_load {
-        let mut setup = Client::connect(addr)?;
-        // The collection may not exist yet.
-        let _ = setup.command(DB, doc(vec![("drop", Value::String(COLLECTION.into()))]));
+        tables::create(&mut setup, TABLE, &columns())?;
         let mut rng = Rng::new(SEED);
-        let mut i = 0;
-        while i < records {
-            let n = LOAD_BATCH.min(records - i);
-            insert(&mut setup, (i..i + n).map(|j| record(j, &mut rng)).collect())?;
-            i += n;
-        }
+        tables::load(&mut setup, TABLE, records, LOAD_BATCH, |i| {
+            let values: Vec<String> = record(i, &mut rng).iter().map(|v| literal(v)).collect();
+            values.join(", ")
+        })?;
     }
     // The inserts go on after the records already there: a run before inserted past `records`.
     let first_new = match args.skip_load {
-        true => records.max(count(&mut Client::connect(addr)?)?),
+        true => {
+            let held = number(&setup.query(&format!("select count(*) from {TABLE}"))?)?;
+            records.max(u64::try_from(held).unwrap_or(0))
+        }
         false => records,
     };
     let inserted = AckedCounter::new(first_new);
@@ -144,29 +111,30 @@ pub fn run_on(
     };
     let out = drive(
         &load,
-        |w| Ok((Client::connect(addr)?, Rng::new(SEED + 1 + w as u64))),
+        |w| Ok((worker(addr)?, Rng::new(SEED + 1 + w as u64))),
         |(c, rng)| {
             let op = workload.next_op(rng);
             // Among the keys whose insert ended, as YCSB's core workload picks them.
             let n = inserted.limit();
             let k = key(workload.keys.next(rng, n));
             match op {
-                Op::Read => find(c, by_id(k), 1)?,
-                Op::Update => update(c, k, rng)?,
+                Op::Read => drop(c.execute(READ, &[&k])?),
+                Op::Update => update(c, &k, rng)?,
                 Op::Insert => {
                     let next = inserted.next();
-                    let done = insert(c, vec![record(next, rng)]);
+                    let values = record(next, rng);
+                    let values: Vec<&str> = values.iter().map(String::as_str).collect();
+                    let done = c.execute(INSERT, &values);
                     inserted.acknowledge(next);
                     done?;
                 }
                 Op::Scan => {
-                    let from = Value::Document(doc(vec![("$gte", Value::String(k))]));
-                    let filter = Value::Document(doc(vec![("_id", from)]));
-                    find(c, filter, 1 + rng.below(MAX_SCAN))?;
+                    let limit = (1 + rng.below(MAX_SCAN)).to_string();
+                    c.execute(SCAN, &[&k, &limit])?;
                 }
                 Op::ReadModifyWrite => {
-                    find(c, by_id(k.clone()), 1)?;
-                    update(c, k, rng)?;
+                    c.execute(READ, &[&k])?;
+                    update(c, &k, rng)?;
                 }
             }
             Ok(op.name())
@@ -186,4 +154,17 @@ pub fn run_on(
         args.rate.map_or("closed loop".to_owned(), |r| format!("{r} op/s")),
     ));
     Ok((out, notes))
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_has_a_value_for_each_column() {
+        let values = record(3, &mut Rng::new(1));
+        assert_eq!(values.len(), columns().split(", ").count());
+        assert_eq!(values[0], key(3));
+    }
 }

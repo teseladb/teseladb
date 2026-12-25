@@ -1,14 +1,12 @@
 //! The searchers of the `search` and `vector` workloads (011 T004, FR-009, FR-010, FR-013, SC-002,
 //! SC-006): the
-//! `changestream` workload, whose ranges split and merge while transactions write documents on
-//! both sides of the cuts, with clients that search the documents as a node's search index does.
+//! `changes` workload, whose ranges split and merge while transactions write documents on both
+//! sides of the cuts, with clients that search the documents as a node's search index does.
 //!
 //! A searcher keeps the segments of a dynamic search index (`teseladb_search::indexer::Indexer`)
 //! or, in `vector`, of a vector index of two dimensions (`VectorIndexer`), one per range. A search takes a leader's mark as its target, then reads `[01, 02)` range by range at
-//! each range's leader after the mark its segments applied, with `IntervalRead` as the server's
-//! change reads do; the segments follow the ranges of the read and apply the newest version of
-//! each document it found. Once the read reaches the target (`segments_reached`, the test the
-//! server's search runs) the searcher runs a `text` query for one word, or an exact `$vectorSearch`
+//! each range's leader after the mark its segments applied, with [`IntervalRead`]; the segments follow the ranges of the read and apply the newest version of
+//! each document it found. Once the read reaches the target the searcher runs a `text` query for one word, or an exact `$vectorSearch`
 //! near one point, and logs what it answered.
 //!
 //! The `search_results` checker builds one segment over the committed documents at the mark the
@@ -17,15 +15,13 @@
 use std::collections::BTreeMap;
 
 use teseladb_bson::{Document, Value};
-use teseladb_changestream::changes::{Versioned, changes};
-use teseladb_changestream::read::IntervalRead;
 use teseladb_hlc::Hlc;
 use teseladb_range::host::{RangeError, Reply};
-use teseladb_wire::commands::search_ops::segments_reached;
 
 use crate::checkers::Violation;
 use crate::checkers::search_results::{self, SearchLog, Segments, Write};
-use crate::workloads::changestream::{END, START};
+use crate::workloads::changes::{END, START};
+use crate::workloads::interval::IntervalRead;
 
 /// Searchers.
 pub(crate) const SEARCHERS: u32 = 2;
@@ -75,7 +71,7 @@ pub(crate) struct Searcher {
     applied: Hlc,
     /// The search in progress: its mark and its query.
     target: Option<(Hlc, Document)>,
-    read: Option<IntervalRead<Versioned>>,
+    read: Option<IntervalRead>,
     /// The ranges of the read in flight, `[start, stop)` in key order.
     bounds: Vec<(Vec<u8>, Vec<u8>)>,
     /// Where the read in flight stops, while one is.
@@ -170,8 +166,7 @@ impl Searcher {
             return;
         };
         let Some(read) = self.read.as_mut() else { return };
-        let rows = rows.into_iter().map(|v| Versioned { key: v.key, ts: v.ts, value: v.value });
-        read.answered(stop, rows.collect(), to, oldest_intent);
+        read.answered(stop, rows, (to, oldest_intent));
         if read.next().is_none() {
             let done = self.read.take().expect("the read answered above");
             self.apply(done, tag_of);
@@ -179,14 +174,20 @@ impl Searcher {
     }
 
     /// Applies a finished read and answers the search if the segments reached its mark.
-    fn apply(&mut self, read: IntervalRead<Versioned>, tag_of: fn(&[u8]) -> Option<u64>) {
-        let (rows, resolved) = read.finish(|v| v.ts);
-        let Ok(found) = changes(rows) else { return };
+    fn apply(&mut self, read: IntervalRead, tag_of: fn(&[u8]) -> Option<u64>) {
+        let (rows, resolved) = read.finish();
         let mut newest: BTreeMap<Vec<u8>, Option<Document>> = BTreeMap::new();
-        for c in found {
-            let tag = c.doc.as_deref().and_then(tag_of);
-            self.seen.push((c.event.key.clone(), c.event.ts, tag));
-            newest.insert(c.event.key, tag.map(document_of));
+        for r in rows {
+            // Any other value is a single document's of the workload, which the index leaves out.
+            let tag = match &r.value {
+                None => None,
+                Some((_, v)) => match tag_of(v) {
+                    None => continue,
+                    tag => tag,
+                },
+            };
+            self.seen.push((r.key.clone(), r.ts, tag));
+            newest.insert(r.key, tag.map(document_of));
         }
         let bounds = std::mem::take(&mut self.bounds);
         if !self.segments.reshape(&bounds) || !self.segments.apply(newest) {
@@ -194,10 +195,7 @@ impl Searcher {
         }
         self.applied = self.applied.max(resolved);
         let Some((target, q)) = self.target.take() else { return };
-        let found = match segments_reached([resolved], target) {
-            true => self.segments.search(&q),
-            false => None,
-        };
+        let found = (resolved >= target).then(|| self.segments.search(&q)).flatten();
         let Some(found) = found else {
             self.target = Some((target, q));
             return;

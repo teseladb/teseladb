@@ -29,7 +29,7 @@ use crate::dynamic_targets::column_index;
 use crate::error;
 use crate::error::Invariant;
 use crate::join::{BoundsSink, KeyBounds};
-use crate::operator::{Batch, InputId, Inputs, Operator, StatementEnv, Step};
+use crate::operator::{Batch, InputId, Inputs, Operator, StatementEnv, Step, Took};
 use crate::sort::keys::SortKeys;
 
 const INPUT: InputId = InputId(0);
@@ -188,6 +188,8 @@ pub struct TopK {
     pending: Option<(Batch, usize)>,
     output: Option<VecDeque<Batch>>,
     threshold: Option<Threshold>,
+    /// Where it says what it took, for whoever asked.
+    told: Option<Rc<Took>>,
 }
 
 impl TopK {
@@ -207,6 +209,7 @@ impl TopK {
             pending: None,
             output: None,
             threshold: None,
+            told: None,
         })
     }
 
@@ -217,6 +220,12 @@ impl TopK {
     /// nothing.
     pub fn with_threshold(mut self, column: usize, descending: bool, sink: BoundsSink) -> Self {
         self.threshold = Some(Threshold { column, descending, sink, sent: None });
+        self
+    }
+
+    /// The same top-k, which leaves in `told` what it took.
+    pub fn with_took(mut self, told: Rc<Took>) -> Self {
+        self.told = Some(told);
         self
     }
 
@@ -307,6 +316,10 @@ impl TopK {
             self.compact()?;
         }
         let mut held = self.held();
+        if let Some(told) = &self.told {
+            told.rows.set(self.seq);
+            told.held(held);
+        }
         // Over its limit with batches whose other rows it no longer needs: it lets them go before it gives up.
         // How many rows it may keep referred to grows with the rows of a batch, and a small limit is passed
         // first.

@@ -62,7 +62,7 @@ pub fn inference_job_failed(model: &str, why: JobFailure) {
 
 /// Writes the series of the inference threads.
 pub(super) fn inference_series(out: &mut String) {
-    use crate::sql::metrics::escape;
+    use super::escape;
     let c = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
     let empty = Counts::default();
     let c = c.as_ref().unwrap_or(&empty);

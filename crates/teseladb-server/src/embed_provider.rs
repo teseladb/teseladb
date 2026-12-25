@@ -12,13 +12,13 @@ use std::cell::RefCell;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::error::{BAD_VALUE, CommandError, EMBEDDING_PROVIDER_UNAVAILABLE};
 use teseladb::engine::core::future::make_ready_future;
 use teseladb_embed::provider::{
     ApiShape, BatchLimits, ClientConfig, IndexError, Job, KeyChoice, Mode, Outcome, TextResult,
 };
 use teseladb_meta::embedding_providers::{KeyUse, ProviderApi, ProviderConfig};
 use teseladb_tls::Trust;
-use teseladb_wire::error::{BAD_VALUE, CommandError, EMBEDDING_PROVIDER_UNAVAILABLE};
 
 use crate::archive_keys::KeyCell;
 use crate::embed_outbound::{Endpoint, Network, ProviderOutbound, Target};
@@ -125,6 +125,7 @@ pub fn client_config(ask: &ProviderAsk<'_>) -> Result<(ClientConfig, Target), St
     };
     let target = Target {
         provider: format!("{}/{}", ask.tenant, ask.config.name),
+        name: ask.config.name.clone(),
         endpoint,
         timeout: Duration::from_millis(timeout_ms),
         max_connections: ask.config.max_connections as usize,
@@ -144,33 +145,7 @@ pub fn embed(
     texts: Vec<String>,
     deadline: Option<Duration>,
 ) -> Result<Vec<TextResult>, IndexError> {
-    embed_keyed(keys, ask, texts, deadline, None)
-}
-
-/// [`embed`] with the provider's `queryKey` whatever the mode: the texts of `embed()` of the SQL, which go out in
-/// the mode the statement names (`contracts/provider.md`, «Formas de la API»).
-///
-/// # Errors
-///
-/// What [`embed`] answers.
-pub fn embed_with_query_key(
-    keys: Option<&KeyCell>,
-    ask: &ProviderAsk<'_>,
-    texts: Vec<String>,
-    deadline: Option<Duration>,
-) -> Result<Vec<TextResult>, IndexError> {
-    embed_keyed(keys, ask, texts, deadline, Some(KeyChoice::Query))
-}
-
-/// [`embed`] with the key `fixed` names, or without it the one each request's mode takes.
-fn embed_keyed(
-    keys: Option<&KeyCell>,
-    ask: &ProviderAsk<'_>,
-    texts: Vec<String>,
-    deadline: Option<Duration>,
-    fixed: Option<KeyChoice>,
-) -> Result<Vec<TextResult>, IndexError> {
-    embed_with(ask, texts, deadline, key_opener(keys, ask, fixed))
+    embed_with(ask, texts, deadline, key_opener(keys, ask, None))
 }
 
 /// What opens the key of each request of `ask`: the one `fixed` names, or without it the one the request takes.
@@ -340,8 +315,8 @@ pub fn query(
     }
 }
 
-/// The vectors of the texts of `embed()` of a statement from the provider of `ask` (026 FR-056), in the mode of `ask`
-/// with the provider's `queryKey`, within its `timeoutMillis`: one after the other in `out`.
+/// The vectors of the texts of a statement from the provider of `ask` (026 FR-056), in the mode of `ask`, which chooses
+/// the key: what is kept goes with the `indexingKey` and what is searched for with the `queryKey`; until `deadline` from now: one after the other in `out`.
 ///
 /// # Errors
 ///
@@ -351,9 +326,9 @@ pub fn statement(
     keys: Option<&KeyCell>,
     ask: &ProviderAsk<'_>,
     texts: &[&str],
+    deadline: Duration,
     out: &mut Vec<f32>,
 ) -> Result<(), CommandError> {
-    let deadline = Duration::from_millis(u64::from(ask.config.timeout_ms));
     let unavailable = |why: String| {
         CommandError::new(
             EMBEDDING_PROVIDER_UNAVAILABLE,
@@ -361,8 +336,7 @@ pub fn statement(
         )
     };
     let owned = texts.iter().map(|t| (*t).to_owned()).collect();
-    let results = embed_with_query_key(keys, ask, owned, Some(deadline))
-        .map_err(|e| unavailable(describe(&e)))?;
+    let results = embed(keys, ask, owned, Some(deadline)).map_err(|e| unavailable(describe(&e)))?;
     if results.len() != texts.len() {
         return Err(unavailable(format!(
             "{} vectors came back for {} texts",

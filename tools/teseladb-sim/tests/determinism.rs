@@ -44,6 +44,8 @@ fn replay_stops_at_the_event_and_keeps_the_prefix() {
 
 /// Runs that should give one trace: SC-001 asks for a hundred.
 const RUNS: usize = 100;
+/// How many of them go at once.
+const LOTS: usize = 5;
 
 /// The arguments of the runs: every workload, seed 7, heavy faults, for as long as `online-ddl` takes to make its indexes.
 const ALL: [&str; 8] = ["--seed", "7", "--plan", "heavy", "--sim-time", "12s", "--workload", "all"];
@@ -86,7 +88,15 @@ fn a_hundred_processes_of_a_seed_give_one_trace() {
     // Separate processes: anything random outside the seeded generator (the hash order of a
     // `HashMap`, the address of an allocation, the clock) would change the trace between them.
     let bin = Path::new(env!("CARGO_BIN_EXE_teseladb-sim"));
-    let traces = traces(bin, &ALL, RUNS, "hundred", |_| {});
+    let traces: BTreeSet<_> = std::thread::scope(|scope| {
+        let lots: Vec<_> = (0..LOTS)
+            .map(|lot| {
+                let label = format!("hundred-{lot}");
+                scope.spawn(move || traces(bin, &ALL, RUNS / LOTS, &label, |_| {}))
+            })
+            .collect();
+        lots.into_iter().flat_map(|lot| lot.join().unwrap()).collect()
+    });
     assert_eq!(traces.len(), 1, "{traces:?}");
 }
 

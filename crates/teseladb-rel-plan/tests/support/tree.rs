@@ -3,11 +3,10 @@
 use std::fmt::Write;
 
 /// The fields that say nothing of a plan, or that nobody has the same.
-const IGNORED: [&str; 11] = [
+const IGNORED: [&str; 10] = [
     "location",
     "list_start",
     "list_end",
-    "parallel_safe",
     "queryId",
     "planId",
     "planOrigin",

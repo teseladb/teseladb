@@ -1,8 +1,10 @@
 //! Translated from the main loop of tcop of the reference (see NOTICE): what a session does with each message of its
 //! client. The node reads the messages, and calls [`handle`] with each one on the thread of a statement.
 
+mod checkpoint;
 mod extended;
 mod fastpath;
+mod logged;
 pub(crate) mod output;
 mod params;
 mod simple;
@@ -10,9 +12,11 @@ pub(crate) mod simple_rows;
 pub(crate) mod tag;
 #[cfg(test)]
 mod tests;
+mod trees;
 pub mod utility;
 mod wait;
 
+use teseladb_rel_core::services::SchemaInUse;
 use teseladb_rel_core::{Session, Severity, SqlError, SqlResult, states};
 use teseladb_rel_nodes::{Node, PlannedStmt, TransactionStmtKind};
 use teseladb_sqlwire::rel::frame::Message;
@@ -57,6 +61,9 @@ pub(crate) struct State {
 fn start_command(s: &mut Session) -> SqlResult<()> {
     leases::start(s);
     if !s.slot::<State>().started {
+        if !block::is_transaction_block(s) {
+            logged::begin(s);
+        }
         block::start_transaction_command(s)?;
         s.slot::<State>().started = true;
     } else if s.slot::<State>().pipelining {
@@ -182,12 +189,24 @@ pub fn handle(s: &mut Session, m: &Message) -> Flow {
     if state.ignores && m.tag != message::TERMINATE {
         return Flow::Next;
     }
-    match crate::guc::reload(s).and_then(|()| run(s, m)) {
+    let audited = logged::audited(s, m);
+    let ran = crate::guc::reload(s).and_then(|()| run(s, m));
+    if let (Some(text), Ok(channel)) = (audited, channel::of(s)) {
+        match &ran {
+            Ok(_) if logged::runs(m.tag) => channel.port().audit(&text, None),
+            Ok(_) => {}
+            Err(e) => channel.port().audit(&text, Some(e.code)),
+        }
+    }
+    match ran {
         Ok(flow) => flow,
-        Err(e) => match recover(s, &e) {
-            Ok(flow) => flow,
-            Err(_) => Flow::End,
-        },
+        Err(mut e) => {
+            if s.guc.on("exit_on_error", false) {
+                e.severity = e.severity.max(Severity::Fatal);
+            }
+            let statement = logged::failed(s, m, &e);
+            recover(s, &e, statement.as_deref()).unwrap_or(Flow::End)
+        }
     }
 }
 
@@ -242,10 +261,10 @@ fn run(s: &mut Session, m: &Message) -> SqlResult<Flow> {
 }
 
 /// After an error: tells the client, undoes the transaction and says whether the connection goes on.
-fn recover(s: &mut Session, e: &SqlError) -> SqlResult<Flow> {
+fn recover(s: &mut Session, e: &SqlError, statement: Option<&str>) -> SqlResult<Flow> {
     let channel = channel::of(s)?;
     channel.unlimit_statement();
-    channel.error(s, e)?;
+    channel.failed(s, e, statement)?;
     crate::stat::meter::failed(s, e);
     if e.code == states::T_R_DEADLOCK_DETECTED {
         crate::stat::deadlock(s);
@@ -276,6 +295,7 @@ fn recover(s: &mut Session, e: &SqlError) -> SqlResult<Flow> {
 
 /// The connection ends: undoes what it left open and drops its temporary tables.
 pub fn end(s: &mut Session) -> SqlResult<()> {
+    crate::start::ended(s);
     if let Ok(channel) = channel::of(s) {
         channel.ends();
     }
@@ -284,8 +304,43 @@ pub fn end(s: &mut Session) -> SqlResult<()> {
     if s.database.is_valid() { temporary::end(s) } else { Ok(()) }
 }
 
-/// How long the session may wait for its client, in microseconds, and the error when it waits longer.
+/// Its client has the word: a statement whose rows it reads little by little has the locks of its tables, and the rest of the
+/// schema can change meanwhile.
+pub(crate) fn rests(s: &mut Session) {
+    s.slot::<SchemaInUse>().let_go();
+}
+
+/// How long the session may wait for its client, which it does from here on, in microseconds, and the error when it waits
+/// longer, which is for [`waited`].
 pub fn idle_limit(s: &mut Session) -> Option<(i64, SqlError)> {
+    rests(s);
+    let within = s.slot::<State>().extended;
+    let ends = channel::of(s).ok().and_then(|channel| channel.time_left(within));
+    // Until its `Sync` the client is not idle.
+    let idle = if within { None } else { idle_time(s) };
+    [ends, idle].into_iter().flatten().min_by_key(|(left, _)| *left)
+}
+
+/// The client sent nothing for as long as [`idle_limit`] said: tells it why its statement or its connection ends.
+pub fn waited(s: &mut Session, e: &SqlError) -> Flow {
+    if e.severity < Severity::Fatal {
+        return recover(s, e, None).unwrap_or(Flow::End);
+    }
+    if let Ok(channel) = channel::of(s) {
+        // The client may be gone.
+        let _ = channel.error(s, e).and_then(|()| channel.flush(s));
+    }
+    Flow::End
+}
+
+/// The same for who reads the rows of a statement little by little and has the answer to all that it asked for: it is idle
+/// without a `Sync`, which would end the statement.
+pub(crate) fn reader_limit(s: &mut Session) -> Option<i64> {
+    let ends = channel::of(s).ok().and_then(|channel| channel.time_left(true));
+    [ends, idle_time(s)].into_iter().flatten().map(|(left, _)| left).min()
+}
+
+fn idle_time(s: &mut Session) -> Option<(i64, SqlError)> {
     let started = s.slot::<State>().started || block::is_transaction_block(s);
     let (name, code, message) = if started {
         (

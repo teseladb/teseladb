@@ -547,6 +547,8 @@ fn the_distance_of_two_values_is_known() {
     let cases: Vec<(Oid, Datum, Datum, f64)> = vec![
         (f::F_BRIN_MINMAX_MULTI_DISTANCE_INT2, (-3_i16).into(), 4_i16.into(), 7.0),
         (f::F_BRIN_MINMAX_MULTI_DISTANCE_INT4, i32::MIN.into(), 0.into(), 2_147_483_648.0),
+        // `oid` has the same function.
+        (f::F_BRIN_MINMAX_MULTI_DISTANCE_INT4, Oid(2).into(), Oid(9).into(), 7.0),
         (f::F_BRIN_MINMAX_MULTI_DISTANCE_INT8, 1_i64.into(), 9_i64.into(), 8.0),
         (f::F_BRIN_MINMAX_MULTI_DISTANCE_DATE, 1.into(), 9.into(), 8.0),
         (f::F_BRIN_MINMAX_MULTI_DISTANCE_TIME, 1_i64.into(), 9_i64.into(), 8.0),

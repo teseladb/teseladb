@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 
 use teseladb_rel_core::SqlResult;
 use teseladb_rel_core::ids::{pg_class, pg_proc::PROPARALLEL_SAFE};
-use teseladb_rel_nodes::{Node, RTEKind};
+use teseladb_rel_nodes::{Node, RTEKind, RangeTblEntry};
 
 use super::workers::{compute_parallel_worker, max_workers};
 use crate::info::clause::PathKey;
@@ -24,11 +24,15 @@ use crate::plan::limit::limit_needed;
 use crate::util::catalog;
 use crate::util::parallel::is_parallel_safe;
 
+/// Whether nothing of the whole query is dangerous for the workers, so nothing of a part of it is.
+fn all_is_safe(p: &Planner<'_>) -> bool {
+    p.st.glob.max_parallel_hazard == PROPARALLEL_SAFE && p.st.glob.param_exec_types.is_empty()
+}
+
 /// `is_parallel_safe` of optimizer/util/clauses.c, with the parameters a worker is given: those of the initial plans of the
 /// levels it is in.
 pub fn is_safe(p: &mut Planner<'_>, root: RootId, nodes: &[Node]) -> SqlResult<bool> {
-    // Nothing of the whole query is dangerous, so nothing of a part of it is.
-    if p.st.glob.max_parallel_hazard == PROPARALLEL_SAFE && p.st.glob.param_exec_types.is_empty() {
+    if all_is_safe(p) {
         return Ok(true);
     }
     let mut params = Vec::new();
@@ -58,7 +62,17 @@ pub fn consider(p: &mut Planner<'_>, root: RootId, rel: RelId) -> SqlResult<()> 
     if !p.st.glob.parallel_mode_ok || p.st[rel].consider_parallel {
         return Ok(());
     }
-    let rte = p.st[root].rte(p.st[rel].relid)?.clone();
+    let whole = p.st[root].rte(p.st[rel].relid)?;
+    let rte = RangeTblEntry {
+        rtekind: whole.rtekind,
+        relid: whole.relid,
+        relkind: whole.relkind,
+        tablesample: whole.tablesample.clone(),
+        subquery: whole.subquery.clone(),
+        functions: whole.functions.clone(),
+        values_lists: whole.values_lists.clone(),
+        ..RangeTblEntry::default()
+    };
     let can = match rte.rtekind {
         RTEKind::RteRelation => {
             if catalog::rel_persistence(p.s, rte.relid)? == pg_class::RELPERSISTENCE_TEMP {
@@ -84,6 +98,10 @@ pub fn consider(p: &mut Planner<'_>, root: RootId, rel: RelId) -> SqlResult<()> 
         _ => false,
     };
     if !can {
+        return Ok(());
+    }
+    if all_is_safe(p) {
+        p.st[rel].consider_parallel = true;
         return Ok(());
     }
     let quals = p.st[rel].baserestrictinfo.iter().map(|r| p.st[*r].clause.clone());

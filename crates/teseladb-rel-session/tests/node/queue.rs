@@ -5,9 +5,10 @@ use std::rc::Rc;
 use teseladb_rel_core::{Oid, SqlError};
 use teseladb_rel_session::node::Peers;
 use teseladb_rel_session::node::queue::Queue;
-use teseladb_rel_session::notify::{Bus, Notification};
+use teseladb_rel_session::notify::{Bus, Notification, deliver_now};
 
 use crate::cluster::TestCluster;
+use crate::statements::Client;
 use crate::{Conn, DB, Nodes, ROOT};
 
 struct Talker {
@@ -139,4 +140,26 @@ fn what_everyone_read_makes_room() {
     assert_eq!(a.queue.usage(&mut a.conn.kit.session).unwrap(), 0.0);
     a.notify("x", "again");
     assert_eq!(slow.heard(), [said(1, "x again")]);
+}
+
+#[test]
+fn a_session_of_the_node_hears_another_one() {
+    let mut a = Client::new();
+    let mut b = a.another();
+    let mut far = a.elsewhere();
+    assert_eq!(b.send("listen orders"), "[LISTEN]\n");
+    assert_eq!(far.send("listen orders"), "[LISTEN]\n");
+    assert_eq!(a.send("notify orders, 'one'"), "[NOTIFY]\n");
+    a.send("begin; select pg_notify('orders', 'two')");
+    assert_eq!(b.send("select 1 n"), "n\n1\n[SELECT 1]\nheard orders one \n");
+    a.send("commit");
+    deliver_now(&mut b.session).unwrap();
+    deliver_now(&mut far.session).unwrap();
+    assert_eq!(b.heard(), "heard orders two \n");
+    assert_eq!(far.heard(), "heard orders one \nheard orders two \n");
+    // Its own come before it waits for the client.
+    assert_eq!(b.send("notify orders"), "[NOTIFY]\nheard orders  \n");
+    assert_eq!(b.send("unlisten *"), "[UNLISTEN]\n");
+    a.send("notify orders, 'three'");
+    assert_eq!(b.send("select 1 n"), "n\n1\n[SELECT 1]\n");
 }

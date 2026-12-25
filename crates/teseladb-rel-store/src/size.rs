@@ -2,12 +2,13 @@
 
 use std::rc::Rc;
 
+use teseladb_keys::rel::TableSpace;
 use teseladb_rel_core::ids::pg_class;
 use teseladb_rel_core::{Oid, Relation, Session, SqlResult};
 
 use crate::kv::{KvSource, Span, SpanStats};
 use crate::store::RelStore;
-use crate::table::{Layout, space_of, storage_of};
+use crate::table::{self, Layout, space_of, storage_of};
 
 /// The bytes of a page of the reference, which `relpages` counts in.
 pub const PAGE: u64 = 8192;
@@ -37,29 +38,56 @@ pub fn orders_table(s: &mut Session, index: Oid) -> SqlResult<bool> {
     is_the_table(s, &index)
 }
 
+/// Where the rows of a table are, or the entries of an index: the keys of its table and the part of them; `None` for a
+/// relation that has none of its own.
+pub fn part_of(
+    source: &Rc<dyn KvSource>,
+    s: &mut Session,
+    rel: &Rc<Relation>,
+) -> SqlResult<Option<(TableSpace, u32)>> {
+    let (kv, at) = (source.kv(s)?, source.at(s)?);
+    Ok(Some(match rel.kind {
+        pg_class::RELKIND_RELATION | pg_class::RELKIND_MATVIEW | pg_class::RELKIND_TOASTVALUE => {
+            let space = space_of(s, rel)?;
+            (space, table::layout(s, (rel, space), &kv, at)?.part)
+        }
+        pg_class::RELKIND_INDEX => {
+            let table = s.relation(rel.table)?;
+            let space = space_of(s, &table)?;
+            // The rows of a table ordered by its primary key are the entries of this one.
+            let layout = table::layout(s, (&table, space), &kv, at)?;
+            (space, if layout.owner == rel.oid { layout.part } else { storage_of(rel)?.0 })
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// The keys of the rows of a table or of the entries of an index; `None` for a relation that has none.
+fn span(source: &Rc<dyn KvSource>, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Option<Span>> {
+    Ok(part_of(source, s, rel)?.map(|(space, part)| {
+        let (start, end) = space.part_span(part);
+        Span { start, end }
+    }))
+}
+
 /// What the ranges say of the rows of a table without its indexes, or of the entries of one of these.
 pub(crate) fn stats(
     source: &Rc<dyn KvSource>,
     s: &mut Session,
     rel: &Rc<Relation>,
 ) -> SqlResult<SpanStats> {
-    let (kv, at) = (source.kv(s)?, source.at(s)?);
-    let (space, part) = match rel.kind {
-        pg_class::RELKIND_RELATION | pg_class::RELKIND_MATVIEW | pg_class::RELKIND_TOASTVALUE => {
-            let space = space_of(s, rel)?;
-            (space, Layout::read(s, space, &kv, at)?.part)
-        }
-        pg_class::RELKIND_INDEX => {
-            let table = s.relation(rel.table)?;
-            let space = space_of(s, &table)?;
-            // The rows of a table ordered by its primary key are the entries of this one.
-            let layout = Layout::read(s, space, &kv, at)?;
-            (space, if layout.owner == rel.oid { layout.part } else { storage_of(rel)?.0 })
-        }
-        _ => return Ok(SpanStats::default()),
-    };
-    let (start, end) = space.part_span(part);
-    kv.borrow_mut().stats(&Span { start, end })
+    let Some(span) = span(source, s, rel)? else { return Ok(SpanStats::default()) };
+    source.kv(s)?.borrow_mut().stats(&span)
+}
+
+/// The same for a plan ([`crate::kv::Kv::about`]).
+pub(crate) fn about(
+    source: &Rc<dyn KvSource>,
+    s: &mut Session,
+    rel: &Rc<Relation>,
+) -> SqlResult<SpanStats> {
+    let Some(span) = span(source, s, rel)? else { return Ok(SpanStats::default()) };
+    source.kv(s)?.borrow_mut().about(&span)
 }
 
 /// The same in pages.

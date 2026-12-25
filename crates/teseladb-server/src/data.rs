@@ -30,12 +30,10 @@ use teseladb_range::host::{
     ChangesReq, Mutation, MutationError, RangeError, RangeHost, ReadSpec, Reply, ReqId, ScanReq,
     TxnReq, WriteReq,
 };
-use teseladb_range::mutate::Outcome;
-use teseladb_range::push::Piece;
+use teseladb_range::mutate::{Erase, Outcome};
 use teseladb_range::read::ReadConcern;
 use teseladb_router::route::{Answer, Router};
 use teseladb_types::{Bytes, GroupId, Nanos, NodeId};
-use teseladb_wire::commands::mutation::Sent;
 
 use crate::backup::source::Backups;
 use crate::checksums::Checksums;
@@ -115,77 +113,7 @@ pub enum DataReq {
     At(NodeId, GroupId, RemoteReq),
     /// The sizes of this core's LSM, for the metrics (004 FR-019).
     Lsm,
-    /// A scan of a range this replica leads (`.1`, a [`RemoteReq::Scan`]) whose documents go
-    /// through `.2`, the `$match`es and partial `$group` of an aggregation, on this core (010
-    /// FR-034): the answer is the partial groups, not the documents.
-    Partial(GroupId, RemoteReq, Fold),
-    /// As [`DataReq::Partial`], over the whole span of its scan: the core goes on with the next
-    /// part of `limit` documents itself, a part per step of the host, and answers once with the
-    /// partial groups of every part in key order (010 FR-034). The coordinator then waits for one
-    /// answer per range instead of one per part.
-    Folds(GroupId, RemoteReq, Fold),
-    /// A [`DataReq::Folds`] at the mark `.3`, the one its command took for all its ranges (005 FR-044): the core
-    /// reads every part at that mark, where it reads those of a [`DataReq::Folds`] at the clock's.
-    FoldsAt(GroupId, RemoteReq, Fold, Hlc),
-    /// A [`DataReq::Folds`] over the documents of the entries of an index (010 FR-034): `.1` is
-    /// the scan of the entries this range holds of the index's interval, which the core reads
-    /// first; the span from the lowest to the highest of their documents' keys, found with
-    /// `.3`, is then folded under the cap its number of keys gives it, and the core answers
-    /// once. The coordinator reads no entry and makes one trip where it made two. With `.4`, the
-    /// mark its command took for all its ranges (005 FR-044), the core reads the entries and folds
-    /// the span at that mark.
-    FoldsByIndex(GroupId, RemoteReq, Fold, teseladb_wire::commands::EntryKeys, Option<Hlc>),
-    /// The next part of the [`DataReq::Folds`] numbered `.0` this core goes on with, which it
-    /// sends to itself in the background class: the parts give way to the document operations
-    /// as each [`DataReq::Partial`] did, without a round trip to the coordinator.
-    FoldsNext(u64),
 }
-
-/// The program of an aggregation that a core runs over the documents of its range (010 FR-034),
-/// and the most documents a [`DataReq::Folds`] may examine before the core leaves its span:
-/// the cap of a span of an index scan's document keys, none for a scan of the collection.
-/// Two are equal when they are the same program.
-#[derive(Clone, Debug)]
-pub struct Fold(pub Arc<teseladb_exec::pipeline::Program>, pub Option<usize>);
-
-impl PartialEq for Fold {
-    fn eq(&self, other: &Fold) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for Fold {}
-
-/// The answer to a [`DataReq::Partial`].
-#[derive(Clone, Debug)]
-pub struct Folded {
-    /// The partial groups of the parts of a [`DataReq::Folds`] before the last, in key order.
-    pub before: Vec<Arc<teseladb_exec::pipeline::PartialGroups>>,
-    /// The partial groups of the documents read; `None` when the core declined them.
-    pub groups: Option<Arc<teseladb_exec::pipeline::PartialGroups>>,
-    /// Documents read.
-    pub examined: usize,
-    /// Where the scan of the range goes on, when it stopped at its number of documents.
-    pub next: Option<Vec<u8>>,
-    /// The core left the span of a [`DataReq::Folds`]: it held more documents than its cap
-    /// ([`Fold`], 010 FR-034). It gives no groups then.
-    pub left: bool,
-}
-
-impl PartialEq for Folded {
-    fn eq(&self, other: &Folded) -> bool {
-        let same = match (&self.groups, &other.groups) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (a, b) => a.is_none() && b.is_none(),
-        };
-        let before = self.before.len() == other.before.len()
-            && self.before.iter().zip(&other.before).all(|(a, b)| Arc::ptr_eq(a, b));
-        let rest = self.examined == other.examined && self.next == other.next;
-        same && before && rest && self.left == other.left
-    }
-}
-
-impl Eq for Folded {}
 
 /// Why a core asks its storage to flush a memtable that is not full: the node's memtables are
 /// over their budget, the core's log is over its part of the disk or of the memory, its ranges
@@ -328,8 +256,6 @@ pub enum DataReply {
     Remote(RemoteReply),
     /// The answer to a [`DataReq::Lsm`].
     Lsm(Box<LsmSizes>),
-    /// The answer to a [`DataReq::Partial`].
-    Partial(Folded),
 }
 
 /// Why a request of the node's handle failed.
@@ -349,28 +275,10 @@ pub type DataSender = Sender<Result<DataReply, RangeError>>;
 /// Who waits for a request of the host.
 enum Client {
     /// The node's handle; with the range and the request, to forward it to the leader once.
-    Local(DataSender, Option<(GroupId, RemoteReq)>),
+    Local(DataSender, Option<Box<(GroupId, RemoteReq)>>),
     /// Another node's forwarded request; with the core of this node that received it, when that
     /// is another core (007 FR-011): the answer goes back through it.
     Remote(NodeId, u64, Option<u16>),
-    /// The handle's scan for an aggregation's program (010 FR-034), of at most `.2` documents;
-    /// with `.3`, a [`DataReq::Folds`] the core goes on with to the end of its span.
-    Partial(DataSender, Fold, usize, Option<Box<Folding>>),
-    /// The scan of the entries of a [`DataReq::FoldsByIndex`], for the handle `.0`: once it is
-    /// back the core folds the span of their documents in range `.2` with `.1`, at the read
-    /// concern of the scan. With when the core took the request, on its clock, and the mark of
-    /// its command, which the scan and the fold read at (005 FR-044).
-    Entries(
-        DataSender,
-        Fold,
-        (GroupId, ReadConcern, Nanos, Option<Hlc>),
-        teseladb_wire::commands::EntryKeys,
-    ),
-    /// A scan whose rows go through work for whoever asked (`.0`), of at most `.2` documents
-    /// (010 FR-034): run here when this replica leads the range.
-    Worked(Box<Client>, crate::pushed::Work, usize),
-    /// The read of key `.1` of lookup `.0` (010 FR-027).
-    Looked(u64, usize),
 }
 
 /// Where a request another node forwarded goes ([`DataCore::remote_target`]).
@@ -388,277 +296,61 @@ pub enum RemoteTarget {
 /// A kind of read a core serves, for [`core_reads`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoreRead {
-    /// A part of a scan whose documents go back as they are.
+    /// A scan that knows nothing about transactions.
     Scan,
-    /// A part of a scan folded by an aggregation's program (010 FR-034).
-    Fold,
-    /// A part of a scan whose documents go through a filter (010 FR-027).
-    Filter,
-    /// The keys of a batch of point reads (010 FR-027).
-    Lookup,
-    /// A part of a scan with a read preference (007 FR-013).
-    FollowerScan,
-    /// A point read.
+    /// A point read that knows nothing about transactions.
     Point,
-    /// A read that knows about transactions, a point or a scan (008 FR-003).
+    /// A read that knows about transactions, a point or a scan (008 FR-003): those of the statements.
     Txn,
 }
 
 impl CoreRead {
     /// Every kind, in the order `/metrics` gives them.
-    pub const ALL: [CoreRead; 7] = [
-        CoreRead::Scan,
-        CoreRead::Fold,
-        CoreRead::Filter,
-        CoreRead::Lookup,
-        CoreRead::FollowerScan,
-        CoreRead::Point,
-        CoreRead::Txn,
-    ];
+    pub const ALL: [CoreRead; 3] = [CoreRead::Scan, CoreRead::Point, CoreRead::Txn];
 
     /// Its label in `/metrics`.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             CoreRead::Scan => "scan",
-            CoreRead::Fold => "fold",
-            CoreRead::Filter => "filter",
-            CoreRead::Lookup => "lookup",
-            CoreRead::FollowerScan => "follower_scan",
             CoreRead::Point => "point",
             CoreRead::Txn => "txn",
         }
     }
 }
 
-/// The reads the cores took since the process started, by kind, and the documents they asked
-/// for at most (the limit of a scan's part, the keys of a batch).
+/// The reads the cores took since the process started, by kind, and the rows they asked for at most.
 static CORE_READS: [std::sync::atomic::AtomicU64; CoreRead::ALL.len()] =
     [const { std::sync::atomic::AtomicU64::new(0) }; CoreRead::ALL.len()];
-static CORE_READ_DOCS: [std::sync::atomic::AtomicU64; CoreRead::ALL.len()] =
+static CORE_READ_ROWS: [std::sync::atomic::AtomicU64; CoreRead::ALL.len()] =
     [const { std::sync::atomic::AtomicU64::new(0) }; CoreRead::ALL.len()];
 
-fn note_core_read(kind: CoreRead, docs: usize) {
+fn note_core_read(kind: CoreRead, rows: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     CORE_READS[kind as usize].fetch_add(1, Relaxed);
-    CORE_READ_DOCS[kind as usize].fetch_add(u64::try_from(docs).unwrap_or(u64::MAX), Relaxed);
+    CORE_READ_ROWS[kind as usize].fetch_add(u64::try_from(rows).unwrap_or(u64::MAX), Relaxed);
 }
 
-/// The reads the cores took since the process started and the documents they asked for at
-/// most, each by kind in the order of [`CoreRead::ALL`]: which requests make the cores scan
-/// (002 run p51: 1,270 million documents scanned in 300 s, most of them with no known owner).
+/// Scans of rows of SQL that came from another node since the process started.
+static ROW_SCANS_FOR_OTHERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts a scan of rows of SQL that a session of another node asked for (034 FR-006: a worker reads in its own node).
+fn note_row_scan_for_other_node() {
+    ROW_SCANS_FOR_OTHERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The scans of rows of SQL that sessions of other nodes asked this one for, since the process started.
+#[must_use]
+pub fn row_scans_for_other_nodes() -> u64 {
+    ROW_SCANS_FOR_OTHERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The reads the cores took since the process started and the rows they asked for at most, each by kind in the order of
+/// [`CoreRead::ALL`].
 #[must_use]
 pub fn core_reads() -> [(u64, u64); CoreRead::ALL.len()] {
     use std::sync::atomic::Ordering::Relaxed;
-    std::array::from_fn(|i| (CORE_READS[i].load(Relaxed), CORE_READ_DOCS[i].load(Relaxed)))
-}
-
-/// Documents the cores read for the parts of aggregations, since the process started.
-static FOLD_DOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The documents the cores read for the parts of aggregations they folded (010 FR-034), since
-/// the process started: those of the blocks a part skipped by their zones are not read and do
-/// not count (004 FR-039).
-#[must_use]
-pub fn fold_documents() -> u64 {
-    FOLD_DOCS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub(crate) fn note_fold_documents(docs: usize) {
-    let docs = u64::try_from(docs).unwrap_or(u64::MAX);
-    FOLD_DOCS.fetch_add(docs, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Documents of those the cores read for the parts of aggregations that the program's filter
-/// ruled out where they were read, and that were not copied, since the process started.
-static FOLD_DOCS_PASSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The documents the cores read for the parts of aggregations and did not copy: the program's
-/// filter ruled them out on their stored bytes (010 FR-027). They are among
-/// [`fold_documents`].
-#[must_use]
-pub fn fold_documents_passed() -> u64 {
-    FOLD_DOCS_PASSED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Parts of a [`DataReq::Folds`] a core went on with itself, since the process started.
-static FOLDS_GONE_ON: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Parts of the aggregations' scans the cores went on with themselves, without an answer to
-/// the coordinator in between (010 FR-034), since the process started.
-pub fn folds_gone_on() -> u64 {
-    FOLDS_GONE_ON.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Spans of an index scan's document keys a core left because they held more documents than
-/// their cap.
-static FOLDS_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The spans of an index scan's document keys the cores left since the process started: each
-/// held more documents than its cap (010 FR-034).
-pub fn folds_left() -> u64 {
-    FOLDS_LEFT.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// The documents of the next part of a fold whose span may still examine `left` under its cap
-/// (010 FR-034), when a part takes `limit`; `None` is a fold without a cap. One past the cap at
-/// most: the part that passes it tells that the span holds more, and a part of its own size
-/// could end the span past the cap and fold it whole.
-pub(crate) fn part_under_cap(left: Option<usize>, limit: usize) -> usize {
-    left.map_or(limit, |left| limit.min(left.saturating_add(1)))
-}
-
-/// A [`DataReq::Folds`] the core goes on with: its range, where its span ends, its read concern,
-/// and the partial groups and documents of its parts so far.
-struct Folding {
-    g: GroupId,
-    end: Vec<u8>,
-    concern: ReadConcern,
-    before: Vec<Arc<teseladb_exec::pipeline::PartialGroups>>,
-    examined: usize,
-    /// The scan of its next part, while it waits for its [`DataReq::FoldsNext`].
-    next: Option<RemoteReq>,
-    /// When the core took it, on the core's clock (012 FR-015).
-    began: Nanos,
-    /// The mark its command took for all its ranges, which every part reads at (005 FR-044); `None`: each part
-    /// reads at the clock's.
-    at: Option<Hlc>,
-}
-
-/// A lookup whose point reads the host runs: who waits, its keys and filter, and the reads
-/// answered so far.
-struct Gather {
-    client: Client,
-    keys: Vec<Vec<u8>>,
-    filter: Option<Vec<u8>>,
-    reads: Vec<Option<Result<RemoteReply, RangeError>>>,
-    left: usize,
-}
-
-/// What a scan whose documents `program` folds knows of the ones it keeps (004 FR-039, 010
-/// FR-027, FR-034): what rules out its data blocks by their zone maps, and which stored
-/// documents the program may keep, so that the scan copies no other. `None` when the program
-/// has no `$match` or its filter does not parse: every block is read and every document given.
-fn block_filter(
-    program: &teseladb_exec::pipeline::Program,
-) -> Option<teseladb_range::host::ReaderFilter> {
-    let filter = program.row_filter().filter(teseladb_exec::pipeline::RowFilter::filters)?;
-    let filter = Rc::new(filter);
-    let rows = filter.clone();
-    let keep: teseladb_range::push::RowKeep = Rc::new(move |stored: &[u8]| rows.keeps(stored));
-    let prune: teseladb_range::push::BlockFilter =
-        Rc::new(move |zones: &dyn teseladb_keys::zone::Zones| filter.block_may_match(zones));
-    Some((prune, Some(keep)))
-}
-
-/// The answer to a [`DataReq::Partial`] from the answer `r` of its scan of at most `limit`
-/// documents: the program run over the rows, on this core. A leader that moved, or an answer
-/// without rows, goes back as an error and the caller reads the range itself.
-fn folded(
-    r: Result<RemoteReply, RangeError>,
-    fold: &Fold,
-    limit: usize,
-) -> Result<DataReply, RangeError> {
-    match r? {
-        RemoteReply::Rows(rows) => {
-            let next = match (rows.len() >= limit, rows.last()) {
-                (true, Some((k, _))) => Some([k.as_slice(), &[0]].concat()),
-                _ => None,
-            };
-            note_fold_documents(rows.len());
-            let groups = fold.0.run(&rows).map(Arc::new);
-            Ok(DataReply::Partial(Folded {
-                before: Vec::new(),
-                groups,
-                examined: rows.len(),
-                next,
-                left: false,
-            }))
-        }
-        _ => Err(RangeError::Unavailable),
-    }
-}
-
-/// The answer to a [`DataReq::Partial`] whose scan of at most `limit` documents took columns
-/// (010 FR-033): the program run over its rows and batches, on this core.
-fn folded_pieces(pieces: &[Piece], fold: &Fold, limit: usize) -> DataReply {
-    let (inputs, examined, next) = inputs_of(pieces, limit);
-    note_fold_documents(examined);
-    let groups = fold.0.run_inputs(&inputs).map(Arc::new);
-    DataReply::Partial(Folded { before: Vec::new(), groups, examined, next, left: false })
-}
-
-/// The inputs of a program from the pieces of a scan of at most `limit` documents, the documents
-/// they hold and where the scan goes on when it stopped at its limit.
-pub(crate) fn inputs_of(
-    pieces: &[Piece],
-    limit: usize,
-) -> (Vec<teseladb_exec::pipeline::Input<'_>>, usize, Option<Vec<u8>>) {
-    use teseladb_exec::pipeline::Input;
-    let mut docs = 0;
-    let inputs: Vec<Input<'_>> = pieces
-        .iter()
-        .filter_map(|p| match p {
-            Piece::Row((_, (_, v))) => {
-                docs += 1;
-                Some(Input::Row(v))
-            }
-            Piece::Columns(c) => {
-                docs += c.docs;
-                Some(Input::Columns(c.view()))
-            }
-            // Examined where they were read, and none of them an input (010 FR-027).
-            Piece::Passed(p) => {
-                docs += p.docs;
-                None
-            }
-        })
-        .collect();
-    let batches = pieces.iter().filter(|p| matches!(p, Piece::Columns(_))).count();
-    crate::pushed::note_column_batches(batches);
-    let passed: usize = pieces
-        .iter()
-        .map(|p| match p {
-            Piece::Passed(p) => p.docs,
-            Piece::Row(_) | Piece::Columns(_) => 0,
-        })
-        .sum();
-    let passed = u64::try_from(passed).unwrap_or(u64::MAX);
-    FOLD_DOCS_PASSED.fetch_add(passed, std::sync::atomic::Ordering::Relaxed);
-    let last = pieces.last().map(|p| match p {
-        Piece::Row((k, _)) => k.as_slice(),
-        Piece::Columns(c) => c.last.as_slice(),
-        Piece::Passed(p) => p.last.as_slice(),
-    });
-    let next = last.filter(|_| docs >= limit).map(|k| [k, &[0]].concat());
-    (inputs, docs, next)
-}
-
-/// Whether the range of `sm` holds some key of the documents of collection `coll`, by its bounds
-/// as applied: only then do its counts speak of the collection (007 FR-039). A range that a
-/// split left without the collection's keys names it in no count, and a reader whose routes are
-/// older than the split would take that for a collection without documents.
-/// Whether a range with `bounds` answers a count routed to the keys `span` (007 FR-039): only
-/// when its asker's routes give it exactly its keys. A route older than a split gives it more,
-/// and the asker, going on from the route's end, would skip the keys the range gave away; one
-/// older than a merge gives it less, and the asker would count the range's documents twice.
-/// `None`: a node of the version before asked, without a span.
-fn counts_for(bounds: (&[u8], &[u8]), span: Option<(&[u8], &[u8])>) -> bool {
-    span.is_none_or(|span| span == bounds)
-}
-
-/// The span of a count's request, borrowed.
-fn span_of(span: &Option<(Vec<u8>, Vec<u8>)>) -> Option<(&[u8], &[u8])> {
-    span.as_ref().map(|(start, end)| (start.as_slice(), end.as_slice()))
-}
-
-fn holds_documents(sm: &teseladb_range::sm::RangeSm, (tenant, collection): (u32, u32)) -> bool {
-    use teseladb_keys::space::KeyBuilder;
-    let (start, end) = sm.bounds();
-    let docs = KeyBuilder::index_prefix(tenant, collection, 0);
-    let docs_end = KeyBuilder::index_prefix(tenant, collection, 1);
-    // A range without an end holds every key from its start on.
-    start < docs_end.as_bytes() && (end.is_empty() || docs.as_bytes() < end)
+    std::array::from_fn(|i| (CORE_READS[i].load(Relaxed), CORE_READ_ROWS[i].load(Relaxed)))
 }
 
 /// The mutation of a put: the new value, whatever was there.
@@ -693,18 +385,11 @@ pub struct DataCore {
     host: RangeHost,
     lsm: Rc<RefCell<Lsm>>,
     clients: BTreeMap<ReqId, Client>,
-    /// Lookups waiting for their point reads, by number.
-    lookups: BTreeMap<u64, Gather>,
-    /// The number of the next lookup.
-    next_lookup: u64,
     /// Requests forwarded to a range's leader: who waits, the range and the node asked.
     forwarded: BTreeMap<OpId, (DataSender, GroupId, NodeId)>,
     /// Answers to requests of other nodes that another core of this node received and this core
     /// served, with that core, which sends them on its connection (007 FR-011).
     relayed: Vec<(u16, (NodeId, u64), Bytes)>,
-    /// Scans with a read preference forwarded to a candidate, with the request whose next
-    /// candidate a refusal tries (007 FR-013).
-    follower_forwards: BTreeMap<OpId, (DataSender, GroupId, RemoteReq)>,
     /// The wall clock of the last call, for a scan that passes to its next candidate.
     wall_ms: u64,
     /// Where each range's leader is.
@@ -754,12 +439,6 @@ pub struct DataCore {
     pressure: Option<(CorePressure, Nanos)>,
     /// The LSM left background work that waits for no disk operation (004 FR-030).
     lsm_more: bool,
-    /// The [`DataReq::Folds`] this core goes on with, by number, until their next part runs.
-    folds: BTreeMap<u64, (DataSender, Fold, usize, Box<Folding>)>,
-    /// Their numbers whose [`DataReq::FoldsNext`] the core still has to send to itself.
-    folds_due: Vec<u64>,
-    /// The number of the next of them.
-    next_fold: u64,
     /// When the core next writes the state of its LSM's background work to the log, while ranges
     /// change core ([`PROBE_EVERY`]).
     probe_at: Nanos,
@@ -785,11 +464,8 @@ impl DataCore {
             host: RangeHost::new(lsm.clone(), clock),
             lsm,
             clients: BTreeMap::new(),
-            lookups: BTreeMap::new(),
-            next_lookup: 0,
             forwarded: BTreeMap::new(),
             relayed: Vec::new(),
-            follower_forwards: BTreeMap::new(),
             wall_ms: 0,
             router: Router::new(ROUTER_ATTEMPTS),
             replicas: Replicas::new(me, core, split_bytes),
@@ -812,9 +488,6 @@ impl DataCore {
             compactions: BTreeMap::new(),
             pressure: None,
             lsm_more: false,
-            folds: BTreeMap::new(),
-            folds_due: Vec::new(),
-            next_fold: 0,
             probe_at: Nanos::ZERO,
         }
     }
@@ -1135,35 +808,10 @@ impl DataCore {
                 };
                 self.host.get(core, g, &key, ReadConcern::Linearizable, now, wall_ms)
             }
-            DataReq::Remote(g, r @ RemoteReq::FollowerScan { .. }) => {
-                self.follower_scan(core, g, r, reply, (now, wall_ms));
-                return;
-            }
             DataReq::At(node, g, r) if node != self.me => {
                 // The request names its replica, which may still be a learner the router does
                 // not count among the voters: it goes there and nowhere else.
                 self.send_to(core, (g, r), reply, node, now);
-                return;
-            }
-            DataReq::Partial(g, r, fold) => {
-                self.fold(core, (g, r, fold, None), reply, (now, wall_ms, now));
-                return;
-            }
-            DataReq::Folds(g, r, fold) => {
-                self.fold(core, (g, r, fold, Some(None)), reply, (now, wall_ms, now));
-                return;
-            }
-            DataReq::FoldsAt(g, r, fold, at) => {
-                self.fold(core, (g, r, fold, Some(Some(at))), reply, (now, wall_ms, now));
-                return;
-            }
-            DataReq::FoldsByIndex(g, r, fold, keys, at) => {
-                self.fold_by_index(core, (g, r, fold, keys), reply, (now, wall_ms, at));
-                return;
-            }
-            DataReq::FoldsNext(id) => {
-                drop(reply);
-                self.fold_next(core, id, (now, wall_ms));
                 return;
             }
             DataReq::At(_, g, r) | DataReq::Remote(g, r) => {
@@ -1172,7 +820,7 @@ impl DataCore {
                     self.forward(core, g, r, reply, NodeId(0), now);
                     return;
                 }
-                let client = Client::Local(reply, Some((g, r.clone())));
+                let client = Client::Local(reply, Some(Box::new((g, r.clone()))));
                 self.run(core, (g, r), client, (now, wall_ms));
                 return;
             }
@@ -1219,65 +867,6 @@ impl DataCore {
         self.forwarded.insert(op, (to, g, node));
     }
 
-    /// A scan with a read preference: on its first candidate, here or forwarded; a candidate that
-    /// cannot serve it (no replica here, a closed mark too old) passes it to the next one, and the
-    /// last refusal goes back to the caller (007 FR-013).
-    fn follower_scan(
-        &mut self,
-        core: &mut MultiRaftCore<CoreSm>,
-        g: GroupId,
-        mut r: RemoteReq,
-        reply: DataSender,
-        (now, wall_ms): (Nanos, u64),
-    ) {
-        // A request without candidates goes where any other request of the range goes.
-        let RemoteReq::FollowerScan { nodes, .. } = &mut r else {
-            self.request(core, DataReq::Remote(g, r), reply, (now, wall_ms));
-            return;
-        };
-        // This node is skipped without a replica, and when it leads the range and the request
-        // does not let the leader serve it (`secondary`, which never reads the primary).
-        let leads = core.status(g).is_some_and(|st| st.role == Role::Leader);
-        while nodes.first().is_some_and(|(n, leader_ok)| {
-            *n == self.me && (!self.host_has(g) || (leads && !*leader_ok))
-        }) {
-            nodes.remove(0);
-        }
-        let Some(&(node, _)) = nodes.first() else {
-            let _ = reply.send(Err(RangeError::NotLeader { hint: NodeId(0) }));
-            return;
-        };
-        if node == self.me {
-            let client = Client::Local(reply, Some((g, r.clone())));
-            self.run(core, (g, r), client, (now, wall_ms));
-            return;
-        }
-        let body = Request::Data(encode_for(g, &r)).encode();
-        let op = core.forward(node, Bytes::from_vec(body), now);
-        self.follower_forwards.insert(op, (reply, g, r));
-    }
-
-    /// The scan `r` without its first candidate, which refused it.
-    fn next_candidate(r: RemoteReq) -> RemoteReq {
-        match r {
-            RemoteReq::FollowerScan {
-                start,
-                end,
-                limit,
-                max_stale_ms,
-                mut nodes,
-                backward,
-                at,
-            } => {
-                if !nodes.is_empty() {
-                    nodes.remove(0);
-                }
-                RemoteReq::FollowerScan { start, end, limit, max_stale_ms, nodes, backward, at }
-            }
-            other => other,
-        }
-    }
-
     /// Runs a write or a scan on the host.
     fn run(
         &mut self,
@@ -1292,11 +881,9 @@ impl DataCore {
             return;
         }
         let id = match r {
-            RemoteReq::Write { keys, mutation, dedup, wc, deadline, prepared } => {
-                // Decoded only if the host has to evaluate it (005 FR-035); a mutation that
-                // does not decode fails inside the host as a refused one.
-                let m: Box<dyn Mutation> = Box::new(Sent::new(mutation, prepared.0.map(|p| *p)));
-                let w = WriteReq { g, keys, m, dedup, wc };
+            RemoteReq::Erase { keys, deadline } => {
+                let wc = WriteConcern { w: W::Majority, j: true };
+                let w = WriteReq { g, keys, m: Box::new(Erase), dedup: None, wc };
                 match deadline {
                     Some(d) => self.host.mutate_until(core, w, d, (now, wall_ms)),
                     None => self.host.mutate(core, w, now, wall_ms),
@@ -1304,178 +891,9 @@ impl DataCore {
             }
             RemoteReq::Scan { start, end, limit, concern, backward } => {
                 let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-                let folds = matches!(client, Client::Partial(..));
-                note_core_read(if folds { CoreRead::Fold } else { CoreRead::Scan }, limit);
-                // An aggregation's part takes the columns of the fields its program reads (010
-                // FR-033) and passes over the blocks its `$match`es rule out (004 FR-039).
-                let (want, prune) = match &client {
-                    Client::Partial(_, fold, ..) => (fold.0.columns(), block_filter(&fold.0)),
-                    _ => (None, None),
-                };
-                // The part of a fold at its command's mark (005 FR-044) is read at that mark, and
-                // so are the entries of the index it folds by.
-                let at = match &client {
-                    Client::Partial(_, _, _, Some(folding)) => folding.at,
-                    Client::Entries(_, _, (_, _, _, at), _) => *at,
-                    _ => None,
-                };
-                match at {
-                    Some(at) => {
-                        let spec = ReadSpec {
-                            g,
-                            key: start,
-                            scan: Some((end, limit)),
-                            backward,
-                            at: Some(at),
-                            concern: ReadConcern::Majority,
-                            view: teseladb_range::push::TxnView::default(),
-                            uncertain_to: None,
-                        };
-                        match prune {
-                            Some(filter) => {
-                                self.host.scan_pruned_at(core, (spec, filter), now, wall_ms)
-                            }
-                            None => self.host.read_with(core, spec, now, wall_ms),
-                        }
-                    }
-                    None => {
-                        let req = ScanReq { g, start, end, concern, limit, backward };
-                        self.scan_for(core, req, (want, prune), (now, wall_ms))
-                    }
-                }
-            }
-            // The scan as any other on the leader; its rows go through the work (010 FR-034).
-            // A SQL fragment's filtered part at its statement's mark, which the range's view did not
-            // serve: read at that mark, past the blocks the filter's zone maps rule out (025 FR-052).
-            RemoteReq::Pushed {
-                start,
-                end,
-                limit,
-                work: work @ crate::pushed::Work::FilterAt(..),
-                ..
-            } => {
-                let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-                note_core_read(CoreRead::Filter, limit);
-                let crate::pushed::Work::FilterAt(at, _) = &work else { return };
-                let Some(filter) = work.block_filter(&start) else {
-                    // A filter that does not parse: the reader reads the part itself.
-                    let worked = crate::pushed::Worked::Declined;
-                    self.send_answer(core, client, Ok(RemoteReply::Pushed(worked)), now);
-                    return;
-                };
-                let spec = ReadSpec {
-                    g,
-                    key: start,
-                    scan: Some((end, limit)),
-                    backward: false,
-                    at: Some(*at),
-                    concern: ReadConcern::Majority,
-                    view: teseladb_range::push::TxnView::default(),
-                    uncertain_to: None,
-                };
-                let id = self.host.scan_pruned_at(core, (spec, filter), now, wall_ms);
-                self.clients.insert(id, Client::Worked(Box::new(client), work, limit));
-                self.answer(core, now);
-                return;
-            }
-            // A fold's part at the one mark of the command that asks, which its node sends to
-            // this range's leader (005 FR-044): the scan exactly at that mark, its rows through
-            // the program.
-            RemoteReq::Pushed {
-                start,
-                end,
-                limit,
-                work: work @ crate::pushed::Work::FoldAt(..),
-                ..
-            } => {
-                let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-                note_core_read(CoreRead::Fold, limit);
-                let crate::pushed::Work::FoldAt(at, _) = &work else { return };
-                let spec = ReadSpec {
-                    g,
-                    key: start,
-                    scan: Some((end, limit)),
-                    backward: false,
-                    at: Some(*at),
-                    concern: ReadConcern::Majority,
-                    view: teseladb_range::push::TxnView::default(),
-                    uncertain_to: None,
-                };
-                let id = self.host.read_with(core, spec, now, wall_ms);
-                self.clients.insert(id, Client::Worked(Box::new(client), work, limit));
-                self.answer(core, now);
-                return;
-            }
-            RemoteReq::Pushed { start, end, limit, concern, work } => {
-                let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-                let req = ScanReq { g, start, end, concern, limit, backward: false };
-                let (want, prune) = match &work {
-                    crate::pushed::Work::Fold(p) | crate::pushed::Work::FoldAt(_, p) => {
-                        note_core_read(CoreRead::Fold, limit);
-                        match teseladb_exec::pipeline::Program::decode(p) {
-                            Some(p) => (p.columns(), block_filter(&p)),
-                            None => (None, None),
-                        }
-                    }
-                    crate::pushed::Work::Filter(_) | crate::pushed::Work::FilterAt(..) => {
-                        note_core_read(CoreRead::Filter, limit);
-                        (None, None)
-                    }
-                };
-                let id = self.scan_for(core, req, (want, prune), (now, wall_ms));
-                self.clients.insert(id, Client::Worked(Box::new(client), work, limit));
-                self.answer(core, now);
-                return;
-            }
-            // A point read of each key, answered together once all of them are (010 FR-027).
-            RemoteReq::Lookup { keys, concern, filter, at } => {
-                note_core_read(CoreRead::Lookup, keys.len());
-                self.lookup(core, g, (keys, concern, filter, at), client, (now, wall_ms));
-                return;
-            }
-            // The leader scans as for `primary`; a follower at its closed mark. The replica that
-            // leads serves it as the leader even when the router did not know it led yet, if the
-            // request lets the leader serve it (each candidate's flag); `follower_scan` skipped it
-            // otherwise.
-            RemoteReq::FollowerScan { start, end, limit, max_stale_ms, backward, at, .. } => {
-                let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-                note_core_read(CoreRead::FollowerScan, limit);
-                let leads = core.status(g).is_some_and(|st| st.role == Role::Leader);
-                if leads && at.is_some() {
-                    // A SQL statement's scan at its mark (025 T074b), on the leader: exactly at the mark.
-                    let spec = ReadSpec {
-                        g,
-                        key: start,
-                        scan: Some((end, limit)),
-                        backward,
-                        at,
-                        concern: ReadConcern::Majority,
-                        view: teseladb_range::push::TxnView::default(),
-                        uncertain_to: None,
-                    };
-                    self.host.read_with(core, spec, now, wall_ms)
-                } else if leads {
-                    let concern = ReadConcern::Majority;
-                    let req = ScanReq { g, start, end, concern, limit, backward };
-                    self.host.scan(core, req, now, wall_ms)
-                } else {
-                    let view = teseladb_range::push::TxnView::default();
-                    let scan = Some((end, limit));
-                    let concern = ReadConcern::Local;
-                    let spec = ReadSpec {
-                        g,
-                        key: start,
-                        scan,
-                        backward,
-                        // A follower reads at the statement's mark once a closed mark it applied covers it; at
-                        // its highest closed mark without one (007 FR-012).
-                        at,
-                        concern,
-                        view,
-                        uncertain_to: None,
-                    };
-                    self.host.read_follower(core, spec, max_stale_ms, now, wall_ms)
-                }
+                note_core_read(CoreRead::Scan, limit);
+                let req = ScanReq { g, start, end, concern, limit, backward };
+                self.host.scan(core, req, now, wall_ms)
             }
             RemoteReq::Read { key, at: Some(at) } => {
                 note_core_read(CoreRead::Point, 1);
@@ -1495,6 +913,9 @@ impl DataCore {
                 self.host.read_with(core, spec, now, wall_ms)
             }
             RemoteReq::ScanRows(scan) => {
+                if matches!(client, Client::Remote(..)) {
+                    note_row_scan_for_other_node();
+                }
                 let (spec, how) = scan.spec(g);
                 note_core_read(CoreRead::Txn, spec.scan.as_ref().map_or(1, |(_, limit)| *limit));
                 self.host.scan_rows(core, (spec, how), now, wall_ms)
@@ -1528,79 +949,6 @@ impl DataCore {
             RemoteReq::Changes { start, end, from, at } => {
                 self.host.changes(core, ChangesReq { g, start, end, from, at }, now)
             }
-            // A resharding's write fence, on the leader (018 FR-002).
-            RemoteReq::Fence { start, end, on } => self.host.fence(core, (g, start, end), on, now),
-            // The archive's range commands, on the leader (025 FR-065).
-            RemoteReq::Archive { cmd } => match teseladb_range::command::Command::decode(&cmd) {
-                Ok(cmd) => self.host.archive(core, g, cmd, now),
-                Err(_) => {
-                    let e = RangeError::Mutation(teseladb_range::host::MutationError(
-                        "an archive command that does not decode".to_owned(),
-                    ));
-                    self.send_answer(core, client, Err(e), now);
-                    return;
-                }
-            },
-            // The range's archive state, from its leader's state machine at once (025 FR-065).
-            RemoteReq::ArchiveState => {
-                let st = core.status(g);
-                let leads =
-                    st.as_ref().is_some_and(|s| s.role == Role::Leader) && core.leader_ready(g);
-                let hint = st.map_or(NodeId(0), |s| s.leader);
-                let sm = core.state_machine(g).and_then(CoreSm::range).filter(|_| leads);
-                let r = sm.map(|sm| {
-                    let (start, end) = sm.bounds();
-                    RemoteReply::ArchiveState {
-                        archive: sm.archive().encode(),
-                        start: start.to_vec(),
-                        end: end.to_vec(),
-                        applied: teseladb_range::sm::RangeState::applied_mark(sm),
-                        gc: teseladb_range::sm::RangeState::gc_threshold(sm),
-                    }
-                });
-                self.send_answer(core, client, r.ok_or(RangeError::NotLeader { hint }), now);
-                return;
-            }
-            // A command's statement barrier, on the leader (005 FR-036).
-            RemoteReq::Barrier { entries, wc } => {
-                let req = teseladb_range::host::BarrierReq { g, entries, wc };
-                self.host.barrier(core, req, now)
-            }
-            // The derived writes of an index, from the leader's state machine at once (026 FR-065).
-            RemoteReq::Derived { index, asker, pending, read } => {
-                let st = core.status(g);
-                let leads =
-                    st.as_ref().is_some_and(|s| s.role == Role::Leader) && core.leader_ready(g);
-                let hint = st.map_or(NodeId(0), |s| s.leader);
-                let sm = core.state_machine(g).and_then(CoreSm::range).filter(|_| leads);
-                // Only the leader's own embedding leader takes the waiting versions.
-                let pending = if asker == self.me { pending } else { 0 };
-                let r = sm.map(|sm| {
-                    RemoteReply::Rows(crate::embed_driver::serve(sm, index, pending, &read))
-                });
-                self.send_answer(core, client, r.ok_or(RangeError::NotLeader { hint }), now);
-                return;
-            }
-            // The bytes of the derived writes of a span of the range's documents, from the
-            // leader's state machine at once (026 FR-066). A block not in memory is read by the
-            // core, and the asker tries again.
-            RemoteReq::DerivedBytes { start, end } => {
-                let st = core.status(g);
-                let leads =
-                    st.as_ref().is_some_and(|s| s.role == Role::Leader) && core.leader_ready(g);
-                let hint = st.map_or(NodeId(0), |s| s.leader);
-                let sm = core.state_machine(g).and_then(CoreSm::range).filter(|_| leads);
-                let r = match sm.map(|sm| sm.derived_bytes_in(&start, &end)) {
-                    None => Err(RangeError::NotLeader { hint }),
-                    Some(Ok(Some(bytes))) => Ok(RemoteReply::Live { bytes }),
-                    Some(Ok(None)) => Err(RangeError::Overloaded),
-                    Some(Err(e)) => Err(RangeError::Mutation(teseladb_range::host::MutationError(
-                        format!("the derived writes of a range do not read: {e:?}"),
-                    ))),
-                };
-                self.send_answer(core, client, r, now);
-                return;
-            }
             // Where the blocks of its files end, from their indexes, which are in memory.
             RemoteReq::Cuts { start, end } => {
                 let cuts = self.host.lsm().borrow().block_cuts(&start, &end);
@@ -1614,65 +962,6 @@ impl DataCore {
                 self.send_answer(core, client, Ok(RemoteReply::Live { bytes }), now);
                 return;
             }
-            // The live bytes, from the state machine at once (018 FR-017).
-            RemoteReq::Live => {
-                let live = core.state_machine(g).and_then(CoreSm::range).map(|sm| sm.live_bytes());
-                let hint = core.status(g).map_or(NodeId(0), |s| s.leader);
-                let r = live.map(|bytes| RemoteReply::Live { bytes });
-                self.send_answer(core, client, r.ok_or(RangeError::NotLeader { hint }), now);
-                return;
-            }
-            // A collection's live documents, from the leader's counts (007 FR-039): only the
-            // leader has applied every write it acknowledged.
-            RemoteReq::DocCount { tenant, collection, span } => {
-                // The next counts read the view, which a quiescent group does not publish.
-                self.host.note_reads(core, g, now);
-                let st = core.status(g);
-                let leads =
-                    st.as_ref().is_some_and(|s| s.role == Role::Leader) && core.leader_ready(g);
-                let sm = core.state_machine(g).and_then(CoreSm::range).filter(|_| leads);
-                let hint = st.map_or(NodeId(0), |s| s.leader);
-                let r = match sm {
-                    // Asked by routes older than a split: the range's counts say nothing of a
-                    // collection whose documents it does not hold, nor of the keys the routes
-                    // still give it.
-                    Some(sm)
-                        if !holds_documents(sm, (tenant, collection))
-                            || !counts_for(sm.bounds(), span_of(&span)) =>
-                    {
-                        Err(RangeError::OutOfRange)
-                    }
-                    Some(sm) => Ok(RemoteReply::DocCount {
-                        n: sm
-                            .doc_counts()
-                            .map(|c| c.get(&(tenant, collection)).copied().unwrap_or(0)),
-                    }),
-                    None => Err(RangeError::NotLeader { hint }),
-                };
-                self.send_answer(core, client, r, now);
-                return;
-            }
-            // The same with the bytes of the documents, when those are exact too (`collStats`).
-            RemoteReq::DocTally { tenant, collection, span } => {
-                self.host.note_reads(core, g, now);
-                let st = core.status(g);
-                let leads =
-                    st.as_ref().is_some_and(|s| s.role == Role::Leader) && core.leader_ready(g);
-                let sm = core.state_machine(g).and_then(CoreSm::range).filter(|_| leads);
-                let hint = st.map_or(NodeId(0), |s| s.leader);
-                let r = match sm {
-                    Some(sm)
-                        if !holds_documents(sm, (tenant, collection))
-                            || !counts_for(sm.bounds(), span_of(&span)) =>
-                    {
-                        Err(RangeError::OutOfRange)
-                    }
-                    Some(sm) => Ok(RemoteReply::DocTally { t: sm.doc_tally((tenant, collection)) }),
-                    None => Err(RangeError::NotLeader { hint }),
-                };
-                self.send_answer(core, client, r, now);
-                return;
-            }
             // A backup's or a restore's request (007 FR-021).
             r @ (RemoteReq::BackupFetch { .. }
             | RemoteReq::RestorePiece { .. }
@@ -1684,59 +973,6 @@ impl DataCore {
         };
         self.clients.insert(id, client);
         self.answer(core, now);
-    }
-
-    /// Runs a point read of each of `keys` on the host, whose answers [`DataCore::looked`]
-    /// gathers for `client`: at mark `at`, the one of the command that asks (005 FR-044), or at
-    /// a mark the leader takes for each.
-    fn lookup(
-        &mut self,
-        core: &mut MultiRaftCore<CoreSm>,
-        g: GroupId,
-        (keys, concern, filter, at): (Vec<Vec<u8>>, ReadConcern, Option<Vec<u8>>, Option<Hlc>),
-        client: Client,
-        (now, wall_ms): (Nanos, u64),
-    ) {
-        let id = self.next_lookup;
-        self.next_lookup += 1;
-        let reads = (0..keys.len()).map(|_| None).collect();
-        let left = keys.len();
-        let specs: Vec<ReadSpec> = keys
-            .iter()
-            .map(|key| ReadSpec {
-                g,
-                key: key.clone(),
-                scan: None,
-                backward: false,
-                at,
-                concern,
-                view: teseladb_range::push::TxnView::default(),
-                uncertain_to: None,
-            })
-            .collect();
-        self.lookups.insert(id, Gather { client, keys, filter, reads, left });
-        // The host answers through `answer`, once every read is sent. The reads are one
-        // operation for the range's load, as their request is one (007 FR-006).
-        let reqs = self.host.read_batch(core, specs, now, wall_ms);
-        for (at, req) in reqs.into_iter().enumerate() {
-            self.clients.insert(req, Client::Looked(id, at));
-        }
-        if left == 0 {
-            self.looked(core, id, now);
-        }
-        self.answer(core, now);
-    }
-
-    /// Lookup `id` once every read of it answered: its answer goes to whoever asked.
-    fn looked(&mut self, core: &mut MultiRaftCore<CoreSm>, id: u64, now: Nanos) {
-        let Some(gather) = self.lookups.remove(&id) else { return };
-        let reads =
-            gather.reads.into_iter().map(|r| r.unwrap_or(Err(RangeError::Unavailable))).collect();
-        let r = crate::lookup::answer(&gather.keys, reads, gather.filter.as_deref());
-        if r.is_ok() && matches!(gather.client, Client::Remote(..)) {
-            crate::pushed::note_ran_for_other_node();
-        }
-        self.send_answer(core, gather.client, r, now);
     }
 
     /// A request another node forwarded to this replica (as the range's leader). A range this
@@ -1901,252 +1137,9 @@ impl DataCore {
                     });
                     let _ = to.send(r);
                 }
-                Client::Partial(to, fold, limit, folding) if matches!(r, Ok(Reply::Pieces(_))) => {
-                    let Ok(Reply::Pieces(pieces)) = r else { unreachable!("checked") };
-                    let part = Ok(folded_pieces(&pieces, &fold, limit));
-                    self.go_on_folding((to, fold, limit, folding), part, now);
-                }
-                Client::Worked(client, work, limit) if matches!(r, Ok(Reply::Pieces(_))) => {
-                    let Ok(Reply::Pieces(pieces)) = r else { unreachable!("checked") };
-                    if matches!(*client, Client::Remote(..)) {
-                        crate::pushed::note_ran_for_other_node();
-                    }
-                    let worked = work.apply_pieces(&pieces, limit);
-                    self.send_answer(core, *client, Ok(RemoteReply::Pushed(worked)), now);
-                }
                 client => self.send_answer(core, client, r.and_then(remote_reply), now),
             }
         }
-    }
-
-    /// Runs the first step of a [`DataReq::FoldsByIndex`] on range `g`: the scan of the entries
-    /// of the index, whose answer [`DataCore::fold_span_of`] takes.
-    fn fold_by_index(
-        &mut self,
-        core: &mut MultiRaftCore<CoreSm>,
-        (g, r, fold, keys): (GroupId, RemoteReq, Fold, teseladb_wire::commands::EntryKeys),
-        reply: DataSender,
-        (now, wall_ms, at): (Nanos, u64, Option<Hlc>),
-    ) {
-        let RemoteReq::Scan { concern, .. } = &r else {
-            let _ = reply.send(Err(RangeError::Unavailable));
-            return;
-        };
-        let concern = *concern;
-        // Only where this replica holds the range, as any fold.
-        if !self.host_has(g) {
-            let _ = reply.send(Err(RangeError::NotLeader { hint: NodeId(0) }));
-            return;
-        }
-        let client = Client::Entries(reply, fold, (g, concern, now, at), keys);
-        self.run(core, (g, r), client, (now, wall_ms));
-    }
-
-    /// The second step of a [`DataReq::FoldsByIndex`]: `rows` are the entries the range holds
-    /// of the index's interval, and the span of their documents' keys is folded as a
-    /// [`DataReq::Folds`] under its cap. It declines when the entries are more than the core
-    /// was to read, when one does not read, and when the span is not within the range, which a
-    /// split may have left with the entries and without the documents: the coordinator then
-    /// reads the entries itself.
-    fn fold_span_of(
-        &mut self,
-        core: &mut MultiRaftCore<CoreSm>,
-        (g, concern, began, at): (GroupId, ReadConcern, Nanos, Option<Hlc>),
-        (fold, keys): (Fold, teseladb_wire::commands::EntryKeys),
-        rows: &[(Vec<u8>, Vec<u8>)],
-        (to, now): (DataSender, Nanos),
-    ) {
-        let span = match rows.len() > keys.most {
-            true => None,
-            false => keys.span_of(rows.iter().map(|(key, _)| key.as_slice())),
-        };
-        let Some(span) = span else {
-            let _ = to.send(Err(RangeError::Unavailable));
-            return;
-        };
-        let Some(run) = span else {
-            // No entry, no document: the fold of nothing, as a scan that found none gives it.
-            let _ = to.send(folded(Ok(RemoteReply::Rows(Vec::new())), &fold, 1));
-            return;
-        };
-        let within = core.state_machine(g).and_then(CoreSm::range).is_some_and(|sm| {
-            let (start, end) = sm.bounds();
-            start <= run.start.as_slice() && (end.is_empty() || run.end.as_slice() <= end)
-        });
-        if !within {
-            let _ = to.send(Err(RangeError::Unavailable));
-            return;
-        }
-        let part = part_under_cap(Some(run.most), crate::backend::CORE_SCAN_PART);
-        let scan = RemoteReq::Scan {
-            start: run.start,
-            end: run.end,
-            limit: u32::try_from(part).unwrap_or(u32::MAX),
-            concern,
-            backward: false,
-        };
-        let wall_ms = self.wall_ms;
-        let whole = Some(at);
-        self.fold(core, (g, scan, Fold(fold.0, Some(run.most)), whole), to, (now, wall_ms, began));
-    }
-
-    /// Runs a [`DataReq::Partial`], or a [`DataReq::Folds`] when `whole` (with the mark of its
-    /// command, if it took one), on range `g`; `began` is when the core took the request it
-    /// belongs to.
-    fn fold(
-        &mut self,
-        core: &mut MultiRaftCore<CoreSm>,
-        (g, r, fold, whole): (GroupId, RemoteReq, Fold, Option<Option<Hlc>>),
-        reply: DataSender,
-        (now, wall_ms, began): (Nanos, u64, Nanos),
-    ) {
-        // Only where this replica holds the range: the program does not go to another node, and
-        // the caller reads the range itself instead.
-        let (limit, folding) = match &r {
-            RemoteReq::Scan { limit, end, concern, .. } => (
-                usize::try_from(*limit).unwrap_or(usize::MAX),
-                whole.map(|at| {
-                    Box::new(Folding {
-                        g,
-                        end: end.clone(),
-                        concern: *concern,
-                        before: Vec::new(),
-                        examined: 0,
-                        next: None,
-                        began,
-                        at,
-                    })
-                }),
-            ),
-            _ => (0, None),
-        };
-        if !self.host_has(g) || limit == 0 {
-            let _ = reply.send(Err(RangeError::NotLeader { hint: NodeId(0) }));
-            return;
-        }
-        self.run(core, (g, r), Client::Partial(reply, fold, limit, folding), (now, wall_ms));
-    }
-
-    /// The answer `part` of a part of an aggregation's scan: to its sender for a
-    /// [`DataReq::Partial`], or for the last part of a [`DataReq::Folds`], with the groups of the
-    /// parts before it; a part of a [`DataReq::Folds`] that stopped before the end of its span
-    /// keeps its groups, and its next part waits in the core's background class
-    /// ([`DataReq::FoldsNext`]).
-    fn go_on_folding(
-        &mut self,
-        (to, fold, limit, folding): (DataSender, Fold, usize, Option<Box<Folding>>),
-        part: Result<DataReply, RangeError>,
-        now: Nanos,
-    ) {
-        let Some(mut folding) = folding else {
-            let _ = to.send(part);
-            return;
-        };
-        let part = match part {
-            Ok(DataReply::Partial(f)) => f,
-            other => {
-                let _ = to.send(other);
-                return;
-            }
-        };
-        let go_on = part.next.clone().filter(|n| folding.end.is_empty() || *n < folding.end);
-        // What the fold took in its core, from taking it to its answer (012 FR-015): a span of
-        // an index scan's keys, or a range of a scan with the waits of its parts.
-        let stage = match fold.1 {
-            Some(_) => teseladb_stages::Stage::FoldSpanCore,
-            None => teseladb_stages::Stage::FoldRangeCore,
-        };
-        let answered = |folding: &Folding| {
-            teseladb_stages::record(stage, now.0.saturating_sub(folding.began.0));
-        };
-        match (go_on, part.groups.clone()) {
-            (Some(next), Some(groups)) => {
-                folding.before.push(groups);
-                folding.examined += part.examined;
-                // The span holds more than its cap and has more to give: the core leaves it,
-                // and its caller reads the documents by their index (010 FR-034).
-                if fold.1.is_some_and(|most| folding.examined > most) {
-                    FOLDS_LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    answered(&folding);
-                    let examined = folding.examined;
-                    let left = Folded {
-                        before: Vec::new(),
-                        groups: None,
-                        examined,
-                        next: None,
-                        left: true,
-                    };
-                    let _ = to.send(Ok(DataReply::Partial(left)));
-                    return;
-                }
-                FOLDS_GONE_ON.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // The next part's documents are also what its answer is measured against to
-                // tell whether it stopped at its limit or at the end of the span ([`folded`]).
-                let left = fold.1.map(|most| most.saturating_sub(folding.examined));
-                let limit = part_under_cap(left, limit);
-                let scan = RemoteReq::Scan {
-                    start: next,
-                    end: folding.end.clone(),
-                    limit: u32::try_from(limit).unwrap_or(u32::MAX),
-                    concern: folding.concern,
-                    backward: false,
-                };
-                folding.next = Some(scan);
-                let id = self.next_fold;
-                self.next_fold += 1;
-                self.folds.insert(id, (to, fold, limit, folding));
-                self.folds_due.push(id);
-            }
-            _ => {
-                answered(&folding);
-                let mut before = std::mem::take(&mut folding.before);
-                before.extend(part.before);
-                let examined = folding.examined + part.examined;
-                let _ = to.send(Ok(DataReply::Partial(Folded { before, examined, ..part })));
-            }
-        }
-    }
-
-    /// The numbers of the [`DataReq::FoldsNext`] the core has to send to itself.
-    pub fn take_folds_due(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.folds_due)
-    }
-
-    /// Starts scan `req` for a reader that takes the columns of `want`, if any (010 FR-033),
-    /// passes over the blocks `prune` rules out, if given (004 FR-039), and copies no document
-    /// the reader does not keep when `prune` says which those are (010 FR-027).
-    fn scan_for(
-        &mut self,
-        core: &mut MultiRaftCore<CoreSm>,
-        req: ScanReq,
-        (want, prune): (Option<Vec<String>>, Option<teseladb_range::host::ReaderFilter>),
-        (now, wall_ms): (Nanos, u64),
-    ) -> ReqId {
-        match (want, prune) {
-            (want, Some(prune)) => {
-                let read = (req, want.map(Into::into), prune);
-                self.host.scan_pruned(core, read, now, wall_ms)
-            }
-            (Some(want), None) => self.host.scan_columns(core, (req, want.into()), now, wall_ms),
-            (None, None) => self.host.scan(core, req, now, wall_ms),
-        }
-    }
-
-    /// Runs the next part of the [`DataReq::Folds`] numbered `id`; nothing when it is gone.
-    fn fold_next(
-        &mut self,
-        core: &mut MultiRaftCore<CoreSm>,
-        id: u64,
-        (now, wall_ms): (Nanos, u64),
-    ) {
-        let Some((to, fold, limit, mut folding)) = self.folds.remove(&id) else { return };
-        let Some(scan) = folding.next.take() else { return };
-        let g = folding.g;
-        if !self.host_has(g) {
-            let _ = to.send(Err(RangeError::NotLeader { hint: NodeId(0) }));
-            return;
-        }
-        self.run(core, (g, scan), Client::Partial(to, fold, limit, Some(folding)), (now, wall_ms));
     }
 
     /// Sends a leader's answer `r` to `client`: a request of the handle that this replica does
@@ -2159,52 +1152,14 @@ impl DataCore {
         now: Nanos,
     ) {
         match client {
-            Client::Local(to, Some((g, req @ RemoteReq::FollowerScan { .. }))) => match r {
-                Err(RangeError::NotLeader { .. }) => {
-                    let wall_ms = self.wall_ms;
-                    self.follower_scan(core, g, Self::next_candidate(req), to, (now, wall_ms));
-                }
-                r => drop(to.send(r.map(DataReply::Remote))),
-            },
-            Client::Local(to, Some((g, req))) => match r {
+            Client::Local(to, Some(forward)) => match r {
                 Err(RangeError::NotLeader { hint }) => {
+                    let (g, req) = *forward;
                     self.forward(core, g, req, to, hint, now);
                 }
                 r => drop(to.send(r.map(DataReply::Remote))),
             },
             Client::Local(to, None) => drop(to.send(r.map(DataReply::Remote))),
-            Client::Partial(to, fold, limit, folding) => {
-                let part = folded(r, &fold, limit);
-                self.go_on_folding((to, fold, limit, folding), part, now);
-            }
-            Client::Entries(to, fold, at, keys) => match r {
-                Ok(RemoteReply::Rows(rows)) => {
-                    self.fold_span_of(core, at, (fold, keys), &rows, (to, now));
-                }
-                Ok(_) => drop(to.send(Err(RangeError::Unavailable))),
-                Err(e) => drop(to.send(Err(e))),
-            },
-            Client::Worked(client, work, limit) => {
-                // A refusal goes back as it is: the node's handle sends it on to the leader.
-                let r = r.and_then(|reply| match reply {
-                    RemoteReply::Rows(rows) => Ok(RemoteReply::Pushed(work.apply(rows, limit))),
-                    _ => Err(RangeError::Unavailable),
-                });
-                if r.is_ok() && matches!(*client, Client::Remote(..)) {
-                    crate::pushed::note_ran_for_other_node();
-                }
-                self.send_answer(core, *client, r, now);
-            }
-            Client::Looked(id, at) => {
-                let Some(gather) = self.lookups.get_mut(&id) else { return };
-                if let Some(slot @ None) = gather.reads.get_mut(at) {
-                    *slot = Some(r);
-                    gather.left -= 1;
-                }
-                if gather.left == 0 {
-                    self.looked(core, id, now);
-                }
-            }
             Client::Remote(node, req, None) => {
                 let body = encode_reply(&r);
                 core.answer_forward(node, req, Bytes::from_vec(body));
@@ -2220,24 +1175,16 @@ impl DataCore {
         self.host.idle()
     }
 
-    /// Whether a scan of the host stopped at its share of a turn and goes on at the next poll,
-    /// or an aggregation's scan has its next part to start.
+    /// Whether a scan of the host stopped at its share of a turn and goes on at the next poll.
     pub fn runnable(&self) -> bool {
-        self.host.runnable() || !self.folds_due.is_empty()
+        self.host.runnable()
     }
 
     /// Moves the scans that stopped at their share of a turn one step on and sends what they
-    /// answered: a step each, without a whole [`poll`](DataCore::poll). An aggregation's scan
-    /// that ended a part starts its next one here, without a trip through the core's mailbox
-    /// and its background class for each part of 256 documents: the core asks for the shard
-    /// back between steps, and the document operations of a turn are taken before this.
+    /// answered: a step each, without a whole [`poll`](DataCore::poll).
     pub fn resume(&mut self, core: &mut MultiRaftCore<CoreSm>, now: Nanos) {
         self.host.resume_scans(core, now);
         self.answer(core, now);
-        let wall_ms = self.wall_ms;
-        for id in std::mem::take(&mut self.folds_due) {
-            self.fold_next(core, id, (now, wall_ms));
-        }
     }
 
     /// Moves the host's requests, the replicas, the leaders' duties and the transfers.
@@ -2451,23 +1398,6 @@ impl DataCore {
         }
         let lsm = self.lsm.clone();
         if self.transfers.on_done(core, &mut lsm.borrow_mut(), op, &r, now) {
-            return true;
-        }
-        if let Some((to, g, req)) = self.follower_forwards.remove(&op) {
-            let answer = match r {
-                Ok(Done::Forwarded(body)) => {
-                    decode_reply(&body).unwrap_or(Err(RangeError::Unavailable))
-                }
-                // Nothing reached it, or it did not answer: the next candidate.
-                Ok(_) | Err(_) => Err(RangeError::NotLeader { hint: NodeId(0) }),
-            };
-            match answer {
-                Err(RangeError::NotLeader { .. }) => {
-                    let wall_ms = self.wall_ms;
-                    self.follower_scan(core, g, Self::next_candidate(req), to, (now, wall_ms));
-                }
-                r => drop(to.send(r.map(DataReply::Remote))),
-            }
             return true;
         }
         if let Some((to, g, node)) = self.forwarded.remove(&op) {
@@ -2770,16 +1700,6 @@ impl DataCore {
                 None => {}
             }
         }
-        // The ranges of this core whose keys a compaction rewrote get their statistics again
-        // (010 FR-029).
-        for (lo, hi) in &c.rewritten {
-            for e in self.router.table().entries() {
-                let touched = (e.end.is_empty() || lo < &e.end) && hi >= &e.start;
-                if touched && self.host_has(e.group) {
-                    teseladb_plan::stats::mark_compacted(e.group.0, &e.start, &e.end);
-                }
-            }
-        }
         for id in c.compacted {
             if let Some((before, reply)) = self.compactions.remove(&id) {
                 let after = lsm.borrow().metrics().level_bytes.iter().sum::<u64>();
@@ -2810,8 +1730,8 @@ fn core_end(core: &MultiRaftCore<CoreSm>, g: GroupId) -> Vec<u8> {
 /// The answer of the host to a [`RemoteReq`].
 fn remote_reply(reply: Reply) -> Result<RemoteReply, RangeError> {
     Ok(match reply {
-        Reply::Mutated { ts, result, entry, .. } => RemoteReply::Written { ts, result, entry },
-        Reply::Barrier => RemoteReply::Settled,
+        Reply::Mutated { ts, .. } | Reply::Fenced { ts } => RemoteReply::Intents { ts },
+        Reply::Barrier => RemoteReply::Rows(Vec::new()),
         Reply::Batch(rows) => {
             RemoteReply::Rows(rows.into_iter().map(|(k, (_, v))| (k, v)).collect())
         }
@@ -2822,7 +1742,6 @@ fn remote_reply(reply: Reply) -> Result<RemoteReply, RangeError> {
         Reply::Changes { rows, to, oldest_intent } => {
             RemoteReply::Changes { rows, to, oldest_intent }
         }
-        Reply::Fenced { ts } => RemoteReply::Fenced { ts },
         Reply::Rows(reply) => RemoteReply::SqlRows(reply),
         Reply::Pieces(pieces) => RemoteReply::Pieces(pieces),
         Reply::Pushed(page) => RemoteReply::RowsWorked(page),
@@ -2835,31 +1754,6 @@ fn remote_reply(reply: Reply) -> Result<RemoteReply, RangeError> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_range_answers_a_count_only_for_the_span_its_asker_routed_it() {
-        let bounds = (&[1_u8][..], &[4_u8][..]);
-        // Without a span (a node of the version before asked): as before.
-        assert!(counts_for(bounds, None));
-        assert!(counts_for(bounds, Some((&[1][..], &[4][..]))));
-        // Routes older than a split: the range holds only part of what its asker thinks, and
-        // the asker would skip the rest of the span.
-        assert!(!counts_for(bounds, Some((&[1][..], &[7][..]))));
-        assert!(!counts_for(bounds, Some((&[0][..], &[4][..]))));
-        // A range without an end and a route with one: older than a merge.
-        assert!(!counts_for((&[1][..], &[][..]), Some((&[1][..], &[4][..]))));
-    }
-
-    #[test]
-    fn a_part_of_a_capped_span_ends_one_document_past_what_is_left_of_its_cap() {
-        // Without a cap, the part's own size.
-        assert_eq!(part_under_cap(None, 1024), 1024);
-        // A cap over a part: the first part is whole and the next one stops one past the cap.
-        assert_eq!(part_under_cap(Some(1256), 1024), 1024);
-        assert_eq!(part_under_cap(Some(1256 - 1024), 1024), 233);
-        // Nothing left of the cap: one document tells whether the span holds more.
-        assert_eq!(part_under_cap(Some(0), 1024), 1);
-        assert_eq!(part_under_cap(Some(usize::MAX), 1024), 1024);
-    }
     use crate::ranges::Ranges;
     use teseladb_io::engine::answer::{Receiver, channel};
     use teseladb_lsm::LsmConfig;
@@ -3015,14 +1909,6 @@ mod tests {
         assert_eq!(d.replicas.descs().count(), 1);
     }
 
-    #[test]
-    fn a_follower_scan_without_candidates_left_goes_as_any_request() {
-        let (mut core, mut d) = setup(&[2, 3]);
-        let (tx, _rx) = channel();
-        d.follower_scan(&mut core, G, scan(), tx, (Nanos::ZERO, 0));
-        assert_eq!(d.forwarded.len(), 1, "to the range's leader");
-    }
-
     /// A request for the replica on a node goes to that node even while the router does not
     /// count it among the voters yet (a learner that a restore sends its files to): sent to the
     /// leader instead, the files would never reach it and its ingestion would find nothing.
@@ -3083,12 +1969,12 @@ mod tests {
         assert_eq!(d.remote_target(&mut core, from, &body), RemoteTarget::Answered);
         // A range this core runs is served here.
         hosting.add(G, 3);
-        let here = crate::data_wire::encode_for(G, &RemoteReq::Live);
-        assert_eq!(d.remote_target(&mut core, from, &here), RemoteTarget::Here(G, RemoteReq::Live));
+        let here = crate::data_wire::encode_for(G, &taken());
+        assert_eq!(d.remote_target(&mut core, from, &here), RemoteTarget::Here(G, taken()));
         // The core that runs it hands its answer to the core the request reached (5), not to its
         // own connection, which would reach a core of the asker that never asked.
         let _ = core.drain_actions();
-        d.run_relayed(&mut core, from, (G, RemoteReq::Live), 5, (Nanos::ZERO, 0));
+        d.run_relayed(&mut core, from, (G, taken()), 5, (Nanos::ZERO, 0));
         let relayed = d.take_relayed();
         assert_eq!(relayed.len(), 1, "{relayed:?}");
         let (via, to, answer) = &relayed[0];
@@ -3136,30 +2022,6 @@ mod tests {
         let r = ask(&mut core, &mut d, RemoteReq::RestoreIngest { files: 1 });
         assert!(matches!(&r, Err(RangeError::Mutation(m)) if m.0.contains("failed")), "{r:?}");
         assert_eq!(core.snapshot_index(G), before);
-    }
-
-    /// A scan with a read preference that lets the leader serve it (`secondaryPreferred`,
-    /// `nearest`) and names this node, while its replica leads (the router had no hint of the
-    /// leader yet): the leader takes it as the leader, with what it has applied. As a follower it
-    /// had no closed mark yet and refused it at once (a follower's closed mark runs seconds
-    /// behind the writes). A `secondary` read never reads the primary: the leader passes it on,
-    /// and with no other candidate it is refused.
-    #[test]
-    fn a_follower_scan_on_the_leader_reads_as_the_leader_when_the_preference_lets_it() {
-        let (mut core, mut d, mut disk) = setup_disk(&[1]);
-        let now = lead_alone(&mut core, &mut d, &mut disk);
-        let (tx, rx) = channel();
-        let req = DataReq::Remote(G, follower(&[(1, true)]));
-        d.request(&mut core, req, tx, (now, 0));
-        d.poll(&mut core, (now, 0));
-        let refused = matches!(rx.try_recv(), Ok(Err(RangeError::NotLeader { .. })));
-        assert!(!refused, "refused as a follower");
-        let (tx, rx) = channel();
-        let req = DataReq::Remote(G, follower(&[(1, false)]));
-        d.request(&mut core, req, tx, (now, 0));
-        d.poll(&mut core, (now, 0));
-        let refused = matches!(rx.try_recv(), Ok(Err(RangeError::NotLeader { .. })));
-        assert!(refused, "a secondary read served by the primary");
     }
 
     /// A change stream's read reaches the leader's host and comes back with its rows (014 FR-003).
@@ -3226,19 +2088,6 @@ mod tests {
     }
 
     #[test]
-    fn a_follower_scan_that_got_no_answer_goes_to_the_next_candidate() {
-        let (mut core, mut d) = setup(&[2, 3]);
-        let (tx, _rx) = channel();
-        let r = follower(&[(2, true), (3, false)]);
-        d.request(&mut core, DataReq::Remote(G, r), tx, (Nanos::ZERO, 0));
-        let op = *d.follower_forwards.keys().next().unwrap();
-        assert!(d.on_done(&mut core, op, Err(OpError::Timeout), Nanos::ZERO));
-        let (_, (_, _, sent)) =
-            d.follower_forwards.iter().next().map(|(o, v)| (*o, v.clone())).unwrap();
-        assert_eq!(sent, follower(&[(3, false)]));
-    }
-
-    #[test]
     fn the_range_its_split_left_reopens_the_replica_once_ingested() {
         for close_first in [false, true] {
             let (mut core, mut d, mut disk) = setup_disk(&[1, 2]);
@@ -3280,6 +2129,10 @@ mod tests {
         d.set_ranges(&gone);
         d.poll(&mut core, (t0 + UNSERVED_FETCH, 0));
         assert!(!(0..256).any(|op| d.forwarded.contains_key(&OpId(op))));
+    }
+
+    fn taken() -> RemoteReq {
+        RemoteReq::Taken { start: vec![1], end: vec![4] }
     }
 
     fn scan() -> RemoteReq {
@@ -3386,18 +2239,6 @@ mod tests {
         assert_eq!((s.role, s.bounds), (None, (Vec::new(), Vec::new())));
     }
 
-    fn follower(nodes: &[(u64, bool)]) -> RemoteReq {
-        RemoteReq::FollowerScan {
-            start: vec![1],
-            end: vec![2],
-            limit: 1,
-            max_stale_ms: None,
-            nodes: nodes.iter().map(|(n, l)| (NodeId(*n), *l)).collect(),
-            backward: false,
-            at: None,
-        }
-    }
-
     #[test]
     fn a_hint_naming_this_node_goes_to_another_voter() {
         let (mut core, mut d) = setup(&[1, 2, 3]);
@@ -3405,21 +2246,6 @@ mod tests {
         d.forward(&mut core, G, scan(), tx, ME, Nanos::ZERO);
         let (_, (_, _, node)) = d.forwarded.iter().next().map(|(o, v)| (*o, v.clone())).unwrap();
         assert_ne!(node, ME);
-    }
-
-    #[test]
-    fn a_follower_scan_skips_this_node_when_it_has_no_replica() {
-        let (mut core, mut d) = setup(&[1, 2]);
-        let (tx, _rx) = channel();
-        let r = follower(&[(1, false), (2, true)]);
-        d.request(&mut core, DataReq::Remote(G, r), tx, (Nanos::ZERO, 0));
-        let (_, (_, g, sent)) =
-            d.follower_forwards.iter().next().map(|(o, v)| (*o, v.clone())).unwrap();
-        assert_eq!(g, G);
-        assert_eq!(sent, follower(&[(2, true)]), "forwarded without this node");
-        // The candidate after the last one: none; any other request stays as it is.
-        assert_eq!(DataCore::next_candidate(follower(&[])), follower(&[]));
-        assert_eq!(DataCore::next_candidate(scan()), scan());
     }
 
     #[test]

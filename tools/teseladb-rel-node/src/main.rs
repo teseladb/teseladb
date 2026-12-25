@@ -9,6 +9,7 @@
 
 #[path = "../../../crates/teseladb-rel-txn/tests/cluster/mod.rs"]
 mod cluster;
+mod crew;
 mod files;
 mod peers;
 mod remote;
@@ -23,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, OnceLock};
 
+use crew::Boxes;
 use peers::Crew;
 use remote::Line;
 
@@ -35,14 +37,19 @@ struct Worker {
 impl Worker {
     fn start(
         line: &Line,
-        crew: &Crew,
+        (crew, boxes): (&Crew, &Boxes),
         number: u64,
         ready: impl FnOnce() + Send + 'static,
     ) -> Worker {
         let (streams, streams_in) = channel();
         let busy = Arc::new(AtomicBool::new(false));
         let (line, crew, his) = (line.clone(), crew.clone(), busy.clone());
-        let run = move || wire::work(line, crew, number, &streams_in, &his, ready);
+        let boxes = boxes.clone();
+        let run = move || {
+            let desk = wire::Desk::of_clients(line, crew, number, boxes);
+            ready();
+            wire::serve(&desk, &streams_in, &his);
+        };
         std::thread::Builder::new().stack_size(wire::STACK).spawn(run).expect("a thread");
         Worker { streams, busy }
     }
@@ -74,9 +81,12 @@ fn serve_all(socket: TcpListener, ready: impl FnOnce() + Send + 'static) {
     let (events, events_in) = channel();
     let line = Line { events, wall: Arc::default(), ended: Arc::default() };
     let crew = Crew::new(line.ended.clone());
+    let boxes = Boxes::new(line.clone(), crew.clone());
     let listener: Arc<OnceLock<TcpListener>> = Arc::default();
     let opened = listener.clone();
-    let first = Worker::start(&line, &crew, 0, move || {
+    let (counts, clock) = (crew.sessions.clone(), line.clone());
+    let first = Worker::start(&line, (&crew, &boxes), 0, move || {
+        peers::lock(&counts).stats.start(wire::moment(&clock));
         opened.set(socket).expect("it opens once");
         ready();
     });
@@ -94,7 +104,7 @@ fn serve_all(socket: TcpListener, ready: impl FnOnce() + Send + 'static) {
                 Err(e) => stream = e.0,
             }
         }
-        let worker = Worker::start(&line, &crew, workers.len() as u64, || ());
+        let worker = Worker::start(&line, (&crew, &boxes), workers.len() as u64, || ());
         worker.busy.store(true, Ordering::Release);
         worker.streams.send(stream).expect("it has just started");
         workers.push(worker);

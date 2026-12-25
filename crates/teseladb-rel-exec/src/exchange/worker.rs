@@ -3,14 +3,15 @@
 
 use std::rc::Rc;
 
+use teseladb_rel_core::session::SystemUser;
 use teseladb_rel_core::usage::Usage;
-use teseladb_rel_core::{Session, SqlError, SqlResult};
+use teseladb_rel_core::{Session, SqlError, SqlResult, record};
 use teseladb_rel_nodes::exchange::WINDOW;
 use teseladb_rel_nodes::from_text;
 use teseladb_rel_nodes::instrument::Measure;
 use teseladb_rel_nodes::pipeline::Execution;
 
-use super::wire::{END, ERROR, End, Fragment, NOTICE, ROWS, frame, whole};
+use super::wire::{END, ERROR, End, Fragment, NOTICE, ROWS, frame, put_records, whole};
 use super::{Flow, Mesh, Part, SharedPort};
 use crate::execution::{How, Running};
 use crate::rows::encode;
@@ -47,19 +48,23 @@ fn run(s: &mut Session, work: &[u8], port: &SharedPort) -> SqlResult<End> {
         s.guc.set(name, value);
     }
     (s.user, s.session_user) = fragment.users;
+    s.slot::<SystemUser>().0 = fragment.system_user;
     let stmt = from_text(&fragment.stmt).map_err(|e| SqlError::internal(e.to_string()))?;
     s.txn().join(s, &fragment.shared)?;
     *s.slot::<Measure>() = fragment.measure;
+    let (first, known) = fragment.records;
+    let told = known.len();
+    record::begin(s, first, known);
     let params = fragment.param_types.into_iter().zip(fragment.params.0).collect();
     let (at, of) = fragment.part;
     let flow = Flow::new(Part { at, of: of.max(1) }, fragment.divisions);
-    let mesh = (of > 1).then(|| Rc::new(Mesh::new(port.clone(), at as usize, of as usize)));
+    let mesh = (of > 1).then(|| Rc::new(Mesh::new(port.clone(), (at as usize, of as usize), told)));
     let how = How { flow: Some(flow), mesh, ..How::default() };
     let mut running = Running::new(s, Rc::new(stmt), params, how)?;
     for (id, value) in fragment.given.0.into_iter().zip(fragment.given.1.0) {
         running.set_param(id, ParamExec::Value(value))?;
     }
-    let mut sender = Sender { port, frame: Vec::new(), piece: 1, room: WINDOW as i64 };
+    let mut sender = Sender { port, rows: Vec::new(), told, piece: 1, room: WINDOW as i64 };
     if running.each(s, fragment.bound, &mut |s, row| sender.push(s, row))? {
         sender.flush(s)?;
     }
@@ -72,7 +77,10 @@ fn run(s: &mut Session, work: &[u8], port: &SharedPort) -> SqlResult<End> {
 /// The rows on their way, never more bytes than the window without being read.
 struct Sender<'a> {
     port: &'a SharedPort,
-    frame: Vec<u8>,
+    /// Those of the frame in course.
+    rows: Vec<u8>,
+    /// How many `record` types the statement was told of.
+    told: usize,
     /// How big the frame in course gets.
     piece: usize,
     /// How many bytes it may still send; one frame may go over it.
@@ -82,11 +90,8 @@ struct Sender<'a> {
 impl Sender<'_> {
     /// Sends a row; `false` when no more are wanted.
     fn push(&mut self, s: &mut Session, row: &Slot) -> SqlResult<bool> {
-        if self.frame.is_empty() {
-            self.frame.push(ROWS);
-        }
-        encode(row, &mut self.frame);
-        if self.frame.len() < self.piece {
+        encode(row, &mut self.rows);
+        if self.rows.len() < self.piece {
             return Ok(true);
         }
         self.piece = (self.piece * 8).min(PIECE_BYTES);
@@ -94,7 +99,13 @@ impl Sender<'_> {
     }
 
     fn flush(&mut self, s: &mut Session) -> SqlResult<bool> {
-        let size = self.frame.len() as i64;
+        let mut frame = Vec::new();
+        if !self.rows.is_empty() {
+            frame.push(ROWS);
+            put_records(s, &mut self.told, &mut frame);
+            frame.append(&mut self.rows);
+        }
+        let size = frame.len() as i64;
         let mut wait = false;
         loop {
             let Some(read) = self.port.borrow_mut().granted(s, wait)? else { return Ok(false) };
@@ -106,7 +117,7 @@ impl Sender<'_> {
         }
         if size > 0 {
             self.room -= size;
-            self.port.borrow_mut().send(s, std::mem::take(&mut self.frame))?;
+            self.port.borrow_mut().send(s, frame)?;
         }
         Ok(true)
     }

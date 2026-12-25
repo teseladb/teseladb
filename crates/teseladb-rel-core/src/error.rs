@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::panic::Location;
 
 use crate::states;
 
@@ -76,7 +77,46 @@ impl PartialOrd for Severity {
     }
 }
 
-/// The fields a message seldom has.
+/// Where in the code of the server a message was made, which says nothing of what it is: any two places are equal, and so
+/// are two messages that only differ in it.
+#[derive(Clone, Default)]
+pub enum Place {
+    /// Nobody knows.
+    #[default]
+    Unknown,
+    /// In this node.
+    Here(&'static Location<'static>),
+    /// In the node that sent it, with the name of the file and the line.
+    There(String, u32),
+}
+
+impl Place {
+    /// The name of the file, without its directories, and the line.
+    pub fn file_and_line(&self) -> Option<(&str, u32)> {
+        match self {
+            Place::Unknown => None,
+            Place::Here(at) => {
+                let path = at.file();
+                Some((path.rsplit(['/', '\\']).next().unwrap_or(path), at.line()))
+            }
+            Place::There(file, line) => Some((file, *line)),
+        }
+    }
+}
+
+impl PartialEq for Place {
+    fn eq(&self, _: &Place) -> bool {
+        true
+    }
+}
+
+impl fmt::Debug for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("..")
+    }
+}
+
+/// The fields a message seldom has, and where it was made.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ErrorFields {
     /// More about the error.
@@ -101,6 +141,10 @@ pub struct ErrorFields {
     pub data_type: Option<String>,
     /// The constraint.
     pub constraint: Option<String>,
+    /// Where in the code it was made.
+    pub place: Place,
+    /// What each session of a deadlock was running, by its number. It goes to the log and never to the client.
+    pub running: Vec<(i32, String)>,
 }
 
 /// An error or a notice.
@@ -130,33 +174,41 @@ macro_rules! field {
 impl SqlError {
     /// An error.
     #[cold]
+    #[track_caller]
     pub fn new(code: SqlState, message: impl Into<String>) -> SqlError {
         SqlError {
             severity: Severity::Error,
             code,
             message: message.into(),
-            fields: Box::default(),
+            fields: Box::new(ErrorFields {
+                place: Place::Here(Location::caller()),
+                ..ErrorFields::default()
+            }),
         }
     }
 
     /// A message of another severity.
+    #[track_caller]
     pub fn message(severity: Severity, code: SqlState, message: impl Into<String>) -> SqlError {
         SqlError { severity, ..SqlError::new(code, message) }
     }
 
     /// A notice with the code of success.
+    #[track_caller]
     pub fn notice(message: impl Into<String>) -> SqlError {
         SqlError::message(Severity::Notice, states::SUCCESSFUL_COMPLETION, message)
     }
 
     /// An error no statement should be able to cause.
     #[cold]
+    #[track_caller]
     pub fn internal(message: impl Into<String>) -> SqlError {
         SqlError::new(states::INTERNAL_ERROR, message)
     }
 
     /// Something the server does not do.
     #[cold]
+    #[track_caller]
     pub fn unsupported(message: impl Into<String>) -> SqlError {
         SqlError::new(states::FEATURE_NOT_SUPPORTED, message)
     }
@@ -186,6 +238,13 @@ impl SqlError {
             self.fields.position = u32::try_from(chars + 1).ok();
         }
         self
+    }
+
+    /// The detail that goes to the log, with what the client is not told: `errdetail_log`.
+    pub fn log_detail(&self) -> Option<String> {
+        let running = self.fields.running.iter().map(|(n, text)| format!("Process {n}: {text}"));
+        let lines: Vec<String> = self.fields.detail.iter().cloned().chain(running).collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     /// Adds a line to the context.
@@ -224,6 +283,38 @@ mod tests {
         let rest = [Severity::Log, Severity::Info, Severity::Notice, Severity::Warning];
         let all: Vec<_> = debug.chain(rest).chain([Severity::Error, Severity::Fatal]).collect();
         assert!(all.is_sorted_by(|a, b| a < b));
+    }
+
+    #[test]
+    fn a_message_knows_where_it_was_made_and_keeps_it() {
+        let line = line!() + 1;
+        let all = [SqlError::internal("x"), SqlError::unsupported("x"), SqlError::notice("x")];
+        for made in all {
+            let again = SqlError { severity: Severity::Fatal, ..made }.hint("h").within("f");
+            assert_eq!(again.fields.place.file_and_line(), Some(("error.rs", line)));
+        }
+        let there = Place::There("a.rs".to_owned(), 7);
+        assert_eq!(there.file_and_line(), Some(("a.rs", 7)));
+        assert_eq!(Place::default().file_and_line(), None);
+    }
+
+    #[test]
+    fn where_it_was_made_does_not_tell_two_messages_apart_nor_makes_them_bigger() {
+        let (one, other) = (SqlError::internal("x"), SqlError::internal("x"));
+        assert_eq!(one, other);
+        assert_eq!(format!("{one:?}"), "Error XX000: x");
+        assert_eq!(size_of::<SqlError>(), size_of::<(String, Box<ErrorFields>, u64)>());
+        assert_eq!(size_of::<SqlResult<()>>(), size_of::<SqlError>());
+    }
+
+    #[test]
+    fn the_log_has_what_each_session_was_running_after_the_detail() {
+        let mut e = SqlError::internal("x");
+        assert_eq!(e.log_detail(), None);
+        e = e.detail("why");
+        assert_eq!(e.log_detail().as_deref(), Some("why"));
+        e.fields.running = vec![(7, "select 1".into()), (9, "commit".into())];
+        assert_eq!(e.log_detail().as_deref(), Some("why\nProcess 7: select 1\nProcess 9: commit"));
     }
 
     #[test]

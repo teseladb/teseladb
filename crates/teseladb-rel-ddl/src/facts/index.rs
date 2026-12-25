@@ -1,7 +1,7 @@
 //! What the indexes and their access methods can do: utils/adt/amutils.c of the reference (see NOTICE), and what each
 //! method answers for itself.
 
-use teseladb_rel_catalog::access_method::{IndexMethod, index_method};
+use teseladb_rel_catalog::access_method::{IndexMethod, builtin_method, index_method};
 use teseladb_rel_catalog::forms::{Form, PgAm, PgAmop, PgClass, PgIndex, PgOpclass};
 use teseladb_rel_catalog::lsyscache::{
     get_index_column_opclass, get_op_rettype, get_opclass_opfamily_and_input_type,
@@ -87,7 +87,7 @@ pub(super) fn of_column(s: &mut Session, call: &mut FnCall<'_>) -> Answer {
 }
 
 /// `pg_indexam_progress_phasename`: only the trees say what they are doing.
-pub(super) fn phase_name(_: &mut Session, call: &mut FnCall<'_>) -> Answer {
+pub(super) fn phase_name(s: &mut Session, call: &mut FnCall<'_>) -> Answer {
     const PHASES: [&str; 5] = [
         "initializing",
         "scanning table",
@@ -95,7 +95,8 @@ pub(super) fn phase_name(_: &mut Session, call: &mut FnCall<'_>) -> Answer {
         "sorting dead tuples",
         "loading tuples in tree",
     ];
-    if call.arg_oid(0)? != pg_am::BTREE_AM_OID {
+    let method = call.arg_oid(0)?;
+    if known(s, method)?.is_none() || builtin_method(s, method)? != Some(pg_am::BTREE_AM_OID) {
         return Ok(None);
     }
     let place = usize::try_from(call.arg_i64(1)? - 1).ok();
@@ -116,12 +117,16 @@ fn known(s: &mut Session, method: Oid) -> SqlResult<Option<IndexMethod>> {
     index_method(s, form.amhandler).map(Some)
 }
 
-/// The method of an index and how many columns it has.
+/// The method of an index, that of the initial catalogs for one with its handler, and how many columns it has.
 fn index(s: &mut Session, oid: Oid) -> SqlResult<Option<(Oid, i16)>> {
     let Some(row) = s.lookup(CacheId::Reloid, &[oid.into()])? else { return Ok(None) };
     let form = PgClass::of(&row)?;
     let kinds = [pg_class::RELKIND_INDEX, pg_class::RELKIND_PARTITIONED_INDEX];
-    Ok(kinds.contains(&form.relkind).then_some((form.relam, form.relnatts)))
+    if !kinds.contains(&form.relkind) {
+        return Ok(None);
+    }
+    let method = builtin_method(s, form.relam)?.unwrap_or(form.relam);
+    Ok(Some((method, form.relnatts)))
 }
 
 /// The family of the class of a column and the type it is for.

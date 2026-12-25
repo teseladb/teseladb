@@ -9,13 +9,13 @@ use super::{units, value};
 
 const HOUR: f64 = 3600.0;
 /// An offset has to be under a week, as in the POSIX rules.
-const LIMIT: i64 = 24 * 7 * 3600;
+const LIMIT: u64 = 24 * 7 * 3600;
 /// The start of 2000 in seconds from 1970. Whoever is not at a whole minute then counts leap seconds.
 const NEW_CENTURY: i64 = 946_684_800;
 
 /// The name of a zone so many seconds east of UTC, as the POSIX rules write it: with the sign the other way round.
 fn fixed(east: i64) -> Option<String> {
-    if east.abs() > LIMIT {
+    if east.unsigned_abs() > LIMIT {
         return None;
     }
     let seconds = east.unsigned_abs();
@@ -95,5 +95,7 @@ mod tests {
         assert_eq!(fixed(-28_800).as_deref(), Some("<-08>+08"));
         assert_eq!(fixed(9_000).as_deref(), Some("<+02:30>-02:30"));
         assert_eq!(fixed(720_000), None);
+        // A number of hours that does not fit.
+        assert_eq!(fixed(i64::MIN), None);
     }
 }

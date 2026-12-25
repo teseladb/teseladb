@@ -56,6 +56,11 @@ fn a_long_list_is_not_deep() {
     let Some(Node::BoolExpr(all)) = &target.val else { panic!("one AND") };
     assert_eq!((all.boolop, all.args.len()), (BoolExprType::AndExpr, 50_001));
     assert_eq!(statement(&"select 1;".repeat(20_000)).unwrap().len(), 20_000);
+    // A client can send as many rows as parameters a statement takes.
+    let list = statement(&format!("values (1){}", ", (1)".repeat(65_534))).unwrap();
+    let [Node::RawStmt(raw)] = &list[..] else { panic!("one statement") };
+    let Some(Node::SelectStmt(values)) = &raw.stmt else { panic!("VALUES is a query") };
+    assert_eq!(values.values_lists.len(), 65_535);
 }
 
 #[test]

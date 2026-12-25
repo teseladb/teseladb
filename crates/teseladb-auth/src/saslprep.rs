@@ -72,6 +72,24 @@ pub fn saslprep(s: &str, stored: bool) -> Result<String, SaslprepError> {
         .collect();
     // 2.2 Normalization: NFKC.
     let out = normalize(&mapped, Form::Nfkc);
+    check(&out, stored)?;
+    Ok(out)
+}
+
+/// Prepares the password of a role of SQL, which its clients prepare in the same way. It is not all of RFC 4013: the
+/// zero width space is a space, and what is refused is looked for before the text is normalized.
+pub fn saslprep_of_role(s: &str) -> Result<String, SaslprepError> {
+    let mapped: String = s
+        .chars()
+        .filter(|&c| contains(t::T_C_1_2, c) || !contains(t::T_B_1, c))
+        .map(|c| if contains(t::T_C_1_2, c) { ' ' } else { c })
+        .collect();
+    check(&mapped, true)?;
+    Ok(normalize(&mapped, Form::Nfkc))
+}
+
+/// Whether a text has nothing that is refused.
+fn check(out: &str, stored: bool) -> Result<(), SaslprepError> {
     let mut rand_al = false;
     let mut l = false;
     for c in out.chars() {
@@ -92,7 +110,7 @@ pub fn saslprep(s: &str, stored: bool) -> Result<String, SaslprepError> {
             return Err(SaslprepError::Bidi);
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -109,6 +127,17 @@ mod tests {
         assert_eq!(saslprep("\u{2168}", true).unwrap(), "IX");
         assert_eq!(saslprep("\u{0007}", true), Err(SaslprepError::Prohibited('\u{0007}')));
         assert_eq!(saslprep("\u{0627}\u{0031}", true), Err(SaslprepError::Bidi));
+    }
+
+    #[test]
+    fn the_password_of_a_role_is_checked_before_it_is_normalized() {
+        assert_eq!(saslprep_of_role("a\u{200B}b").unwrap(), "a b");
+        assert_eq!(saslprep("a\u{200B}b", true).unwrap(), "ab");
+        assert_eq!(saslprep_of_role("a\u{A0}\u{AD}b").unwrap(), "a b");
+        assert_eq!(saslprep_of_role("j\u{2C7C}"), Err(SaslprepError::Unassigned('\u{2C7C}')));
+        assert_eq!(saslprep("j\u{2C7C}", true).unwrap(), "jj");
+        assert_eq!(saslprep_of_role("\u{FB1D}").unwrap(), "\u{5D9}\u{5B4}");
+        assert_eq!(saslprep("\u{FB1D}", true), Err(SaslprepError::Bidi));
     }
 
     #[test]

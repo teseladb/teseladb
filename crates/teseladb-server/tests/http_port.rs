@@ -1,18 +1,22 @@
 //! The HTTP port of a running node (019 T006, T007; FR-002, FR-004, FR-028): `/healthz` answers
 //! without credentials, an unknown path gets a `404` problem, and the origins set with
-//! `setClusterParameter` in `httpOptions.cors.allowedOrigins` reach the port's CORS answers, while
-//! the clients' port keeps answering.
+//! `teseladb admin config set` in `httpOptions.cors.allowedOrigins` reach the port's CORS answers,
+//! while the port of SQL keeps answering.
 #![cfg(target_os = "linux")]
 
 mod common;
+#[path = "common/ranges.rs"]
+mod ranges;
+#[path = "common/rel_client.rs"]
+mod rel_client;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 use teseladb_io::engine::disk::DiskPlace;
 
-use common::{Client, READY, batch, config, docs, ok, until};
-use teseladb_bson::Document;
+use common::{READY, config, until};
+use rel_client::Client;
 use teseladb_http::http1::{Limits, Response, ResponseReader};
 use teseladb_http::server::Settings;
 use teseladb_server::admin_http::{Method, request};
@@ -54,21 +58,15 @@ fn a_node_serves_healthz_and_cors_from_its_cluster_parameter() {
     let preflight = "OPTIONS /v1/databases HTTP/1.1\r\nHost: h\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: GET\r\n\r\n";
     // CORS is off until an origin is listed.
     assert_eq!(get(at, preflight).header("access-control-allow-origin"), None);
-    let mut c = Client::new(&node);
-    let origins = Document::new()
-        .with("allowedOrigins", vec![teseladb_bson::Value::from("https://app.example")]);
-    let set = Document::new().with(
-        "setClusterParameter",
-        Document::new().with("httpOptions", Document::new().with("cors", origins)),
-    );
-    let r = c.run("admin", set);
-    assert!(ok(&r), "{r:?}");
+    let admin_at = node.admin_addr().unwrap().to_string();
+    let origins = r#"{"cors": {"allowedOrigins": ["https://app.example"]}}"#;
+    let (code, _, err) = ranges::admin(&admin_at, &["config", "set", "httpOptions", origins]);
+    assert_eq!(code, 0, "{err}");
     until("the origin on the HTTP port", || {
         let r = get(at, preflight);
         (r.header("access-control-allow-origin") == Some("https://app.example")).then_some(())
     });
     // `/metrics` of the administration port counts the HTTP port's requests by route (FR-030).
-    let admin_at = node.admin_addr().unwrap().to_string();
     let (status, body) = request(&admin_at, Method::Get, "/metrics", b"").unwrap();
     let text = String::from_utf8(body).unwrap();
     assert_eq!(status, 200);
@@ -77,14 +75,13 @@ fn a_node_serves_healthz_and_cors_from_its_cluster_parameter() {
         text.contains("teseladb_http_errors_total{route=\"unrouted\",status=\"404\"} 1"),
         "{text}"
     );
-    // The clients' port answers beside it.
-    assert!(ok(&c.run("db", Document::new().with("insert", "c").with("documents", docs(0..2)))));
-    assert_eq!(batch(&c.run("db", Document::new().with("find", "c")), "firstBatch").len(), 2);
+    // The port of SQL answers beside it.
+    assert_eq!(Client::of(&node).one("select 1"), "1");
     node.stop();
 }
 
-/// An HTTP port that cannot be bound stops the node's start: the administration and clients'
-/// ports it had opened are closed again, and the error names the port.
+/// An HTTP port that cannot be bound stops the node's start: the administration port and
+/// that of SQL, which it had opened, are closed again, and the error names the port.
 #[test]
 fn a_taken_http_port_stops_the_start_and_closes_what_it_opened() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -92,7 +89,7 @@ fn a_taken_http_port_stops_the_start_and_closes_what_it_opened() {
     let http = || HttpPortConfig { addrs: vec![at], tls: None, settings: Settings::default() };
     let admin = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
     let full = NodeConfig { http: Some(http()), admin_listen: admin, ..config(Vec::new()) };
-    let bare = NodeConfig { http: Some(http()), client: None, ..config(Vec::new()) };
+    let bare = NodeConfig { http: Some(http()), rel: None, ..config(Vec::new()) };
     for cfg in [full, bare] {
         let Err(e) = Node::start(cfg, DiskPlace::Memory, None) else {
             panic!("the node started on a taken HTTP port");

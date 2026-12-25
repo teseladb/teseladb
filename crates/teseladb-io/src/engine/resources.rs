@@ -12,8 +12,8 @@ use teseladb::engine::core::reactor_backend::ReactorBackendSelector;
 use teseladb::engine::core::resource::{Configuration, calculate_memory};
 
 use super::options::{
-    DirectIo, EngineConfig, HugePages, Placement, default_memory, hugepages_for, hugetlbfs_mount,
-    shard_cpus,
+    AioShare, DirectIo, EngineConfig, HugePages, Placement, default_memory, hugepages_for,
+    hugetlbfs_mount, shard_cpus,
 };
 
 /// Where the system says how many huge pages it keeps.
@@ -99,6 +99,7 @@ pub fn engine_config(
         direct_io,
         idle_poll_us: None,
         start_limit: None,
+        aio: AioShare::Node,
     };
     Ok((cfg, why_not))
 }

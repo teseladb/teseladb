@@ -1,23 +1,19 @@
 //! The versions each node runs (007 FR-027): at start, a node records in Group 0 the lowest and
-//! highest protocol versions it speaks, its format version and the latest feature compatibility version it runs, as a
-//! setting of its own; while some node that is not removed runs less than this binary's latest,
-//! `setFeatureCompatibilityVersion` cannot go past it, so new features turn on once every node
-//! has them.
+//! highest protocol versions it speaks and its format version, as a setting of its own, so that a new feature turns on
+//! once every node that is not removed has it.
 
-use teseladb_bson::{Document, RawDoc, Value};
+use teseladb_bson::{Document, RawDoc};
 use teseladb_embed::weights::descriptor::TokenizerKind;
 use teseladb_meta::command::{Group0Command, NodeState};
 use teseladb_meta::embedding_models::{ListedModel, ModelEntry, NodeInference};
 use teseladb_meta::group0::Group0Sm;
 use teseladb_types::NodeId;
-use teseladb_wire::commands::fcv::VERSIONS;
 
 use teseladb_meta::node_versions::FORMAT;
 pub use teseladb_meta::node_versions::{PREFIX, key};
 
 const PROTOCOL: &str = "protocol";
 const PROTOCOL_MIN: &str = "protocolMin";
-const FCV: &str = "fcv";
 /// The format of the range commands a node reads (007 FR-039).
 const RANGE: &str = "range";
 /// The document key layouts a node reads: 1 adds the `_id` order of new collections (D-153).
@@ -32,8 +28,7 @@ const COLUMNS: &str = "columns";
 
 use teseladb_keys::columns::Pieces;
 
-/// What this binary runs: the peer protocol, Group 0's snapshot format and the latest feature
-/// compatibility version.
+/// What this binary runs: the peer protocol and Group 0's snapshot format.
 pub fn ours() -> Vec<u8> {
     ours_with(ArchiveFlags::default())
 }
@@ -56,8 +51,7 @@ pub fn ours_with(archive: ArchiveFlags) -> Vec<u8> {
 }
 
 /// The field of a node's record set while some core of the node holds data files with column
-/// pieces or still writes them (025 FR-056): the version before the pieces does not read such a
-/// file, so leaving the latest feature compatibility version waits until no node sets it.
+/// pieces or still writes them (025 FR-056): a backup says so of its files.
 const PIECE_FILES: &str = "pieceFiles";
 
 /// [`ours_with`], saying whether the node holds or writes column pieces (`piece_files`): the
@@ -68,53 +62,17 @@ pub fn ours_holding(archive: ArchiveFlags, piece_files: bool) -> Vec<u8> {
     d.to_bytes().unwrap_or_default()
 }
 
-/// The nodes that are not removed and recorded that they hold or write column pieces.
-pub fn piece_holders(sm: &Group0Sm) -> usize {
-    sm.nodes
-        .values()
-        .filter(|n| n.state != NodeState::Removed)
-        .filter_map(|n| sm.settings.get(&key(n.id)))
-        .filter(|v| {
-            RawDoc::from_bytes(v)
-                .ok()
-                .and_then(|d| d.get(PIECE_FILES))
-                .is_some_and(|f| matches!(f, teseladb_bson::RawValue::Boolean(true)))
-        })
-        .count()
-}
-
-/// Whether the cluster's feature compatibility version is below this binary's latest (025
-/// FR-056): set by `setFeatureCompatibilityVersion` on its way to the version before.
-fn fcv_lowered(sm: &Group0Sm) -> bool {
-    let key =
-        [crate::backend::PARAMETER_PREFIX, teseladb_wire::commands::fcv::FCV.as_bytes()].concat();
-    let Some(value) = sm.settings.get(&key) else { return false };
-    let mut all = std::collections::BTreeMap::new();
-    all.insert(teseladb_wire::commands::fcv::FCV.to_owned(), value.clone());
-    teseladb_wire::commands::fcv::version_of(&all) != VERSIONS[0]
-}
-
 fn versions_doc(archive: ArchiveFlags) -> Document {
     Document::new()
         .with(PROTOCOL, i64::from(teseladb_io::peer::PROTOCOL_VERSION))
         .with(PROTOCOL_MIN, i64::from(teseladb_io::peer::PROTOCOL_MIN))
         .with(FORMAT, i64::from(teseladb_meta::group0::SNAPSHOT_VERSION))
-        .with(FCV, VERSIONS[0])
         .with(RANGE, i64::from(teseladb_range::command::FORMAT))
         .with(KEYS, i64::from(KEYS_PARTITIONS))
         .with(COLUMNS, i64::from(Pieces::READ.bits()))
         .with(teseladb_meta::node_versions::ARCHIVE, archive.url)
         .with(teseladb_meta::node_versions::ENCRYPTS, archive.encrypts)
         .with(teseladb_meta::node_versions::PKI, archive.pki)
-}
-
-/// The latest feature compatibility version a node's setting `value` says it runs.
-fn fcv_of(value: &[u8]) -> Option<String> {
-    let d = Document::from(RawDoc::from_bytes(value).ok()?);
-    match d.get(FCV) {
-        Some(Value::String(v)) => Some(v.clone()),
-        _ => None,
-    }
 }
 
 /// The version a node's setting `value` records under `field`: 0 for a node that recorded its
@@ -273,12 +231,7 @@ pub fn backup_pieces(settings: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>) ->
 
 /// The pieces a node's flushes and compactions write: those every node reads (FR-056,
 /// [`column_pieces_read`]) whose measure let them in (FR-059, `measured`).
-/// On the way to the version before (FR-056) none: no node writes a piece any more, and each
-/// core's compactions write again, without them, the files that hold some.
 pub fn column_pieces_with(sm: &Group0Sm, measured: Pieces) -> Pieces {
-    if fcv_lowered(sm) {
-        return Pieces::NONE;
-    }
     column_pieces_read(sm).intersect(measured)
 }
 
@@ -405,18 +358,6 @@ pub fn inference_view(sm: &Group0Sm, me: Option<NodeId>) -> crate::embed_remote:
     crate::embed_remote::InferenceView { nodes, models }
 }
 
-/// The highest feature compatibility version every node that is not removed runs, if one runs
-/// less than this binary's latest. A node that recorded nothing yet runs this binary.
-pub fn fcv_limit(sm: &Group0Sm) -> Option<String> {
-    let rank = |v: &str| VERSIONS.iter().position(|x| *x == v);
-    sm.nodes
-        .values()
-        .filter(|n| n.state != NodeState::Removed)
-        .filter_map(|n| sm.settings.get(&key(n.id)).and_then(|v| fcv_of(v)))
-        .filter(|v| rank(v).is_some_and(|r| r > 0))
-        .max_by_key(|v| rank(v))
-}
-
 /// The tokenizers this binary runs, as the model file's algorithm code with the version of its implementation (026
 /// FR-017, FR-019): those of `teseladb-embed` (WordPiece, Unigram and BPE). A node lacking the pair an index pins does
 /// not join the cluster (`EmbeddingModelsLacking`), and a model is pinned only with the pair of its descriptor.
@@ -429,6 +370,12 @@ pub const TOKENIZERS: [(u8, u32); 3] = [
 /// The chunker versions this binary runs (026 FR-017, FR-022): the one of `teseladb-embed`, which an index created on
 /// this node pins with its model. A node lacking the version an index pins does not join the cluster.
 pub const CHUNKERS: [u32; 1] = [teseladb_embed::chunk::CHUNKER_VERSION];
+
+/// The chunker version an index created on this node pins (026 FR-017): the newest one this binary runs.
+#[must_use]
+pub fn chunker_version() -> Option<u32> {
+    CHUNKERS.iter().copied().max()
+}
 
 /// What this binary announces of its inference (026 `data-model.md` §12, FR-012, FR-014, FR-017, FR-118): the rows of
 /// the closed list it carries (`listed`, built-in or loadable, each with its version and SHA-256), its executors with
@@ -479,7 +426,10 @@ pub fn inference_to_announce(
     ours: &NodeInference,
 ) -> Option<Group0Command> {
     if sm.embedding_models.nodes.get(&node) == Some(ours)
-        || !teseladb_meta::node_versions::all_run(sm, teseladb_meta::group0::SNAPSHOT_VERSION)
+        || !teseladb_meta::node_versions::all_run(
+            sm,
+            teseladb_meta::group0::SNAPSHOT_VERSION_WITHOUT_ENROLL_KEYS,
+        )
     {
         return None;
     }
@@ -507,12 +457,13 @@ pub fn builtins_to_register(sm: &Group0Sm, builtins: &[ModelEntry]) -> Vec<Model
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+    use teseladb_bson::Value;
     use teseladb_meta::command::NodeAddrs;
     use teseladb_meta::group0::NodeInfo;
 
-    fn with_nodes(states: &[(u64, NodeState, Option<&str>)]) -> Group0Sm {
+    fn with_nodes(states: &[(u64, NodeState)]) -> Group0Sm {
         let mut sm = Group0Sm::default();
-        for (id, state, fcv) in states {
+        for (id, state) in states {
             let id = NodeId(*id);
             let info = NodeInfo {
                 id,
@@ -524,24 +475,8 @@ mod tests {
                 tags: Vec::new(),
             };
             sm.nodes.insert(id, info);
-            if let Some(v) = fcv {
-                let value = Document::new().with(FCV, *v).to_bytes().unwrap();
-                sm.settings.insert(key(id), value);
-            }
         }
         sm
-    }
-
-    #[test]
-    fn the_limit_is_the_lowest_version_of_the_nodes_that_are_not_removed() {
-        use NodeState::{Active, Draining, Removed};
-        assert_eq!(fcv_limit(&with_nodes(&[(1, Active, Some("9.0")), (2, Active, None)])), None);
-        let sm = with_nodes(&[(1, Active, Some("9.0")), (2, Draining, Some("8.0"))]);
-        assert_eq!(fcv_limit(&sm), Some("8.0".to_owned()));
-        let sm = with_nodes(&[(1, Active, Some("8.3")), (2, Active, Some("8.0"))]);
-        assert_eq!(fcv_limit(&sm), Some("8.0".to_owned()));
-        let sm = with_nodes(&[(1, Active, Some("9.0")), (2, Removed, Some("8.0"))]);
-        assert_eq!(fcv_limit(&sm), None, "a removed node does not count");
     }
 
     /// 025 FR-043: a coordinator chains keyed stages only once every node that is not removed
@@ -554,7 +489,7 @@ mod tests {
         let chains = teseladb_io::peer::STAGE_CHAINS_VERSION;
         let before = teseladb_io::peer::SQL_FRAMES_VERSION;
         assert!(chains > before);
-        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None), (3, Removed, None)]);
+        let mut sm = with_nodes(&[(1, Active), (2, Active), (3, Removed)]);
         sm.settings.insert(key(NodeId(1)), protocol(chains));
         sm.settings.insert(key(NodeId(2)), protocol(before));
         sm.settings.insert(key(NodeId(3)), protocol(before));
@@ -569,7 +504,7 @@ mod tests {
     #[test]
     fn a_node_that_recorded_no_protocol_yet_keeps_the_sql_gates_shut() {
         use NodeState::{Active, Removed};
-        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None), (3, Removed, None)]);
+        let mut sm = with_nodes(&[(1, Active), (2, Active), (3, Removed)]);
         sm.settings.insert(key(NodeId(1)), ours());
         assert!(!sql_frames(&sm), "node 2 recorded nothing");
         assert!(!stage_chains(&sm), "node 2 recorded nothing");
@@ -577,20 +512,18 @@ mod tests {
         assert!(sql_frames(&sm), "a removed node without a record does not count");
         assert!(stage_chains(&sm), "a removed node without a record does not count");
         // A record without a protocol (a build before the protocol was recorded) does not pass either.
-        sm.settings.insert(key(NodeId(2)), Document::new().with(FCV, "9.0").to_bytes().unwrap());
+        sm.settings.insert(key(NodeId(2)), Document::new().to_bytes().unwrap());
         assert!(!sql_frames(&sm));
         assert!(!stage_chains(&sm));
     }
 
     #[test]
     fn this_binary_records_its_own_versions() {
-        assert_eq!(fcv_of(&ours()), Some(VERSIONS[0].to_owned()));
         // The range of protocol versions it speaks, from the lowest to the highest.
         let d = Document::from(RawDoc::from_bytes(&ours()).unwrap());
         let range = (d.get(PROTOCOL_MIN).cloned(), d.get(PROTOCOL).cloned());
         let (min, max) = (teseladb_io::peer::PROTOCOL_MIN, teseladb_io::peer::PROTOCOL_VERSION);
         assert_eq!(range, (Some(Value::Int64(i64::from(min))), Some(Value::Int64(i64::from(max)))));
-        assert_eq!(fcv_of(b"x"), None);
         assert_eq!(key(NodeId(12)), b"nodeVersions.12".to_vec());
     }
 
@@ -600,7 +533,7 @@ mod tests {
     fn a_node_records_its_encryption_and_pki_for_the_archive_check() {
         use NodeState::Active;
         let flags = |encrypts, pki| ArchiveFlags { url: true, encrypts, pki };
-        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        let mut sm = with_nodes(&[(1, Active), (2, Active)]);
         sm.settings.insert(key(NodeId(1)), ours_with(flags(false, false)));
         sm.settings.insert(key(NodeId(2)), ours_with(flags(false, false)));
         assert!(!teseladb_meta::node_versions::archive_keys_unshared(&sm));
@@ -612,36 +545,10 @@ mod tests {
         assert!(teseladb_meta::node_versions::all_archive(&sm));
     }
 
-    /// 025 FR-056: on the way to the version before, no node writes a column piece, and the way
-    /// down waits for the nodes that record they still hold or write some.
-    #[test]
-    fn below_the_latest_feature_version_no_piece_is_written_and_the_holders_are_counted() {
-        use NodeState::{Active, Removed};
-        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None), (3, Removed, None)]);
-        sm.settings.insert(key(NodeId(1)), ours_holding(ArchiveFlags::default(), true));
-        sm.settings.insert(key(NodeId(2)), ours());
-        sm.settings.insert(key(NodeId(3)), ours_holding(ArchiveFlags::default(), true));
-        // Every piece measured in, as a campaign would let them.
-        let pieces = |sm: &Group0Sm| column_pieces_with(sm, Pieces::READ);
-        assert_eq!(pieces(&sm), Pieces::READ);
-        assert_eq!(piece_holders(&sm), 1, "a removed node does not count");
-        let fcv = [crate::backend::PARAMETER_PREFIX, teseladb_wire::commands::fcv::FCV.as_bytes()]
-            .concat();
-        let at = |v: &str| Document::new().with("version", v).to_bytes().unwrap();
-        sm.settings.insert(fcv.clone(), at("8.3"));
-        assert_eq!(pieces(&sm), Pieces::NONE);
-        sm.settings.insert(fcv, at("9.0"));
-        assert_eq!(pieces(&sm), Pieces::READ, "back at the latest version");
-        // A node without pieces records what it recorded before the field existed.
-        assert_eq!(ours_holding(ArchiveFlags::default(), false), ours());
-        sm.settings.insert(key(NodeId(1)), ours());
-        assert_eq!(piece_holders(&sm), 0);
-    }
-
     #[test]
     fn column_pieces_are_written_only_once_every_node_that_is_not_removed_reads_them() {
         use NodeState::{Active, Removed};
-        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        let mut sm = with_nodes(&[(1, Active), (2, Active)]);
         let read = column_pieces_read;
         assert_eq!(read(&sm), Pieces::READ, "nodes that recorded nothing run this binary");
         sm.settings.insert(key(NodeId(1)), ours());
@@ -649,21 +556,20 @@ mod tests {
         assert_eq!(read(&sm), Pieces::READ);
         assert!(read(&sm).bounds);
         // A node of the version before the pieces: none is written.
-        let before = Document::new().with(FCV, "9.0").to_bytes().unwrap();
+        let before = Document::new().to_bytes().unwrap();
         sm.settings.insert(key(NodeId(2)), before.clone());
         assert_eq!(read(&sm), Pieces::NONE);
         // A node that reads FR-058's pieces and not the bounds: those, without the bounds.
-        let no_bounds =
-            Document::new().with(FCV, "9.0").with(COLUMNS, i64::from(Pieces::ALL.bits()));
+        let no_bounds = Document::new().with(COLUMNS, i64::from(Pieces::ALL.bits()));
         sm.settings.insert(key(NodeId(2)), no_bounds.to_bytes().unwrap());
         assert_eq!(read(&sm), Pieces::ALL);
         assert!(!read(&sm).bounds);
         // A piece this binary does not know is left out.
-        let later = Document::new().with(FCV, "9.0").with(COLUMNS, 0xFF_i64);
+        let later = Document::new().with(COLUMNS, 0xFF_i64);
         sm.settings.insert(key(NodeId(2)), later.to_bytes().unwrap());
         assert_eq!(read(&sm), Pieces::READ);
         // A removed node does not count.
-        let mut sm = with_nodes(&[(1, Active, None), (2, Removed, None)]);
+        let mut sm = with_nodes(&[(1, Active), (2, Removed)]);
         sm.settings.insert(key(NodeId(1)), ours());
         sm.settings.insert(key(NodeId(2)), before);
         assert_eq!(read(&sm), Pieces::READ);
@@ -672,7 +578,7 @@ mod tests {
     #[test]
     fn a_backup_says_which_column_pieces_its_files_may_carry_and_a_restore_checks_them() {
         use NodeState::{Active, Removed};
-        let mut source = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        let mut source = with_nodes(&[(1, Active), (2, Active)]);
         source.settings.insert(key(NodeId(1)), ours());
         source.settings.insert(key(NodeId(2)), ours());
         assert_eq!(backup_pieces(&source.settings), Pieces::NONE, "no node holds pieces");
@@ -681,9 +587,9 @@ mod tests {
         assert_eq!(carried, Pieces::READ);
 
         // A target where a node of the version before the pieces is active does not read them.
-        let mut target = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        let mut target = with_nodes(&[(1, Active), (2, Active)]);
         target.settings.insert(key(NodeId(1)), ours());
-        let before = Document::new().with(FCV, "9.0").to_bytes().unwrap();
+        let before = Document::new().to_bytes().unwrap();
         target.settings.insert(key(NodeId(2)), before);
         let nodes =
             |sm: &Group0Sm| -> Vec<_> { sm.nodes.values().map(|n| (n.id, n.state)).collect() };
@@ -701,7 +607,7 @@ mod tests {
         use NodeState::Active;
         // FR-059: none has been let in yet, so a cluster that reads them all writes none.
         assert_eq!(MEASURED_PIECES, Pieces::NONE);
-        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        let mut sm = with_nodes(&[(1, Active), (2, Active)]);
         sm.settings.insert(key(NodeId(1)), ours());
         sm.settings.insert(key(NodeId(2)), ours());
         assert_eq!(column_pieces(&sm), Pieces::NONE);
@@ -709,8 +615,7 @@ mod tests {
         let bounds = Pieces { bounds: true, ..Pieces::NONE };
         assert_eq!(column_pieces_with(&sm, bounds), bounds);
         assert_eq!(column_pieces_with(&sm, Pieces::READ), Pieces::READ);
-        let no_bounds =
-            Document::new().with(FCV, "9.0").with(COLUMNS, i64::from(Pieces::ALL.bits()));
+        let no_bounds = Document::new().with(COLUMNS, i64::from(Pieces::ALL.bits()));
         sm.settings.insert(key(NodeId(2)), no_bounds.to_bytes().unwrap());
         assert_eq!(column_pieces_with(&sm, bounds), Pieces::NONE);
         assert_eq!(column_pieces_with(&sm, Pieces::READ), Pieces::ALL);
@@ -719,21 +624,20 @@ mod tests {
     #[test]
     fn snapshots_carry_the_counts_only_once_every_node_reads_them() {
         use NodeState::{Active, Removed};
-        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        let mut sm = with_nodes(&[(1, Active), (2, Active)]);
         assert!(snapshot_counts(&sm), "nodes that recorded nothing run this binary");
         sm.settings.insert(key(NodeId(1)), ours());
         sm.settings.insert(key(NodeId(2)), ours());
         assert!(snapshot_counts(&sm));
         // A node of the format before (the cold tier's): it refuses a snapshot with the section.
         let format_6 = Document::new()
-            .with(FCV, "9.0")
             .with(RANGE, i64::from(teseladb_range::command::FORMAT_ARCHIVE))
             .to_bytes()
             .unwrap();
         sm.settings.insert(key(NodeId(2)), format_6.clone());
         assert!(!snapshot_counts(&sm));
         assert!(sized_counts(&sm), "it reads everything else");
-        let mut sm = with_nodes(&[(1, Active, None), (2, Removed, None)]);
+        let mut sm = with_nodes(&[(1, Active), (2, Removed)]);
         sm.settings.insert(key(NodeId(1)), ours());
         sm.settings.insert(key(NodeId(2)), format_6);
         assert!(snapshot_counts(&sm), "a removed node does not count");
@@ -742,15 +646,15 @@ mod tests {
     #[test]
     fn the_rows_of_sql_wait_until_every_node_reads_them() {
         use NodeState::{Active, Removed};
-        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        let mut sm = with_nodes(&[(1, Active), (2, Active)]);
         assert!(sql_rows(&sm), "nodes that recorded nothing run this binary");
         sm.settings.insert(key(NodeId(1)), ours());
         assert!(sql_rows(&sm));
         let format = i64::from(teseladb_range::command::FORMAT_DERIVED);
-        let older = Document::new().with(FCV, "9.0").with(RANGE, format).to_bytes().unwrap();
+        let older = Document::new().with(RANGE, format).to_bytes().unwrap();
         sm.settings.insert(key(NodeId(2)), older.clone());
         assert!(!sql_rows(&sm));
-        let mut gone = with_nodes(&[(1, Active, None), (2, Removed, None)]);
+        let mut gone = with_nodes(&[(1, Active), (2, Removed)]);
         gone.settings.insert(key(NodeId(2)), older);
         assert!(sql_rows(&gone), "a removed node does not count");
     }
@@ -758,19 +662,18 @@ mod tests {
     #[test]
     fn a_snapshots_data_states_its_entry_only_once_every_node_reads_it() {
         use NodeState::{Active, Removed};
-        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        let mut sm = with_nodes(&[(1, Active), (2, Active)]);
         assert!(stated_index(&sm), "nodes that recorded nothing run this binary");
         sm.settings.insert(key(NodeId(1)), ours());
         sm.settings.insert(key(NodeId(2)), ours());
         assert!(stated_index(&sm));
         // A node of 0.2.2 (range format 5) or of format 7 refuses the request that asks for it.
         for format in [teseladb_range::command::FORMAT_SIZED, 7] {
-            let older =
-                Document::new().with(FCV, "9.0").with(RANGE, i64::from(format)).to_bytes().unwrap();
+            let older = Document::new().with(RANGE, i64::from(format)).to_bytes().unwrap();
             sm.settings.insert(key(NodeId(2)), older.clone());
             assert!(!stated_index(&sm), "format {format}");
             assert_eq!(snapshot_counts(&sm), format >= 7, "format {format}");
-            let mut gone = with_nodes(&[(1, Active, None), (2, Removed, None)]);
+            let mut gone = with_nodes(&[(1, Active), (2, Removed)]);
             gone.settings.insert(key(NodeId(1)), ours());
             gone.settings.insert(key(NodeId(2)), older);
             assert!(stated_index(&gone), "a removed node does not count");
@@ -784,10 +687,9 @@ mod tests {
     fn a_cut_names_the_core_of_its_new_half_only_once_every_node_reads_format_28() {
         use NodeState::{Active, Removed};
         use teseladb_meta::group0::SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES;
-        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None), (3, Removed, None)]);
+        let mut sm = with_nodes(&[(1, Active), (2, Active), (3, Removed)]);
         assert!(split_cores(&sm), "nodes that recorded nothing run this binary");
         let format_27 = Document::new()
-            .with(FCV, "9.0")
             .with(FORMAT, i64::from(SNAPSHOT_VERSION_WITHOUT_SPLIT_CORES))
             .to_bytes()
             .unwrap();
@@ -917,7 +819,7 @@ mod tests {
         use teseladb_meta::embedding_models::{EmbeddingModels, IndexPin, JoinGap};
         let version = teseladb_embed::chunk::CHUNKER_VERSION;
         assert_eq!(CHUNKERS, [version]);
-        assert_eq!(crate::embed_catalog::chunker_version(), Some(version));
+        assert_eq!(chunker_version(), Some(version));
 
         let node = inference(&[], 1 << 30);
         assert_eq!(node.chunkers, std::collections::BTreeSet::from([version]));
@@ -941,7 +843,7 @@ mod tests {
     fn a_node_announces_while_group_0_holds_something_else() {
         use NodeState::Active;
         use teseladb_meta::group0::SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS;
-        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        let mut sm = with_nodes(&[(1, Active), (2, Active)]);
         let ours = inference(&[], crate::cli::EmbedOpts::default().model_memory_bytes);
         let want =
             Group0Command::SetNodeInference { node: NodeId(1), inference: Box::new(ours.clone()) };
@@ -964,7 +866,7 @@ mod tests {
     fn a_builtin_model_is_registered_once_every_node_announces_it() {
         use NodeState::Active;
         let name = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
-        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        let mut sm = with_nodes(&[(1, Active), (2, Active)]);
         let binary = [builtin_entry(name, 1)];
         let carries = |sha| {
             inference(
@@ -990,12 +892,7 @@ mod tests {
         use NodeState::Active;
         use teseladb_meta::embedding_models::INFERENCE_TAG;
         let name = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
-        let mut sm = with_nodes(&[
-            (1, Active, None),
-            (2, Active, None),
-            (3, Active, None),
-            (4, Active, None),
-        ]);
+        let mut sm = with_nodes(&[(1, Active), (2, Active), (3, Active), (4, Active)]);
         let entry = builtin_entry(name, 1);
         sm.embedding_models.models.insert(entry.key(), entry.clone());
         let tag = vec![(INFERENCE_TAG.0.to_owned(), INFERENCE_TAG.1.to_owned())];
@@ -1036,8 +933,8 @@ mod tests {
     fn counted_writes_wait_for_every_node_that_is_not_removed() {
         use NodeState::{Active, Removed};
         // A node of the version before recorded its versions without the range format.
-        let old = Document::new().with(FCV, "9.0").to_bytes().unwrap();
-        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        let old = Document::new().to_bytes().unwrap();
+        let mut sm = with_nodes(&[(1, Active), (2, Active)]);
         assert!(counted_writes(&sm), "nodes that recorded nothing run this binary");
         sm.settings.insert(key(NodeId(1)), ours());
         sm.settings.insert(key(NodeId(2)), old.clone());
@@ -1047,7 +944,6 @@ mod tests {
         assert!(counted_resolutions(&sm));
         // A node of the format before reads counted writes and not counted commits.
         let format_1 = Document::new()
-            .with(FCV, "9.0")
             .with(RANGE, i64::from(teseladb_range::command::FORMAT_COUNTED))
             .to_bytes()
             .unwrap();
@@ -1056,7 +952,6 @@ mod tests {
         assert!(!counted_resolutions(&sm));
         // A node of format 2 reads counted commits and not the records that keep their key.
         let format_2 = Document::new()
-            .with(FCV, "9.0")
             .with(RANGE, i64::from(teseladb_range::command::FORMAT_RESOLVE_COUNTED))
             .to_bytes()
             .unwrap();
@@ -1066,7 +961,6 @@ mod tests {
         assert!(!local_ids(&sm));
         // A node of format 3 keeps the records' key and does not number documents.
         let format_3 = Document::new()
-            .with(FCV, "9.0")
             .with(RANGE, i64::from(teseladb_range::command::FORMAT_REACHING))
             .to_bytes()
             .unwrap();
@@ -1076,7 +970,6 @@ mod tests {
         assert!(!sized_counts(&sm), "format 3 does not read the bytes of the counts");
         // A node of format 4 numbers documents and does not read the bytes of the counts.
         let format_4 = Document::new()
-            .with(FCV, "9.0")
             .with(RANGE, i64::from(teseladb_range::command::FORMAT_LOCAL_IDS))
             .to_bytes()
             .unwrap();
@@ -1088,9 +981,9 @@ mod tests {
         assert!(local_ids(&sm));
         assert!(sized_counts(&sm));
         assert!(ordered_ids(&sm));
-        sm.settings.insert(key(NodeId(2)), Document::new().with(FCV, "9.0").to_bytes().unwrap());
+        sm.settings.insert(key(NodeId(2)), Document::new().to_bytes().unwrap());
         assert!(!ordered_ids(&sm), "a node of the version before keys documents by hash");
-        let mut sm = with_nodes(&[(1, Active, None), (2, Removed, None)]);
+        let mut sm = with_nodes(&[(1, Active), (2, Removed)]);
         sm.settings.insert(key(NodeId(2)), old);
         assert!(counted_writes(&sm), "a removed node does not count");
     }

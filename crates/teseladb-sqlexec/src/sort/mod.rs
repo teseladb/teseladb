@@ -28,7 +28,7 @@ use crate::cut::{rows_bytes, rows_within};
 use crate::error;
 use crate::error::Invariant;
 use crate::operator::{
-    Batch, InputId, Inputs, Operator, SPILL_CHUNK_BYTES, SpillFile, StatementEnv, Step,
+    Batch, InputId, Inputs, Operator, SPILL_CHUNK_BYTES, SpillFile, StatementEnv, Step, Took,
 };
 use crate::spill::{SpillCodec, SpillReader, SpillWriter};
 
@@ -99,6 +99,8 @@ pub struct ExternalSort {
     phase: Phase,
     /// The bytes of sorted batches it merges into one run ([`RUN_BYTES`]).
     run_bytes: usize,
+    /// Where it says what it took, for whoever asked.
+    told: Option<Rc<Took>>,
 }
 
 impl ExternalSort {
@@ -125,6 +127,7 @@ impl ExternalSort {
             pending: None,
             phase: Phase::Reading,
             run_bytes: RUN_BYTES,
+            told: None,
         })
     }
 
@@ -137,6 +140,12 @@ impl ExternalSort {
     /// The same sort, merging its sorted batches into a run every `bytes` of them, and not every [`RUN_BYTES`].
     pub fn with_run_bytes(mut self, bytes: usize) -> Self {
         self.run_bytes = bytes.max(1);
+        self
+    }
+
+    /// The same sort, which leaves in `told` what it took.
+    pub fn with_took(mut self, told: Rc<Took>) -> Self {
+        self.told = Some(told);
         self
     }
 
@@ -241,6 +250,10 @@ impl ExternalSort {
         self.keys_held += keys.size();
         self.outside.hold(&env.memory, self.keys_held + self.merged_keys);
         self.runs.push_back((sorted, keys));
+        if let Some(told) = &self.told {
+            told.rows.set(told.rows.get() + rows as u64);
+            told.held(self.held());
+        }
         let pressure = match env.memory.check() {
             Err(error @ MemoryError::StatementLimit { .. }) => {
                 return Err(error::from_memory(&error));
@@ -274,6 +287,9 @@ impl ExternalSort {
     fn spill_to(&mut self, sources: Vec<RunSource>, env: &StatementEnv, after: After) {
         let file = env.new_spill_file();
         self.files.push(file);
+        if let Some(told) = &self.told {
+            told.runs.set(told.runs.get() + 1);
+        }
         self.phase = Phase::Spilling { merger: self.merger(sources, env, None), file, after };
     }
 
@@ -389,6 +405,9 @@ impl ExternalSort {
                     MergeStep::Batch(batch) => {
                         let mut bytes = Vec::new();
                         self.codec.encode_into(&batch, &mut bytes)?;
+                        if let Some(told) = &self.told {
+                            told.written.set(told.written.get() + bytes.len() as u64);
+                        }
                         self.writer.queue(*file, bytes);
                     }
                     MergeStep::Io(request) => return Ok(Step::NeedIo(request)),

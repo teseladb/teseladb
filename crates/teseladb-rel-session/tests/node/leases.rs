@@ -3,10 +3,10 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use teseladb_rel_catalog::lease::{Host, Leases, MAX_SKEW, TTL, Versions};
+use teseladb_rel_catalog::lease::{Host, Leases, MAX_SKEW, Notices, TTL, Versions};
 use teseladb_rel_core::{Oid, states};
 use teseladb_rel_session::node::leases::{
-    ClusterLeases, CoreLeases, Leased, next_xid, reserve_xids,
+    ClusterLeases, CoreLeases, Leased, attach, next_xid, reserve_xids,
 };
 use teseladb_rel_session::node::{Ask, Peers};
 
@@ -51,10 +51,11 @@ fn a_change_is_seen_by_the_other_core_once_it_commits() {
     let (mut a, mut b, peers) = two();
     let first = b.acquire();
     a.change();
-    assert_eq!((peers.changes(DB), peers.changes(Oid(6))), (1, 0));
+    assert_eq!(peers.changes(DB), Notices { count: 1, version: first + 1, since: Some(0) });
+    assert_eq!(peers.changes(Oid(6)), Notices::default());
     assert_eq!(b.acquire(), first);
     a.conn.commit();
-    peers.tell(&Ask::Changing(DB));
+    peers.tell(&Ask::Changing(DB, first + 1));
     assert_eq!(b.acquire(), first + 1);
 }
 
@@ -78,7 +79,7 @@ fn a_core_that_is_told_gives_back_what_nobody_uses() {
     };
     b.acquire();
     a.change();
-    core.told(&mut b.conn.kit.session, DB).unwrap();
+    core.told(&mut b.conn.kit.session, DB, 1).unwrap();
     assert!(of_b(&mut a).is_empty());
     // A statement that comes before the commit leaves a lease of the version that goes away.
     b.acquire();
@@ -95,6 +96,29 @@ fn a_core_that_is_told_gives_back_what_nobody_uses() {
     assert_eq!(of_b(&mut a), [1]);
 }
 
+/// A node that stops in order: the changes after it wait for no lease of it to run out.
+#[test]
+fn a_core_that_stops_gives_back_the_leases_of_every_database() {
+    const OTHER: Oid = Oid(6);
+    let (mut a, mut b, _) = two();
+    let core = CoreLeases::new(b.leases.clone(), b.host.clone());
+    let t = &mut b.conn.kit.session;
+    b.leases.acquire(t, DB).unwrap();
+    b.leases.acquire(t, OTHER).unwrap();
+    // Told of a change that is still to commit, it has nothing to wait for either.
+    core.told(t, OTHER, 1).unwrap();
+    b.leases.acquire(t, OTHER).unwrap();
+    core.leave_all(t).unwrap();
+    for database in [DB, OTHER] {
+        assert!(a.host.leases(&mut a.conn.kit.session, database).unwrap().is_empty());
+    }
+    let before = a.conn.kit.clock.get();
+    a.change();
+    a.conn.commit();
+    a.leases.wait_for_committed(&mut a.conn.kit.session, DB).unwrap();
+    assert_eq!(a.conn.kit.clock.get(), before);
+}
+
 #[test]
 fn a_statement_that_waits_for_its_own_change_gives_back_its_older_version() {
     let (mut a, _, _) = two();
@@ -104,9 +128,30 @@ fn a_statement_that_waits_for_its_own_change_gives_back_its_older_version() {
     a.change();
     a.conn.commit();
     let s = &mut a.conn.kit.session;
-    assert!(!core.all_newest(s, DB).unwrap());
+    assert!(!core.all_newest(s, DB).unwrap().0);
     core.leave(s, DB).unwrap();
-    assert!(core.all_newest(s, DB).unwrap());
+    assert!(core.all_newest(s, DB).unwrap().0);
+}
+
+/// A session that ends in the middle of a statement ends nothing: its core would renew its lease for ever, and a change in
+/// another node would wait for it.
+#[test]
+fn a_session_that_is_gone_holds_back_no_change_of_another_core() {
+    let (cluster, peers) = (TestCluster::new(), Nodes::new());
+    let mut a = Core::new(&cluster, peers.at(0), 1 << 16);
+    let mut b = Core::new(&cluster, peers.at(1), 2 << 16);
+    let core = Rc::new(CoreLeases::new(b.leases.clone(), b.host.clone()));
+    attach(&mut b.conn.kit.session, core.clone());
+    core.start(&mut b.conn.kit.session);
+    b.acquire();
+    a.change();
+    a.conn.commit();
+    let gone = std::mem::replace(&mut b.conn, Conn::new(&cluster));
+    drop(gone);
+    core.told(&mut b.conn.kit.session, DB, 1).unwrap();
+    let before = a.conn.kit.clock.get();
+    a.leases.wait_for_committed(&mut a.conn.kit.session, DB).unwrap();
+    assert_eq!(a.conn.kit.clock.get(), before);
 }
 
 #[test]

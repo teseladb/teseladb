@@ -1,6 +1,6 @@
 //! The decimal functions of the expressions of 010 (`$sqrt`, `$exp`, `$ln`, `$log10`, `$log`,
 //! `$pow`) to 34 digits, rounded half to even, as the reference server's decimal library gives them
-//! (measured on a reference router 9.0.4: `crates/teseladb-exec/tests/expr_core.rs`).
+//! (measured on a reference router 9.0.4).
 //!
 //! The square root is exact (an integer square root of the coefficient, scaled); the other
 //! functions work in fixed point with [`PRECISION`] decimal digits after the point, far more than

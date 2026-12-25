@@ -16,9 +16,9 @@ use common::{DataDir, READY, config};
 use rel_client::{Client, MADE, first_values, state};
 use teseladb_io::engine::disk::DiskPlace;
 use teseladb_names::rel::PRODUCT_LOWER;
-use teseladb_server::client_listener::ClientConfig;
 use teseladb_server::node::{Node, NodeConfig, lock_dir};
 use teseladb_server::rel::{Access, RelPortConfig};
+use teseladb_server::service_config::ServiceConfig;
 use teseladb_sqlwire::messages::{Backend, Initial};
 
 fn local(port: u16) -> SocketAddr {
@@ -27,9 +27,9 @@ fn local(port: u16) -> SocketAddr {
 
 fn open(access: Access, max: usize, port: u16) -> NodeConfig {
     let base = config(Vec::new());
-    let client = base.client.clone().map(|c| ClientConfig { max_connections: max, ..c });
+    let service = ServiceConfig { max_connections: max, ..ServiceConfig::default() };
     let rel = Some(RelPortConfig { addrs: vec![local(port)], tls: None, access });
-    NodeConfig { rel, client, ..base }
+    NodeConfig { rel, service, ..base }
 }
 
 fn start(access: Access, max: usize) -> Node {
@@ -217,4 +217,60 @@ fn a_node_that_stops_tells_its_clients() {
     let stopped = std::thread::spawn(move || node.stop());
     assert_eq!(state(&client.answer()).as_deref(), Some("57P01"));
     stopped.join().unwrap();
+}
+
+#[test]
+fn a_connection_that_waits_hears_what_another_one_notifies() {
+    let node = start(insecure(), 100);
+    let mut hears = Client::new(node.rel_addrs()[0]);
+    let mut tells = Client::new(node.rel_addrs()[0]);
+    let answer = hears.query("listen orders");
+    assert_eq!(state(&answer), None, "{answer:?}");
+    for text in ["notify orders, 'one'", "select pg_notify('orders', 'two')"] {
+        let answer = tells.query(text);
+        assert_eq!(state(&answer), None, "{text}: {answer:?}");
+    }
+    for payload in ["one", "two"] {
+        assert_eq!(hears.notification(), ("orders".to_owned(), payload.to_owned()));
+    }
+    node.stop();
+}
+
+/// A session that ends in a statement lets go of the version of the schema it worked with: those that change the shared
+/// catalogs later wait for nobody (033 FR-005).
+#[test]
+fn the_shared_catalogs_change_after_a_session_that_ended_in_a_statement() {
+    let node = start(insecure(), 100);
+    let mut other = Client::new(node.rel_addrs()[0]);
+    let asleep = "select count(*) from pg_stat_activity where query like 'select pg_sleep%' and state = 'active'";
+    let mut client = Client::new(node.rel_addrs()[0]);
+    client.send_at_once("select pg_sleep(60)");
+    wait_for(&mut other, asleep, "1");
+    let ends = "select pg_terminate_backend(pid) from pg_stat_activity where query like 'select pg_sleep%'";
+    assert_eq!(first_values(&other.query(ends)), ["t"]);
+    assert_eq!(client.last_words().as_deref(), Some("57P01"));
+    other.query("set statement_timeout = '30s'");
+    for text in
+        ["create role one", "create role two", "create database three", "drop database three"]
+    {
+        let answer = other.query(text);
+        assert_eq!(state(&answer), None, "{text}: {answer:?}");
+    }
+    node.stop();
+}
+
+/// The memory of `EXPLAIN (MEMORY)` is that of the engine, which only a node on Linux has (034 T013). The engine counts it
+/// by pages, so a plan of any size takes none when it fits in what was given back before (DP-047): the test asks for the line
+/// and for its two figures to be the same one.
+#[test]
+fn an_explain_has_the_line_of_the_memory_the_planner_took() {
+    let node = start(insecure(), 100);
+    let mut client = Client::new(node.rel_addrs()[0]);
+    client.query("create table m (a int primary key, b int)");
+    let lines = first_values(&client.query("explain (memory, costs off) select a + 1 from m"));
+    let memory = lines.iter().find_map(|l| l.trim().strip_prefix("Memory: used="));
+    let (used, allocated) = memory.and_then(|m| m.split_once("kB  allocated=")).expect("its line");
+    let used: u64 = used.parse().expect("a number");
+    assert_eq!(allocated.strip_suffix("kB").and_then(|n| n.parse().ok()), Some(used));
+    node.stop();
 }

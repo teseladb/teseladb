@@ -11,7 +11,7 @@
 #           scripts/check-pinned-present.sh), both inventories of brought code;
 #   phase1  Miri on the embeddings, the inventory of brought code, 500 seeds of the simulator's `embed` workload;
 #   phase2  500 seeds of `embed`, chunking included;
-#   phase3  scripts/check-sql-import.sh, 500 seeds of `sql`;
+#   phase3  scripts/check-sql-import.sh;
 #   phase4  TLC of EmbedDerived, 1,000 seeds of `embed`;
 #   phase5  Miri on the embeddings and on the graph executor, both inventories, 500 seeds of `embed`;
 #   phase6  the common gates.
@@ -135,7 +135,6 @@ case $PHASE in
     ;;
   phase3)
     gate sql-import scripts/check-sql-import.sh
-    gate sim-sql "${SIM[@]}" --seeds 500 --workload sql
     ;;
   phase4)
     gate tlc-embed-derived scripts/tlc.sh spec/tla/EmbedDerived.tla

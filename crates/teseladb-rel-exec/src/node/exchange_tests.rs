@@ -1,8 +1,12 @@
 //! Workers that send each other the rows of a join.
 
-use teseladb_rel_core::{Oid, PgFn, SqlError};
+use teseladb_rel_core::ids::pg_type as t;
+use teseladb_rel_core::record::bless;
+use teseladb_rel_core::{Attribute, Oid, PgFn, SqlError, TupleDesc};
 use teseladb_rel_nodes::instrument::Detail;
-use teseladb_rel_nodes::{Exchange, HashJoin, JoinType, Limit, Node, PlannedStmt};
+use teseladb_rel_nodes::{
+    Exchange, FieldSelect, Gather, HashJoin, JoinType, Limit, Node, Plan, PlannedStmt, RowExpr, Var,
+};
 use teseladb_rel_testkit::Kit;
 
 use super::crew::Crew;
@@ -88,6 +92,33 @@ fn the_pairs_of_a_join_meet_in_one_worker() {
     }
 }
 
+#[test]
+fn a_table_with_one_key_is_parted_once_for_all_the_sessions() {
+    for (free, leads, batches) in [(1, "on", 4), (1, "off", 2), (3, "off", 8)] {
+        let (mut kit, crew, tables) = ready(free);
+        kit.session.guc.set("parallel_leader_participation", leads);
+        kit.session.guc.set("work_mem", "64");
+        kit.session.guc.set("hash_mem_multiplier", "1");
+        let few = part(vec![op(LT, var(1, 1), int(10))]);
+        let mut same = read(2, vec![op(EQ, var(2, 2), int(3))]);
+        let plan = same.plan_mut().unwrap();
+        plan.targetlist = targets((0..32).map(|_| var(2, 2)).collect());
+        plan.parallel_aware = true;
+        let list = vec![var(OUTER, 1), var(INNER, 1)];
+        let mut tree = joined(Some([5, 6]), (few, 2), (same, 1), JoinType::JoinInner, list);
+        let hash = tree.join.plan.righttree.as_mut().unwrap();
+        hash.plan_mut().unwrap().parallel_aware = true;
+        let stmt = parallel(&[tables[0]; 2], gather(tree.into()), 0);
+        let report = measured(&mut kit, stmt, crate::instrument::tests::COUNTS);
+        assert_eq!(crew.failed(), 0);
+        let table = report.nodes.values().find_map(|node| match &node.facts.detail {
+            Detail::Hash(table) => Some((table.first_batches, table.batches)),
+            _ => None,
+        });
+        assert_eq!(table, Some((1, batches)), "{free} {leads}");
+    }
+}
+
 /// `(t join t on b = a and few of the second) join t on a`, whose first join is the outer side of the other.
 fn three(split: bool) -> Node {
     let source = |table: u32, quals: Vec<Node>| {
@@ -132,6 +163,87 @@ fn the_workers_that_wait_for_others_stop_too() {
     let tree = Limit { plan, limit_count: Some(big(5)), ..Limit::default() };
     assert_eq!(all(&mut kit, parallel(&tables, tree, 0)).len(), 5);
     assert_eq!(crew.failed(), 0);
+}
+
+/// `ROW(…)`.
+fn record(args: Vec<Node>) -> Node {
+    RowExpr { args, row_typeid: t::RECORDOID, ..RowExpr::default() }.into()
+}
+
+/// The column `n` of a side of a join, or of what is under a node, which is a `record`.
+fn whole(side: i32, n: i16) -> Node {
+    let of = Var { varno: side, varattno: n, vartype: t::RECORDOID, ..Var::default() };
+    Var { vartypmod: -1, ..of }.into()
+}
+
+/// The column `n` of a `record`.
+fn field(of: Node, n: i16) -> Node {
+    let one = FieldSelect { arg: Some(of), fieldnum: n, ..FieldSelect::default() };
+    FieldSelect { resulttype: t::INT4OID, resulttypmod: -1, ..one }.into()
+}
+
+#[test]
+fn a_record_that_another_session_made_is_read_as_it_was() {
+    let (mut kit, crew, tables) = ready(3);
+    kit.session.guc.set("parallel_leader_participation", "off");
+    // The numbers of the leader are for other types.
+    for (n, of) in (1..).zip([t::TEXTOID, t::BOOLOID, t::INT8OID]) {
+        let columns = vec![Attribute::new("c", of, -1, Oid::INVALID); n];
+        bless(&mut kit.session, &TupleDesc::new(columns));
+    }
+    let side = |table: i32| {
+        let mut side = read(table as u32, vec![op(LT, var(table, 1), int(5000))]);
+        // Each worker makes two types, and in another order for each side.
+        let rows = [
+            record(vec![var(table, 1), var(table, 2)]),
+            record(vec![var(table, 2), var(table, 1), int(table)]),
+        ];
+        let [a, b] = if table == 1 { rows } else { rows.map(|r| record(vec![r, int(9)])) };
+        let plan = side.plan_mut().unwrap();
+        (plan.targetlist, plan.parallel_aware) = (targets(vec![var(table, 1), a, b]), true);
+        side
+    };
+    let send = |id, child: Node, isinner| {
+        let mut node = sent(id, child, 1, isinner);
+        let list = vec![var(OUTER, 1), whole(OUTER, 2), whole(OUTER, 3)];
+        node.plan_mut().unwrap().targetlist = targets(list);
+        node
+    };
+    let list = vec![
+        whole(OUTER, 2),
+        whole(INNER, 3),
+        field(whole(OUTER, 3), 3),
+        field(field_of_record(whole(INNER, 2)), 2),
+    ];
+    let sides = [send(5, side(1), false), send(6, side(2), true)];
+    let [left, right] = sides;
+    let mut tree = hash_join((left, 1), (right, 1), JoinType::JoinInner, list);
+    let table = tree.join.plan.righttree.as_mut().unwrap().plan_mut().unwrap();
+    table.targetlist = targets(vec![var(OUTER, 1), whole(OUTER, 2), whole(OUTER, 3)]);
+    let list = vec![
+        field(whole(OUTER, 1), 1),
+        field(field_of_record(whole(OUTER, 2)), 3),
+        var(OUTER, 3),
+        var(OUTER, 4),
+    ];
+    let gather = Gather {
+        plan: Plan { targetlist: targets(list), ..over(tree.into()) },
+        num_workers: 3,
+        rescan_param: -1,
+        ..Gather::default()
+    };
+    let stmt = parallel(&[tables[0]; 2], gather, 0);
+    for _ in 0..2 {
+        let got = all(&mut kit, stmt.clone());
+        assert_eq!(crew.failed(), 0);
+        assert!(got == (1..5000).map(|a| [a, 2, 1, a % 7].map(Some).to_vec()).collect::<Vec<_>>());
+    }
+}
+
+/// The first column of a `record`, which is another one.
+fn field_of_record(of: Node) -> Node {
+    let one = FieldSelect { arg: Some(of), fieldnum: 1, ..FieldSelect::default() };
+    FieldSelect { resulttype: t::RECORDOID, resulttypmod: -1, ..one }.into()
 }
 
 #[test]

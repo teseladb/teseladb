@@ -1,6 +1,7 @@
 //! The end of the analysis. The trees themselves are compared with those of the reference in `tests/analysed_trees.rs`.
 
-use teseladb_rel_core::{Session, SqlResult};
+use teseladb_rel_core::ids::pg_type as t;
+use teseladb_rel_core::{Oid, Session, SqlResult};
 use teseladb_rel_nodes::pipeline::ParamTypes;
 use teseladb_rel_nodes::{CmdType, Query};
 
@@ -61,4 +62,35 @@ fn only_a_statement_of_its_own_changes_data_in_its_with() {
     let error = sub_analyze(s, &mut state(), raw, None, false, true).unwrap_err();
     let message = "WITH clause containing a data-modifying statement must be at the top level";
     assert_eq!(error.message, message);
+}
+
+/// The types that the analysis finds for the parameters, or its error.
+fn parameters(s: &mut Session, text: &str) -> Result<Vec<Oid>, String> {
+    let all = parse(s, text).unwrap();
+    let mut params = ParamTypes::default();
+    analyze(s, &all[0], text, &mut params).map(|_| params.types).map_err(|error| error.message)
+}
+
+#[test]
+fn a_parameter_alone_in_the_query_of_an_insert_takes_the_type_of_its_column() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    let into = "insert into pg_description (objoid, classoid, objsubid, description)";
+    for (query, types) in [
+        ("select $1, oid, $2, $3 from pg_class", vec![t::OIDOID, t::INT4OID, t::TEXTOID]),
+        ("select 1, oid, $1, 'x' from pg_class where $1 > 3", vec![t::INT4OID]),
+        ("select $1, oid, 1, 'x' from pg_class returning $2", vec![t::OIDOID, t::TEXTOID]),
+        (
+            "select oid, oid, 1, 'x' from pg_class union select $1, oid, 1, 'y' from pg_class",
+            vec![t::OIDOID],
+        ),
+        ("select 1, 2, 3, b from (values ($1), ('y')) as v (b)", vec![t::TEXTOID]),
+    ] {
+        assert_eq!(parameters(s, &format!("{into} {query}")), Ok(types), "{query}");
+    }
+    let twice = parameters(s, &format!("{into} select $1, 1, $1, 'x'"));
+    assert_eq!(twice, Err("inconsistent types deduced for parameter $1".to_owned()));
+    let distinct = parameters(s, &format!("{into} select distinct $1, 1, 1, 'x'"));
+    let message = "column \"objoid\" is of type oid but expression is of type text";
+    assert_eq!(distinct, Err(message.to_owned()));
 }

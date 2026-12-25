@@ -17,8 +17,8 @@ use teseladb_rel_nodes::{
 
 use teseladb_rel_txn::xact::block;
 
-use super::{State, tag, wait};
-use crate::{notify, portal, prepare};
+use super::{State, checkpoint, tag, wait};
+use crate::{limits, notify, portal, prepare};
 
 /// The stage of 031, for the commands that are not of the session.
 #[derive(Clone, Copy, Default)]
@@ -231,6 +231,9 @@ pub fn process(
         return Err(SqlError::internal("a command came without its statement"));
     };
     check_read_only(s, command)?;
+    if limits::makes_index(command) {
+        limits::has_room(s)?;
+    }
     let mut done = tag::of(command).to_owned();
     match command {
         Node::TransactionStmt(n) => {
@@ -280,6 +283,7 @@ pub fn process(
             check_restricted(s, "DISCARD")?;
             crate::views::discard(s, n, top)?;
         }
+        Node::CheckPointStmt(n) => checkpoint::run(s, n, text)?,
         Node::LoadStmt(n) => crate::guc::load(s, n.filename.as_deref().unwrap_or_default())?,
         _ => {
             let Some(rest) = s.slot::<Rest>().0 else {
@@ -342,6 +346,7 @@ fn transaction(s: &mut Session, command: &TransactionStmt, top: bool) -> SqlResu
 /// Puts the commands of the session before those of 031 in the stages of a session.
 pub fn install(s: &mut Session, stages: Pipeline) {
     s.slot::<Rest>().0 = Some(stages.utility);
+    let stages = super::trees::saying(s, stages);
     *s.slot::<Pipeline>() = Pipeline { utility: process, ..stages };
     *s.slot() = crate::portal::portals();
     *s.slot() = CursorRow(crate::portal::current_row);

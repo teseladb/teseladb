@@ -7,7 +7,7 @@
 use teseladb_rel_core::SqlResult;
 
 use crate::heap::Reader;
-use crate::kv::Span;
+use crate::kv::{KvPart, Span};
 
 /// The first byte of what goes to the others: it changes with its form.
 const FORM: u8 = 1;
@@ -23,16 +23,21 @@ pub struct Division {
     slices: Vec<(Vec<u8>, u32)>,
 }
 
-/// The sessions that read the ranges of each leader: those in its node, or the least busy one when it has none.
-fn readers(leader: Option<u64>, nodes: &[Option<u64>], busy: &[u64]) -> Vec<usize> {
-    let near: Vec<usize> = (0..nodes.len()).filter(|i| nodes[*i] == leader).collect();
-    if leader.is_some() && !near.is_empty() {
+/// The sessions that read a range: those in the node that leads it, or the least busy one when there is none. The session
+/// that asks, whose node is `None`, is in that of what is here.
+fn readers(part: &KvPart, nodes: &[Option<u64>], busy: &[u64]) -> Vec<usize> {
+    let is_near = |i: &usize| match nodes[*i] {
+        None => part.here,
+        node => node == part.leader,
+    };
+    let near: Vec<usize> = (0..nodes.len()).filter(is_near).collect();
+    if !near.is_empty() {
         return near;
     }
     (0..nodes.len()).min_by_key(|i| busy[*i]).into_iter().collect()
 }
 
-/// Gives out a table among sessions by the nodes they are in, all of them known. `None` when only one would have anything
+/// Gives out a table among sessions by the nodes they are in, `None` for the one that asks. `None` when only one would have anything
 /// to read.
 pub fn divide(reader: &Reader, nodes: &[Option<u64>]) -> SqlResult<Option<Division>> {
     let whole = Span::prefix(reader.table.row_key(&[]));
@@ -41,7 +46,7 @@ pub fn divide(reader: &Reader, nodes: &[Option<u64>]) -> SqlResult<Option<Divisi
     let mut busy = vec![0; nodes.len()];
     let mut slices: Vec<(Vec<u8>, u32)> = Vec::new();
     for part in &parts {
-        let mut near = readers(part.leader, nodes, &busy);
+        let mut near = readers(part, nodes, &busy);
         // Who has the least goes first: it has something also of a part with fewer pieces than there are sessions.
         near.sort_by_key(|i| busy[*i]);
         let many = part.pieces.min(near.len() as u64).max(1);

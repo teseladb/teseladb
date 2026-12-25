@@ -4,21 +4,24 @@
 //! A lease is written first and the version is read again after: a lease is only of use once it was there while its version
 //! was still the committed one, so that the change after the next one finds it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use teseladb_range::host::{Reply, TxnOp};
 use teseladb_range::rows::sequence::Options;
 use teseladb_range::rows::{RowOp, RowReply};
-use teseladb_rel_catalog::lease::{Host, Lease, Leases, MAX_SKEW, TTL, Versions};
+use teseladb_rel_catalog::lease::{Host, Lease, Leases, MAX_SKEW, Notices, TTL, Versions};
 use teseladb_rel_catalog::syscache::prepared_change;
 use teseladb_rel_core::services::SchemaInUse;
 use teseladb_rel_core::{HashMap, Oid, Session, SqlError, SqlResult};
 use teseladb_rel_store::kv::{Expect, KvSource, KvWrite, ReadAt, See, WriteBatch};
 use teseladb_rel_txn::client::Wants;
+use teseladb_rel_txn::deadlock::Older;
 use teseladb_rel_txn::port::{Ask as RangeAsk, Cluster};
+use teseladb_rel_txn::stall::Whom;
 
 use super::{Ask, Peers, shared, waits};
+use crate::channel;
 
 /// The storage of the table of the leases, which no relation has: the identifiers of the storage go up from the first
 /// ones.
@@ -122,8 +125,8 @@ pub trait Leased {
     fn is_newest(&self, s: &mut Session) -> bool;
     /// Statements no longer work at some versions.
     fn free(&self, versions: Vec<(Oid, u64)>);
-    /// Whether every node works at it.
-    fn all_newest(&self, s: &mut Session, database: Oid) -> SqlResult<bool>;
+    /// Whether every node works at the newest version, and which one it is.
+    fn all_newest(&self, s: &mut Session, database: Oid) -> SqlResult<(bool, u64)>;
     /// Gives back the versions the statement worked at: from here on it reads the newest one.
     fn leave(&self, s: &mut Session, database: Oid) -> SqlResult<()>;
     /// Moves the version of a database in the transaction of the session, once nobody works at an older one.
@@ -136,7 +139,7 @@ pub struct CoreLeases {
     pub leases: Rc<Leases<ClusterLeases>>,
     /// Where they are.
     pub host: Rc<ClusterLeases>,
-    /// The databases whose schema was about to change, the version there was, and until when their change is waited for.
+    /// The databases whose schema was about to change, the version it makes, and until when their change is waited for.
     told: RefCell<HashMap<Oid, (u64, i64)>>,
 }
 
@@ -146,16 +149,18 @@ impl CoreLeases {
         CoreLeases { leases, host, told: RefCell::default() }
     }
 
-    /// This core was told that the schema of a database is about to change: it gives back what no statement of it uses, so
-    /// that whoever changes it waits only for those in course.
+    /// This core was told that the schema of a database is about to be of a version: it gives back what no statement of it
+    /// uses, so that whoever changes it waits only for those in course.
     ///
     /// # Errors
     ///
     /// The ranges do not answer.
-    pub fn told(&self, s: &mut Session, database: Oid) -> SqlResult<()> {
-        let version = self.host.committed(s, database)?;
+    pub fn told(&self, s: &mut Session, database: Oid, version: u64) -> SqlResult<()> {
         let until = s.env().now() + TTL;
-        self.told.borrow_mut().insert(database, (version, until));
+        let mut all = self.told.borrow_mut();
+        let told = all.entry(database).or_default();
+        *told = (told.0.max(version), until);
+        drop(all);
         self.leases.leave(s, database)
     }
 
@@ -168,13 +173,24 @@ impl CoreLeases {
     pub fn renew(&self, s: &mut Session) -> SqlResult<()> {
         let told: Vec<_> = self.told.borrow().iter().map(|(d, t)| (*d, *t)).collect();
         for (database, (version, until)) in told {
-            let changed = self.host.committed(s, database)? != version;
+            let changed = self.host.committed(s, database)? >= version;
             self.leases.leave(s, database)?;
             if changed || s.env().now() > until {
                 self.told.borrow_mut().remove(&database);
             }
         }
         self.leases.renew(s)
+    }
+
+    /// Gives back the leases of every database that no statement uses. The node calls it as it stops, after its sessions
+    /// ended and nothing renews them any more, while the ranges still answer.
+    ///
+    /// # Errors
+    ///
+    /// The ranges do not answer: what could not be given back lasts until it runs out.
+    pub fn leave_all(&self, s: &mut Session) -> SqlResult<()> {
+        self.told.borrow_mut().clear();
+        self.leases.leave_all(s)
     }
 }
 
@@ -209,40 +225,62 @@ impl Leased for CoreLeases {
         self.leases.change(s, database)
     }
 
-    fn all_newest(&self, s: &mut Session, database: Oid) -> SqlResult<bool> {
+    fn all_newest(&self, s: &mut Session, database: Oid) -> SqlResult<(bool, u64)> {
         let (host, now) = (&self.host, s.env().now());
         let last = host.committed(s, database)?;
         let old = |l: &Lease| l.version < last && l.expiry + MAX_SKEW > now;
-        Ok(!host.leases(s, database)?.iter().any(old))
+        Ok((!host.leases(s, database)?.iter().any(old), last))
     }
 }
 
 /// The leases of a session, in its slot. One without them works by itself.
 #[derive(Default)]
-struct Slot(Option<Rc<dyn Leased>>);
+struct Slot {
+    leases: Option<Rc<dyn Leased>>,
+    /// The versions its statement works at.
+    schema: SchemaInUse,
+}
+
+impl Drop for Slot {
+    /// A session can end in the middle of a statement, by an error at its start or by an order. Its versions would be in
+    /// use for ever, renewed by its core, and every change of the schema would wait for them.
+    fn drop(&mut self) {
+        self.schema.let_go();
+    }
+}
 
 /// Gives a session the leases of its core.
 pub fn attach(s: &mut Session, leases: Rc<dyn Leased>) {
     let counts = leases.clone();
-    s.slot::<SchemaInUse>().free = Some(Rc::new(move |versions| counts.free(versions)));
-    s.slot::<Slot>().0 = Some(leases);
+    let channel = channel::of(s).ok();
+    let backend = channel.as_ref().map(|c| c.port().backend());
+    let seen = backend.and_then(|b| super::peers(s).ok()?.schema_of(b));
+    let schema = s.slot::<SchemaInUse>();
+    schema.free = Some(Rc::new(move |versions| counts.free(versions)));
+    schema.seen = seen;
+    let schema = schema.clone();
+    if let Some(channel) = channel {
+        channel.works_at(schema.clone());
+    }
+    let slot = s.slot::<Slot>();
+    (slot.leases, slot.schema) = (Some(leases), schema);
 }
 
 /// A statement starts.
 pub(crate) fn start(s: &mut Session) {
-    if let Some(leases) = s.slot::<Slot>().0.clone() {
+    if let Some(leases) = s.slot::<Slot>().leases.clone() {
         leases.start(s);
     }
 }
 
 /// The statement ended.
 pub(crate) fn end(s: &mut Session) -> SqlResult<()> {
-    s.slot::<Slot>().0.clone().map_or(Ok(()), |leases| leases.end(s))
+    s.slot::<Slot>().leases.clone().map_or(Ok(()), |leases| leases.end(s))
 }
 
 /// Before what it did commits.
 pub(crate) fn check(s: &mut Session) -> SqlResult<()> {
-    s.slot::<Slot>().0.clone().map_or(Ok(()), |leases| leases.check(s))
+    s.slot::<Slot>().leases.clone().map_or(Ok(()), |leases| leases.check(s))
 }
 
 /// Ends a prepared transaction that changed the schema: its version moves with its commit.
@@ -250,7 +288,7 @@ pub(crate) fn end_prepared(s: &mut Session, left: &[u8], commits: bool) -> SqlRe
     if !commits {
         return Ok(());
     }
-    let leases = s.slot::<Slot>().0.clone();
+    let leases = s.slot::<Slot>().leases.clone();
     let leases = leases.ok_or_else(|| SqlError::internal("a session without its leases"))?;
     prepared_change(left)?.into_iter().try_for_each(|database| {
         // This session may have read nothing of it since others changed it, and its core have an older version.
@@ -261,19 +299,24 @@ pub(crate) fn end_prepared(s: &mut Session, left: &[u8], commits: bool) -> SqlRe
 
 /// The statement has the lock of a table: if the schema changed since it took its versions, or is about to, it leaves them.
 pub(crate) fn learn(s: &mut Session) {
-    if s.slot::<Slot>().0.clone().is_some_and(|leases| !leases.is_newest(s)) {
+    if s.slot::<Slot>().leases.clone().is_some_and(|leases| !leases.is_newest(s)) {
         s.slot::<SchemaInUse>().let_go();
     }
 }
 
 /// Waits until every node works at the last version of the schema of the database of the session.
 pub(crate) fn wait_for_newest(s: &mut Session) -> SqlResult<()> {
-    let Some(leases) = s.slot::<Slot>().0.clone() else { return Ok(()) };
+    let Some(leases) = s.slot::<Slot>().leases.clone() else { return Ok(()) };
     // Its own lease of an older version would hold it back.
     leases.leave(s, s.database)?;
     let database = s.database;
-    let mut still = |s: &mut Session| leases.all_newest(s, database).map(|all| !all);
-    waits::while_so(s, &|_| false, &mut still)
+    let older = Cell::new((database, 0));
+    let mut still = |s: &mut Session| {
+        let (all, newest) = leases.all_newest(s, database)?;
+        older.set((database, newest));
+        Ok(!all)
+    };
+    waits::while_so(s, Whom::Older(&older), &mut still)
 }
 
 /// Reserves a block of numbers for the transactions of a node.
@@ -362,12 +405,13 @@ impl Host for ClusterLeases {
     fn wait_while(
         &self,
         s: &mut Session,
+        older: Older,
         still: &mut dyn FnMut(&mut Session) -> SqlResult<bool>,
     ) -> SqlResult<()> {
         if !still(s)? {
             return Ok(());
         }
-        waits::while_so(s, &|_| false, still)
+        waits::while_so(s, Whom::Older(&Cell::new(older)), still)
     }
 
     fn release(&self, _: &mut Session, database: Oid, version: u64) -> SqlResult<()> {
@@ -408,11 +452,11 @@ impl Host for ClusterLeases {
         Ok(matches!(written, KvWrite::Done(_)))
     }
 
-    fn notify(&self, _: &mut Session, database: Oid) -> SqlResult<()> {
-        self.peers.ask(&Ask::Changing(database)).map(|_| ())
+    fn notify(&self, _: &mut Session, database: Oid, version: u64) -> SqlResult<()> {
+        self.peers.ask(&Ask::Changing(database, version)).map(|_| ())
     }
 
-    fn notices(&self, database: Oid) -> u64 {
+    fn notices(&self, database: Oid) -> Notices {
         self.peers.changes(database)
     }
 

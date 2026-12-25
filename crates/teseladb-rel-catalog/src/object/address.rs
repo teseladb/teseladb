@@ -78,13 +78,24 @@ pub(super) fn with_args(kind: ObjectType, object: &Node) -> SqlResult<&ObjectWit
 /// Locks an object that is not a relation. The identifiers of two catalogs can be the same, and then one waits for the
 /// other without need. Those the whole cluster has are locked for the sessions of every database.
 pub fn lock_object(s: &mut Session, address: ObjectAddress, mode: i32) -> SqlResult<()> {
+    let lock = |s: &mut Session| s.txn().lock_table(s, address.object, mode, WaitPolicy::Block);
+    where_it_is(s, address, lock).map(|_| ())
+}
+
+/// Releases a lock that [`lock_object`] took.
+pub fn unlock_object(s: &mut Session, address: ObjectAddress, mode: i32) {
+    where_it_is(s, address, |s| s.txn().unlock_table(s, address.object, mode));
+}
+
+/// Does something in the database of an object, which is none for those of the whole cluster.
+fn where_it_is<R>(s: &mut Session, address: ObjectAddress, work: impl Fn(&mut Session) -> R) -> R {
     let database = s.database;
     if is_shared(address.catalog) {
         s.database = Oid::INVALID;
     }
-    let locked = s.txn().lock_table(s, address.object, mode, WaitPolicy::Block);
+    let done = work(s);
     s.database = database;
-    locked.map(|_| ())
+    done
 }
 
 /// The kind of relation a command is for, for the message of when it is another.
@@ -742,7 +753,7 @@ pub fn object_address(
         }
         let own = |a: ObjectAddress| a.catalog != pg_class::RELATION_RELATION_ID;
         if let Some(old) = old.filter(|o| own(o.address)) {
-            s.txn().unlock_table(s, old.address.object, how.lock);
+            unlock_object(s, old.address, how.lock);
         }
         if own(address) {
             lock_object(s, address, how.lock)?;

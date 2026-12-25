@@ -21,14 +21,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
+use crate::error::{CommandError, EMBEDDING_INFERENCE_UNAVAILABLE, EMBEDDING_MODEL_NOT_READY};
 use teseladb_embed::encoder::file_tokenizer::{FileTokenizer, merges_of};
 use teseladb_embed::encoder::input::Role;
 use teseladb_embed::encoder::job::{EmbedRequest, JobError, TextOutput};
 use teseladb_infer::exec::{Budget, Cancellation, Deadline};
 use teseladb_io::engine::wait::Waiter;
-use teseladb_wire::error::{
-    CommandError, EMBEDDING_INFERENCE_UNAVAILABLE, EMBEDDING_MODEL_NOT_READY,
-};
 
 use crate::embed_prepare::{self, PreparedGraph};
 use crate::inference_pool::{self, JobFailure, JobRun, QueueKind, Refused, Submission};

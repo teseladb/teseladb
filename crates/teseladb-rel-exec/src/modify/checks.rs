@@ -11,6 +11,7 @@ use teseladb_rel_nodes::{NullTest, NullTestType, WCOKind};
 
 use super::describe::{of_table, row_text};
 use super::target::{Target, VIRTUAL, expand, generation, tree};
+use super::together::sees_rows;
 use crate::expr::{Context, Program, passes};
 use crate::state::{EState, SlotData};
 
@@ -107,7 +108,8 @@ impl Target {
         row: &SlotData,
     ) -> SqlResult<()> {
         if self.checks.is_none() {
-            self.checks = Some(self.check_programs(s, es)?);
+            let (programs, see) = self.check_programs(s, es)?;
+            (self.checks, self.checks_see) = (Some(programs), see);
         }
         let cx = Context::new(es).scan(row);
         let mut failed = None;
@@ -149,15 +151,16 @@ impl Target {
     }
 
     /// Those of the `CHECK` constraints that are enforced, in the order of their names.
+    /// Its `CHECK` constraints, and whether one of them can see which rows are written.
     fn check_programs(
         &self,
         s: &mut Session,
         es: &Rc<EState>,
-    ) -> SqlResult<Vec<(String, Program)>> {
+    ) -> SqlResult<(Vec<(String, Program)>, bool)> {
         let filter = [(pg_constraint::CONRELID, self.rel.oid.into())];
-        let mut checks = Vec::new();
+        let (mut checks, mut see) = (Vec::new(), false);
         let mut found = 0;
-        for row in s.catalog().scan(s, pg_constraint::CONSTRAINT_RELATION_ID, &filter)? {
+        for row in s.catalog().known(s, pg_constraint::CONSTRAINT_RELATION_ID, &filter)?.iter() {
             if row.char(pg_constraint::CONTYPE)? != pg_constraint::CONSTRAINT_CHECK {
                 continue;
             }
@@ -167,6 +170,7 @@ impl Target {
             }
             let mut node = tree(row.str(pg_constraint::CONBIN)?)?;
             expand(s, &self.rel, &mut node, 1)?;
+            see = see || sees_rows(s, &node)?;
             let program = Program::prepared(s, &self.env(es), node)?;
             checks.push((row.str(pg_constraint::CONNAME)?.to_owned(), program));
         }
@@ -179,7 +183,7 @@ impl Target {
             )));
         }
         checks.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(checks)
+        Ok((checks, see))
     }
 
     /// Whether a row is one of the partition (`ExecPartitionCheck`); it is for a table that is not a partition.

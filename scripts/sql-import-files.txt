@@ -736,6 +736,7 @@ brought	crates/teseladb-sqlplan/src/expr/utils.rs
 brought	crates/teseladb-sqlplan/src/expr/var_provider.rs
 brought	crates/teseladb-sqlplan/src/expr/window_frame.rs
 brought	crates/teseladb-sqlplan/src/expr/window_state.rs
+own	crates/teseladb-sqlplan/src/expr/window_state_tests.rs
 brought	crates/teseladb-sqlplan/src/expr_common/accumulator.rs
 brought	crates/teseladb-sqlplan/src/expr_common/casts.rs
 brought	crates/teseladb-sqlplan/src/expr_common/columnar_value.rs

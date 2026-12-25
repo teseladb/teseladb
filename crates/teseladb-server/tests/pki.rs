@@ -201,6 +201,9 @@ fn the_root_user_comes_from_the_credentials_file() {
         Ok(())
     };
     pki::load_or_create(&d, &params(), &mut other).unwrap();
+    // The file names the role a SQL session signs in with; the user of the documents keeps its own name.
+    let text = std::fs::read_to_string(d.join(pki::ROOT_CREDENTIALS)).unwrap();
+    assert!(text.starts_with(&format!("user={}\n", pki::FIRST_ROLE)), "the first role");
     let doc = pki::root_user(&d, &mut random).unwrap().unwrap();
     let raw = teseladb_bson::RawDoc::from_bytes(&doc).unwrap();
     let user = User::from_document(&teseladb_bson::Document::from(raw)).unwrap();
@@ -353,4 +356,49 @@ fn a_bootstrap_directory_gives_the_ca_and_roots_password_or_says_what_is_wrong()
         assert_eq!(e.to_string(), format!("--bootstrap-dir: {file}: {why}"));
     }
     std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// The key of an enrollment stays until the PKI is whole, and what a cut left of the PKI does not stop the next one.
+#[test]
+fn an_enrollment_goes_on_with_its_key_and_ends_whole() {
+    let mut random = |b: &mut [u8]| teseladb_sys::fill_random(b);
+    let cluster = pki::load_or_create(&dir("enroll-from"), &params(), &mut random).unwrap();
+    let d = dir("enroll");
+    assert!(pki::unenrolled(&d));
+    let key = pki::enrolling_key(&d, &mut random).unwrap();
+    assert_eq!(mode(&d.join(pki::ENROLL_KEY)), 0o600);
+    assert_eq!(pki::enrolling_key(&d, &mut random).unwrap().public_key(), key.public_key());
+    assert!(pki::absent(&d) && pki::unenrolled(&d));
+    // A stop while the files are written.
+    std::fs::write(d.join(pki::MASTER_KEY), "cut").unwrap();
+    assert!(!pki::absent(&d) && pki::unenrolled(&d));
+    let node = pki::issue_node(
+        &cluster.ca,
+        &cluster.ca_key,
+        &key.public_key(),
+        Vec::new(),
+        NOW,
+        &mut random,
+    )
+    .unwrap();
+    let master = &cluster.master_key.0;
+    pki::write_enrolled(&d, master, &cluster.ca, &cluster.ca_key, &key, &node, &mut random)
+        .unwrap();
+    assert!(!pki::unenrolled(&d) && !d.join(pki::ENROLL_KEY).exists());
+    assert_eq!(pki::load(&d).unwrap().node_key.public_key(), key.public_key());
+    // A key cut while it was written was never sent: another takes its place.
+    let other = dir("enroll-cut");
+    std::fs::create_dir_all(other.join(pki::PKI_DIR)).unwrap();
+    std::fs::write(other.join(pki::ENROLL_KEY), "-----BEGIN").unwrap();
+    assert!(pki::enrolling_key(&other, &mut random).is_ok());
+    // A node with its PKI whole does not enroll again, though the key of its enrollment is still there.
+    std::fs::copy(other.join(pki::ENROLL_KEY), d.join(pki::ENROLL_KEY)).unwrap();
+    assert!(!pki::unenrolled(&d));
+}
+
+#[test]
+fn a_certificate_names_the_hosts_and_no_wildcard() {
+    let names = pki::node_names("node-01, 10.0.0.5,0.0.0.0,::,localhost");
+    let given = [GeneralName::Dns("node-01".into()), GeneralName::Ip(vec![10, 0, 0, 5])];
+    assert_eq!(names[3..], given);
 }

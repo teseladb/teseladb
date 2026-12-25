@@ -8,18 +8,24 @@ use teseladb_rel_nodes::exchange::Team;
 
 use super::part::{Divisions, Flow};
 
-/// The nodes to ask for so many workers in: those that lead the tables, each one more times the more bytes it leads. Any node
-/// is as good as another when nobody knows who leads.
-pub(super) fn nodes(s: &mut Session, flow: &Flow, wanted: usize) -> SqlResult<Vec<Option<u64>>> {
+/// The nodes to ask for so many workers in: those that lead the tables, each one more times the more bytes it leads. This
+/// session counts as one of its node when it reads too. Any node is as good as another when nobody knows who leads.
+pub(super) fn nodes(
+    s: &mut Session,
+    flow: &Flow,
+    wanted: usize,
+    leads: bool,
+) -> SqlResult<Vec<Option<u64>>> {
     let tables = flow.tables.borrow().clone();
     // What each node leads and how many workers it has.
     let mut held: BTreeMap<u64, (f64, u32)> = BTreeMap::new();
     for table in &tables {
-        let place = s.store().placement(s, table)?;
+        let place = s.store().about(s, table)?;
         let bytes = place.bytes.max(1) as f64 / place.leaders.len().max(1) as f64;
         // Nobody is known to lead the ranges of node 0.
         for leader in place.leaders.into_iter().filter(|leader| *leader != 0) {
-            held.entry(leader).or_default().0 += bytes;
+            let of = held.entry(leader).or_insert((0.0, u32::from(leads && leader == place.here)));
+            of.0 += bytes;
         }
     }
     let mut next = || {

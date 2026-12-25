@@ -9,10 +9,12 @@ use teseladb_rel_core::trigger::{TriggerOp, TriggerWhen};
 use teseladb_rel_core::{HashMap, Oid, Relation, Row, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::{CmdType, OnConflictAction, WCOKind};
 
+use super::changes::Changes;
 use super::describe::duplicate;
 use super::recheck::{Locked, Recheck, concurrent, lock_row, moved_away, one_snapshot};
 use super::route::{Routes, Template};
 use super::target::Target;
+use super::together::Together;
 use crate::expr::Context;
 use crate::foreign::NOWHERE;
 use crate::state::{EState, Slot, SlotData, System};
@@ -45,6 +47,10 @@ pub(super) struct Writer {
     pub capture: Option<Capture>,
     pub conflict_capture: Option<Capture>,
     pub counts: Counts,
+    /// The new rows that wait for others.
+    pub together: Together,
+    /// The rows to change or to take away that wait for others.
+    pub changes: Changes,
     /// The row that a move to another partition has just added, with the place of its table.
     pub arrived: Option<(usize, Slot)>,
 }
@@ -117,6 +123,8 @@ impl Writer {
             capture: None,
             conflict_capture: None,
             counts: Counts::default(),
+            together: Together::default(),
+            changes: Changes::default(),
             arrived: None,
         }
     }
@@ -283,23 +291,21 @@ impl Writer {
             row
         } else {
             self.check_new_row(s, es, at, &mut row)?;
+            if moved.is_none() {
+                match self.leave(s, es, at, plan, (row, has_partitions))? {
+                    Some(alone) => row = alone,
+                    None => return Ok(None),
+                }
+            }
             let id = match self.place_row(s, es, at, plan, &row)? {
                 Ok(id) => id,
                 Err(returned) => return Ok(returned),
             };
             self.note(es, at, &id, Some(&id));
-            let mut row = self.written(s, at, &id, row)?;
-            // A row of the partitioned table goes as it is to a partition with the same columns.
-            if has_partitions
-                && !self.targets[at].is_mapped()
-                && let Some(system) = &row.system
-            {
-                row = Slot::with_system(row.row.clone(), System { bare: true, ..system.clone() });
-            }
-            row
+            let row = self.written(s, at, &id, row)?;
+            self.as_routed(at, row, has_partitions)
         };
-        self.count(es);
-        self.after_insert(s, es, at, &row)?;
+        self.follows(s, es, at, &row)?;
         self.arrived = moved.is_some().then(|| (at, row.clone()));
         self.targets[at].check_views(s, es, WCOKind::WcoViewCheck, &row)?;
         let moved = moved.map(|m| m.moved(self.targets[at].row_from_root(m.row.clone())));
@@ -307,7 +313,7 @@ impl Writer {
     }
 
     /// Completes a new row and checks that the table takes it.
-    fn check_new_row(
+    pub(super) fn check_new_row(
         &mut self,
         s: &mut Session,
         es: &Rc<EState>,
@@ -329,7 +335,7 @@ impl Writer {
     }
 
     /// Writes a new row and says where it is, or what `RETURNING` gives when its key was there and something else was done.
-    fn place_row(
+    pub(super) fn place_row(
         &mut self,
         s: &mut Session,
         es: &Rc<EState>,
@@ -494,6 +500,18 @@ impl Writer {
                 return Err(SqlError::internal("a write that waits did not wait"));
             }
         };
+        self.changed(s, es, at, plan, ((id, old), (written, new)))
+    }
+
+    /// What follows the change of a row in its table: `written` is where it is now.
+    pub(super) fn changed(
+        &mut self,
+        s: &mut Session,
+        es: &Rc<EState>,
+        at: usize,
+        plan: &Slot,
+        ((id, old), (written, new)): ((&RowId, &Slot), (RowId, SlotData)),
+    ) -> SqlResult<Tried> {
         self.note(es, at, id, Some(&written));
         self.note(es, at, &written, Some(&written));
         let mut row = self.written(s, at, &written, new)?;
@@ -600,12 +618,25 @@ impl Writer {
                 other => return Ok(Some(other)),
             }
         }
-        if !moves {
-            self.count(es);
-            self.counts.merged.2 += 1;
+        if moves {
+            self.after_delete(s, es, at, old, moves)?;
+        } else {
+            self.gone(s, es, at, old)?;
         }
-        self.after_delete(s, es, at, old, moves)?;
         Ok(Some(Tried::Done(None)))
+    }
+
+    /// What follows a row that was taken away.
+    pub(super) fn gone(
+        &mut self,
+        s: &mut Session,
+        es: &Rc<EState>,
+        at: usize,
+        old: Option<&Slot>,
+    ) -> SqlResult<()> {
+        self.count(es);
+        self.counts.merged.2 += 1;
+        self.after_delete(s, es, at, old, false)
     }
 
     /// Takes a row away and nothing else. `moves` says that it goes to another partition.

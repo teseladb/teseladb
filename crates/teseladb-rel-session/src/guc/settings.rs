@@ -9,7 +9,7 @@ use teseladb_rel_nodes::{VariableSetKind, VariableSetStmt};
 
 use super::state::{self, Action, Change, begin_level, end_level, set};
 use super::table::{Context, Source, flag};
-use super::{check, show, statement};
+use super::{check, show, statement, value};
 
 /// The operations for the crates that keep variables.
 pub(super) const SETTINGS: Settings = Settings {
@@ -165,6 +165,33 @@ pub(super) fn set_or_tell(s: &mut Session, change: Change<'_>, severity: Severit
     if let Err(e) = set(s, change, true) {
         s.notice(SqlError { severity, ..e });
     }
+}
+
+/// The value that a variable has for the database of the session, whoever its role is: that of `ALTER DATABASE … SET`, or
+/// that of `ALTER ROLE ALL SET`. It is read again each time, unlike those the session started with.
+pub(crate) fn of_database(s: &mut Session, name: &str) -> SqlResult<Option<String>> {
+    let database = s.database;
+    of_another(s, database, name)
+}
+
+/// The same for any database.
+pub(crate) fn of_another(s: &mut Session, database: Oid, name: &str) -> SqlResult<Option<String>> {
+    let v = state::find(s, name).ok_or_else(|| state::unknown(name))?;
+    for database in [database, Oid::INVALID] {
+        let filter = [
+            (pg_db_role_setting::SETDATABASE, database.into()),
+            (pg_db_role_setting::SETROLE, Oid::INVALID.into()),
+        ];
+        let rows = s.catalog().scan(s, pg_db_role_setting::DB_ROLE_SETTING_RELATION_ID, &filter)?;
+        for row in rows {
+            let Some(settings) = row.get(pg_db_role_setting::SETCONFIG) else { continue };
+            let found = pairs(s, settings)?.into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
+            if let Some((_, value)) = found {
+                return value::parse(&v, &value).map(|value| Some(value.to_string()));
+            }
+        }
+    }
+    Ok(value::boot(&v).map(|value| value.to_string()))
 }
 
 /// Sets the variables `ALTER ROLE … SET` and `ALTER DATABASE … SET` left for a session that starts.

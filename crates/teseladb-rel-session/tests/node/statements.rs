@@ -5,10 +5,13 @@ use std::fmt::Write;
 use std::rc::Rc;
 
 use teseladb_rel_catalog::bootstrap::initial;
-use teseladb_rel_core::{Oid, Session};
+use teseladb_rel_catalog::lease::{Host, Notices};
+use teseladb_rel_core::session::SystemUser;
+use teseladb_rel_core::{Oid, Session, SqlResult};
 use teseladb_rel_session::background;
 use teseladb_rel_session::channel::Port;
 use teseladb_rel_session::dispatch::{self, Flow};
+use teseladb_rel_session::node::{self, Activity, Answer, Ask, Peers, Sessions};
 use teseladb_rel_session::wiring::Core;
 use teseladb_rel_session::{guc, portal};
 use teseladb_rel_txn::xact::block;
@@ -60,11 +63,17 @@ impl Client {
 
     /// One to the second node of the cluster, which has its own memory.
     pub fn elsewhere(&self) -> Client {
+        self.in_node(2)
+    }
+
+    /// One to a node of the cluster other than the first, as if it had just started.
+    pub fn in_node(&self, number: usize) -> Client {
         let initial = initial().expect("the catalogs");
-        let nodes = self.nodes.at(1);
-        let core = Rc::new(core_of(&self.cluster, &initial, &nodes));
+        let nodes = self.nodes.at(number - 1);
+        let cluster = self.cluster.afar();
+        let core = Rc::new(core_of(&cluster, &initial, &nodes));
         let place = (self.session.database, self.port.settings.borrow().clone());
-        Client::of(core, self.cluster.clone(), nodes, place, &[])
+        Client::of(core, cluster, nodes, place, &[])
     }
 
     fn joined(&self, database: Oid, asked: &[(String, String)]) -> Client {
@@ -79,11 +88,12 @@ impl Client {
         (database, settings): (Oid, Vec<(String, String)>),
         asked: &[(String, String)],
     ) -> Client {
-        let key = nodes.0[nodes.1].borrow_mut().enter(3, [7; 32], Deaf);
+        let key = nodes.0[nodes.1].borrow_mut().enter(3, [7; 32], Deaf::default());
         let backend = key.backend.0;
         nodes.0[nodes.1].borrow_mut().note(backend, |a| (a.user, a.database) = (Oid(10), database));
         // Its locks are its own.
         let cluster = cluster.seat();
+        cluster.sit(nodes.1 as u64 + 1);
         let port = Mute::numbered(backend);
         *port.settings.borrow_mut() = settings;
         let (mut session, _) = core.session(cluster.clone(), port.clone());
@@ -106,9 +116,22 @@ impl Client {
         self.port.sent.take()
     }
 
+    /// The same, a line for each message.
+    pub fn heard(&self) -> String {
+        shown(&self.sent())
+    }
+
     /// Sends a text and gives what comes back, a line for each message.
     pub fn send(&mut self, text: &str) -> String {
         self.message(b'Q', &[text.as_bytes(), b"\0"].concat())
+    }
+
+    /// Sends a text that ends the connection and gives what comes back.
+    pub fn last(&mut self, text: &str) -> String {
+        let body = [text.as_bytes(), b"\0"].concat();
+        let flow = dispatch::handle(&mut self.session, &Message { tag: b'Q', body });
+        assert_eq!(flow, Flow::End, "{text}");
+        shown(&self.port.sent.take())
     }
 
     /// Sends a message and gives what comes back.
@@ -152,6 +175,7 @@ fn shown(mut bytes: &[u8]) -> String {
                 writeln!(out, "{}", values.join("|")).unwrap();
             }
             b'C' => writeln!(out, "[{}]", text(&body[..length - 1])).unwrap(),
+            b'A' => writeln!(out, "heard {}", text(&body[4..]).replace('\0', " ")).unwrap(),
             b'E' | b'N' => {
                 let fields: Vec<_> = body.split(|b| *b == 0).filter(|f| !f.is_empty()).collect();
                 let of = |k: u8| fields.iter().find(|f| f[0] == k).map(|f| text(&f[1..]));
@@ -682,7 +706,8 @@ fn a_statement_does_not_go_back_to_the_version_of_a_longer_one() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let reads = seen.clone();
     let meanwhile = move || {
-        core.leases().told(&mut node, database).expect("the leases");
+        let next = core.leases().host.committed(&mut node, database).expect("the version") + 1;
+        core.leases().told(&mut node, database, next).expect("the leases");
         assert_eq!(writer.send("alter table t add b int"), "[ALTER TABLE]\n");
         reads.borrow_mut().push(writer.send("select * from t"));
         core.leases().renew(&mut node).expect("the leases");
@@ -737,4 +762,175 @@ fn a_table_that_changed_before_its_lock_is_read_as_it_is_now() {
     };
     long.port.coming.borrow_mut().push_back((0, Coming::Run(Box::new(change))));
     assert_eq!(long.send("select late()"), "late\n(1,2)\n[SELECT 1]\n");
+}
+
+#[test]
+fn an_error_ends_the_session_when_it_asked_for_it() {
+    let mut c = Client::new();
+    let sent = c.send("select 1/0");
+    assert!(sent.ends_with("ERROR: division by zero\n"), "{sent}");
+    assert_eq!(c.send("set exit_on_error = on"), "[SET]\n");
+    let sent = c.last("select 1/0");
+    assert!(sent.ends_with("FATAL: division by zero\n"), "{sent}");
+}
+
+#[test]
+fn an_empty_statement_is_described_in_a_block_that_failed() {
+    let mut c = Client::new();
+    c.send("begin");
+    assert!(c.send("bogus").contains("ERROR"));
+    for (tag, body) in [(b'P', &b"\0;\0\0\0"[..]), (b'D', b"S\0"), (b'S', b"")] {
+        assert_eq!(c.message(tag, body), "", "{}", char::from(tag));
+    }
+    // Several drivers end it with a prepared statement.
+    let steps = [(b'P', &b"\0rollback\0\0\0"[..]), (b'B', &[0; 8]), (b'E', &[0; 5]), (b'S', b"")];
+    let answer: String = steps.map(|(tag, body)| c.message(tag, body)).concat();
+    assert_eq!(answer, "[ROLLBACK]\n");
+    assert_eq!(c.send("select 1 n"), "n\n1\n[SELECT 1]\n");
+}
+
+#[test]
+fn a_block_does_not_catch_the_error_that_ends_the_session() {
+    let caught =
+        "do $$ begin perform 1/0; exception when others then raise notice 'caught'; end $$";
+    let mut c = Client::new();
+    let sent = c.send(caught);
+    assert!(sent.contains("NOTICE: caught\n") && sent.ends_with("[DO]\n"), "{sent}");
+    assert_eq!(c.send("set exit_on_error = on"), "[SET]\n");
+    let sent = c.last(caught);
+    assert!(sent.contains("FATAL: division by zero\n") && !sent.contains("caught"), "{sent}");
+}
+
+#[test]
+fn the_system_user_does_not_change_with_the_role() {
+    let mut c = Client::new();
+    let ask = "select system_user, pg_typeof(system_user)";
+    assert_eq!(c.send(ask), "system_user|pg_typeof\nnull|text\n[SELECT 1]\n");
+    c.session.slot::<SystemUser>().0 = Some("scram-sha-256:ana".to_owned());
+    c.send("create role bo; set session authorization bo");
+    assert_eq!(c.send(ask), "system_user|pg_typeof\nscram-sha-256:ana|text\n[SELECT 1]\n");
+}
+
+/// The names of the temporary schemas there are.
+const TEMPORARY: &str =
+    "select nspname from pg_namespace where nspname like 'pg\\_%temp\\_%' order by 1";
+
+#[test]
+fn a_temporary_schema_has_the_number_of_its_session() {
+    let mut c = Client::new();
+    let n = c.backend();
+    // One that broke with the same number left its table.
+    let mut before = c.another();
+    before.send("set allow_system_table_mods = on; create schema s; create table s.old (a int)");
+    let renamed = before.send(&format!("alter schema s rename to pg_temp_{n}"));
+    assert_eq!(renamed, "[ALTER SCHEMA]\n");
+    c.send("create temp table t (a int)");
+    let own = "select (current_schemas(true))[1] = 'pg_temp_' || pg_backend_pid() as own";
+    assert_eq!(c.send(own), "own\nt\n[SELECT 1]\n");
+    assert_eq!(c.send(TEMPORARY), format!("nspname\npg_temp_{n}\npg_toast_temp_{n}\n[SELECT 2]\n"));
+    let tables = "select relname from pg_class where relname in ('old', 't')";
+    assert_eq!(c.send(tables), "relname\nt\n[SELECT 1]\n");
+}
+
+#[test]
+fn the_temporary_schemas_of_a_session_that_broke_go() {
+    let mut c = Client::new();
+    c.send("create temp table t (a int)");
+    let mut broken = c.elsewhere();
+    broken.send("create temp table u (a int)");
+    let (n, other) = (c.backend(), broken.backend());
+    let all = format!(
+        "nspname\npg_temp_{n}\npg_temp_{other}\npg_toast_temp_{n}\npg_toast_temp_{other}\n[SELECT 4]\n"
+    );
+    assert_eq!(c.send(TEMPORARY), all);
+    let clean = |c: &Client| {
+        let mut session = || Ok(c.core.session(c.cluster.clone(), Mute::new()).0);
+        let (errors, _) = background::analyze(&mut session).expect("the databases");
+        assert_eq!(errors, []);
+    };
+    clean(&c);
+    assert_eq!(c.send(TEMPORARY), all, "both are there");
+    c.nodes.0[1].borrow_mut().leave(other);
+    clean(&c);
+    assert_eq!(c.send(TEMPORARY), format!("nspname\npg_temp_{n}\npg_toast_temp_{n}\n[SELECT 2]\n"));
+    assert_eq!(c.send("select a from t"), "a\n[SELECT 0]\n");
+}
+
+/// The number of a node goes round in that of its sessions, so two of them can have the same one. Each has its schema.
+#[test]
+fn sessions_of_two_nodes_never_share_a_temporary_schema() {
+    let mut c = Client::new();
+    let mut far = c.elsewhere();
+    assert_ne!(c.backend(), far.backend());
+    *c.nodes.0[1].borrow_mut() = Sessions::new(1 << 10, 0);
+    let mut twin = c.elsewhere();
+    assert_eq!(c.backend(), twin.backend());
+    // Both make theirs at once: neither waits for the transaction of the other, nor fails.
+    for (client, value) in [(&mut c, 1), (&mut twin, 2)] {
+        assert_eq!(client.send("set lock_timeout = '1s'; begin"), "[SET]\n[BEGIN]\n");
+        let made = client.send(&format!("create temp table t as select {value} as a"));
+        assert_eq!(made, "[SELECT 1]\n");
+    }
+    for (client, value) in [(&mut c, 1), (&mut twin, 2)] {
+        let undone = client.send("select a from t; rollback");
+        assert_eq!(undone, format!("a\n{value}\n[SELECT 1]\n[ROLLBACK]\n"));
+    }
+    for (client, value) in [(&mut c, 1), (&mut twin, 2), (&mut far, 3)] {
+        let made = client.send(&format!("create temp table t as select {value} as a"));
+        assert_eq!(made, "[SELECT 1]\n");
+    }
+    for (client, value) in [(&mut c, 1), (&mut twin, 2), (&mut far, 3)] {
+        assert_eq!(client.send("select a from t"), format!("a\n{value}\n[SELECT 1]\n"));
+    }
+    assert!(c.send(TEMPORARY).ends_with("[SELECT 6]\n"));
+}
+
+/// The nodes, of which the second has a session that comes after someone asks for all of them.
+struct Late(Nodes);
+
+impl Peers for Late {
+    fn ask(&self, ask: &Ask) -> SqlResult<Vec<Answer>> {
+        let mut answers = self.0.ask(ask)?;
+        if matches!(ask, Ask::Activity(None)) {
+            answers.truncate(1);
+        }
+        Ok(answers)
+    }
+    fn tell(&self, ask: &Ask) {
+        self.0.tell(ask);
+    }
+    fn changes(&self, database: Oid) -> Notices {
+        self.0.changes(database)
+    }
+    fn notified(&self, database: Oid) -> u64 {
+        self.0.notified(database)
+    }
+    fn hear(&self, database: Oid, backend: i32, from: Option<u64>) {
+        self.0.hear(database, backend, from);
+    }
+    fn note(&self, backend: i32, change: &mut dyn FnMut(&mut Activity)) {
+        self.0.note(backend, change);
+    }
+    fn round(&self) -> u64 {
+        self.0.round()
+    }
+}
+
+#[test]
+fn the_temporary_schema_of_a_session_that_has_just_come_stays() {
+    let mut c = Client::new();
+    let mut late = c.elsewhere();
+    late.send("create temp table t (a int)");
+    let number = late.backend();
+    let mut session = || {
+        let mut s = c.core.session(c.cluster.clone(), Mute::new()).0;
+        node::attach(&mut s, Rc::new(Late(c.nodes.clone())));
+        Ok(s)
+    };
+    let (errors, _) = background::analyze(&mut session).expect("the databases");
+    let said: Vec<_> = errors.into_iter().map(|e| e.message).collect();
+    assert_eq!(said, [format!("the temporary schema of session {number} is in use again")]);
+    let both = format!("nspname\npg_temp_{number}\npg_toast_temp_{number}\n[SELECT 2]\n");
+    assert_eq!(c.send(TEMPORARY), both);
+    assert_eq!(late.send("select a from t"), "a\n[SELECT 0]\n");
 }

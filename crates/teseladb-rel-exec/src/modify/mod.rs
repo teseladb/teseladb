@@ -1,5 +1,8 @@
 //! The statements that change the rows of a table. Translated from executor/nodeModifyTable.c of the reference (see NOTICE).
 
+mod changes;
+#[cfg(test)]
+mod changes_tests;
 mod checks;
 mod conflict;
 #[cfg(test)]
@@ -26,10 +29,14 @@ mod system_tests;
 mod target;
 #[cfg(test)]
 mod tests;
+mod together;
+#[cfg(test)]
+mod together_tests;
 #[cfg(test)]
 mod trigger_tests;
 mod write;
 
+use std::any::Any;
 use std::rc::Rc;
 
 use teseladb_rel_core::ids::pg_class;
@@ -49,6 +56,7 @@ use recheck::{Mark, Recheck, junk};
 use replica::check_command_identity;
 use route::Template;
 use target::{Assignments, Target, check_output, check_relation};
+use together::Together;
 use write::{Writer, there, unwritten};
 
 pub(crate) use describe::{duplicate, schema_of};
@@ -63,6 +71,7 @@ pub use replica::{
 };
 pub use sink::insert;
 pub(crate) use target::{VIRTUAL, expand, tree};
+pub use together::sees_rows;
 
 /// A row of a table to change: the place of the table, where the row is, and the row itself when it is one of a view.
 type Found = (usize, RowId, Option<Slot>);
@@ -87,6 +96,8 @@ pub(crate) struct ModifyNode {
     orders: Orders,
     /// The column of the plan with the old row whole, of a view or of a foreign table.
     whole: Option<usize>,
+    /// The rows that are read of the tables until they change.
+    kept_rows: Vec<Rc<dyn Any>>,
     started: bool,
     done: bool,
 }
@@ -132,13 +143,12 @@ fn returning_env<'a>(target: &Target, es: &'a Rc<EState>) -> Env<'a> {
     Env { parent, ..target.env(es) }
 }
 
-/// The places of the tables of a node that were not left out when the statement started; the first one when all were.
+/// The places of the tables of a node that were not left out when the statement started.
 fn kept(es: &EState, n: &ModifyTable) -> SqlResult<Vec<usize>> {
     let out = es.left_out.borrow();
     let numbers = numbers_of(&n.result_relations)?;
     let stays = |number: i32| usize::try_from(number).is_ok_and(|number| !out.contains(number));
-    let kept: Vec<_> = (0..numbers.len()).filter(|at| stays(numbers[*at])).collect();
-    Ok(if kept.is_empty() { vec![0] } else { kept })
+    Ok((0..numbers.len()).filter(|at| stays(numbers[*at])).collect())
 }
 
 /// A node with only some of its tables.
@@ -228,7 +238,10 @@ fn prepare(
 impl ModifyNode {
     pub fn new(s: &mut Session, es: &Rc<EState>, n: &ModifyTable) -> SqlResult<ModifyNode> {
         let kept = kept(es, n)?;
-        let only = (kept.len() < n.result_relations.len()).then(|| without(n, &kept));
+        // The rows with no match in the target still need one of its tables when all were left out.
+        let first = [0];
+        let opened = if kept.is_empty() { &first[..] } else { &kept[..] };
+        let only = (opened.len() < n.result_relations.len()).then(|| without(n, opened));
         let n = only.as_ref().unwrap_or(n);
         let (mut targets, root) = targets(s, es, n)?;
         let below = crate::typing::need(n.plan.lefttree.as_ref())?;
@@ -270,7 +283,9 @@ impl ModifyNode {
         let places = places.map(|(at, t)| (t.rel.oid, at)).collect();
         let marks = Mark::all(s, es, &n.row_marks, list)?;
         let recheck = Recheck::new(below.clone(), marks);
+        let together = Together::new(together::is_blind(s, es, n)?);
         let writer = Writer {
+            together,
             action: n.on_conflict_action,
             can_set_tag: n.can_set_tag,
             result_tables: numbers_of(&n.result_relations)?.into_iter().map(|n| n as u32).collect(),
@@ -293,6 +308,7 @@ impl ModifyNode {
             kept,
             orders,
             whole,
+            kept_rows: Vec::new(),
             started,
             done,
         })
@@ -336,6 +352,18 @@ impl ModifyNode {
         }
     }
 
+    /// Keeps the rows that are read of the tables that change, for when each one does.
+    fn keep_rows(&self, s: &mut Session) -> Vec<Rc<dyn Any>> {
+        if self.writer.operation == CmdType::CmdInsert
+            && self.writer.action != OnConflictAction::OnconflictUpdate
+        {
+            return Vec::new();
+        }
+        let tables = self.writer.targets.iter().filter(|t| t.foreign.is_none() && !t.is_view());
+        let store = s.store();
+        tables.filter_map(|t| store.keep_rows(s, &t.rel)).collect()
+    }
+
     /// Writes what a row of the plan says. Gives what `RETURNING` does.
     fn change(&mut self, s: &mut Session, es: &Rc<EState>, plan: &Slot) -> SqlResult<Option<Slot>> {
         if self.writer.operation == CmdType::CmdInsert {
@@ -345,7 +373,13 @@ impl ModifyNode {
         let found = self.found(s, plan)?;
         let writer = &mut self.writer;
         let (operation, (at, id, old)) = match (writer.operation, found) {
-            (CmdType::CmdMerge, found) => return writer.merge(s, es, plan, found),
+            (CmdType::CmdMerge, found) => {
+                let (at, id) = found.as_ref().map_or((0, None), |(at, id, _)| (*at, Some(id)));
+                if writer.leave_change(s, es, at, (plan, id))? {
+                    return Ok(None);
+                }
+                return writer.merge(s, es, plan, found);
+            }
             (operation, Some(found)) => (operation, found),
             (_, None) => return Ok(None),
         };
@@ -354,6 +388,9 @@ impl ModifyNode {
             let row = es.changed_there.borrow_mut().take();
             let row = row.map(|(row, place)| there(&writer.targets[at].rel, row, Some(place)));
             return writer.returned(s, es, at, plan, (None, row.as_ref()));
+        }
+        if writer.leave_change(s, es, at, (plan, Some(&id)))? {
+            return Ok(None);
         }
         if operation == CmdType::CmdDelete {
             return writer.delete(s, es, at, plan, (id, old));
@@ -401,20 +438,30 @@ impl ExecNode for ModifyNode {
         }
         if !std::mem::replace(&mut self.started, true) {
             self.orders.open(s, es, &mut self.writer)?;
+            self.kept_rows = self.keep_rows(s);
             self.writer.start(s, es)?;
         }
         while !self.done {
             s.check()?;
             let row = if let Some(plan) = self.writer.pending.take() {
                 self.writer.merge_not_matched(s, es, &plan)?
-            } else if let Some(plan) = self.child.next(s, es, Direction::Forward)? {
+            } else if let Some(plan) = self
+                .child
+                .next(s, es, Direction::Forward)
+                .map_err(|e| self.writer.first_error(s, es, e))?
+            {
                 let plan = without_places(plan, &self.tids);
-                let row = self.change(s, es, &plan)?;
+                self.writer.together.arrives();
+                let row = self.change(s, es, &plan);
+                let row = row.map_err(|e| self.writer.first_error(s, es, e))?;
                 let split = std::mem::take(&mut self.writer.counts.split);
                 self.child.stats.iter_mut().for_each(|stats| stats.add(split));
                 row
             } else {
                 self.done = true;
+                self.writer.write_waiting(s, es)?;
+                let split = std::mem::take(&mut self.writer.counts.split);
+                self.child.stats.iter_mut().for_each(|stats| stats.add(split));
                 send_waiting(s, es)?;
                 self.writer.close_foreign(s)?;
                 self.writer.end(s, es)?;

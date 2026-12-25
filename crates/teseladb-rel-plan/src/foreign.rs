@@ -485,8 +485,8 @@ pub(crate) fn has_transition_tables(
         return Ok(false);
     }
     let filter = [(pg_trigger::TGRELID, table.oid.into())];
-    for row in s.catalog().scan(s, PgTrigger::CATALOG, &filter)? {
-        let trigger = PgTrigger::of(&row)?;
+    for row in s.catalog().known(s, PgTrigger::CATALOG, &filter)?.iter() {
+        let trigger = PgTrigger::of(row)?;
         let (event, reads) = match op {
             TriggerOp::Insert => (pg_trigger::TRIGGER_TYPE_INSERT, trigger.tgnewtable.is_some()),
             TriggerOp::Delete => (pg_trigger::TRIGGER_TYPE_DELETE, trigger.tgoldtable.is_some()),

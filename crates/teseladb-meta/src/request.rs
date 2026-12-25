@@ -117,8 +117,8 @@ const ERRORS: [Group0Error; 38] = [
     Group0Error::NotEveryNodeRunsIt,
 ];
 
-/// The code of an error in the snapshot: its position in [`ERRORS`].
-fn error_code(e: Group0Error) -> u8 {
+/// The code of an error in the snapshot and between nodes: its position in [`ERRORS`].
+pub fn error_code(e: Group0Error) -> u8 {
     match e {
         Group0Error::AlreadyBootstrapped => 0,
         Group0Error::NotBootstrapped => 1,
@@ -171,7 +171,7 @@ const FIRST_MODEL_ERROR: u8 = ERRORS.len() as u8;
 const FIRST_PROVIDER_ERROR: u8 = FIRST_MODEL_ERROR + ModelError::ALL.len() as u8;
 
 /// The error of code `c`.
-fn error_of(c: u8) -> Option<Group0Error> {
+pub fn error_of(c: u8) -> Option<Group0Error> {
     if let Some(p) = c.checked_sub(FIRST_PROVIDER_ERROR) {
         return crate::embedding_providers::ProviderError::from_code(p)
             .map(Group0Error::EmbeddingProvider);

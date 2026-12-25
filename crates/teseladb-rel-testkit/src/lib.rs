@@ -36,7 +36,7 @@ use teseladb_rel_core::{
 use teseladb_rel_nodes::hooks::Settings;
 
 pub use pushed::Remote;
-pub use store::compare;
+pub use store::{WrittenTogether, compare};
 pub use txn::{ActiveSnapshots, TableLocks};
 
 /// What the variables are before anybody changes them, by name in lower case and in their base units. The tests of the

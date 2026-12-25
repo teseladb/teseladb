@@ -102,10 +102,10 @@ fn the_range_scenarios_report_their_targets() {
 #[test]
 fn a_warm_up_runs_before_the_timed_phases() {
     // 002 contract `bench-cli.md`: `--warmup` takes a duration whose operations do not count.
-    let out = bench(&["--scenario", "bson", "--duration", "0s", "--warmup", "10ms"]);
+    let out = bench(&["--scenario", "deflate", "--duration", "0s", "--warmup", "10ms"]);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("bson.read_1kib.p50"));
-    let out = bench(&["--scenario", "bson", "--warmup", "soon"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("scenario deflate"));
+    let out = bench(&["--scenario", "deflate", "--warmup", "soon"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid duration: soon"));
 }

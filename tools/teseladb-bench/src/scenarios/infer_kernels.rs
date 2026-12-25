@@ -728,12 +728,21 @@ pub fn run(args: &Args) -> Result<Report, String> {
         let when = teseladb_bson::extjson::to_log_time(i64::try_from(now).map_err(text)?)
             .ok_or("the clock is outside the years the measure takes")?;
         let commit = std::env::var(COMMIT_VAR).ok();
-        let binary = super::embed::binary_of(env!("CARGO_PKG_VERSION"), commit.as_deref());
+        let binary = binary_of(env!("CARGO_PKG_VERSION"), commit.as_deref());
         let file = measure_file(&measured, &when, &binary, args.cpu);
         let json = teseladb_json::to_string_pretty(&file).map_err(debug)?;
         std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(report)
+}
+
+/// The `binary` of the measure: the bench's version, the build's profile and the commit `TESELADB_COMMIT` names.
+fn binary_of(version: &str, commit: Option<&str>) -> String {
+    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+    match commit.filter(|c| !c.is_empty()) {
+        Some(c) => format!("{version} {profile} {c}"),
+        None => format!("{version} {profile}"),
+    }
 }
 
 #[cfg(test)]

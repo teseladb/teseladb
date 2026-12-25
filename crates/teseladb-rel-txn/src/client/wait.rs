@@ -66,7 +66,7 @@ impl Client {
         on.sort_unstable();
         on.dedup();
         self.schema.let_go();
-        let wait = Wait { object, mode, on, since_ms: began_ms, dying: false };
+        let wait = Wait { object, mode, on, since_ms: began_ms, dying: false, older: None };
         let mut stall = std::mem::take(&mut self.stall);
         let reorder = |object, first, second| self.put_before(object, first, second);
         let now = self.cluster.now().physical;
@@ -103,7 +103,8 @@ impl Client {
         self.one(key, TxnOp::Rows(Box::new(ahead)))?.map(drop).map_err(|e| failed(&e))
     }
 
-    /// Waits until it may ask again for a key others hold. `since` keeps when it began to wait for each.
+    /// Waits until it may ask again for a key others hold, none of which has ended. `since` keeps when it began to wait for
+    /// each key.
     ///
     /// # Errors
     ///
@@ -117,9 +118,6 @@ impl Client {
         since: &mut BTreeMap<Vec<u8>, u64>,
     ) -> SqlResult<()> {
         let began = *since.entry(key.to_vec()).or_insert_with(|| self.cluster.now().physical);
-        if self.cleaned(key, holders)? > 0 {
-            return Ok(());
-        }
         let xid = holders.iter().find_map(|h| xid_of(h.txn)).unwrap_or(0);
         let what = waits.what.unwrap_or((Object::Transaction { xid }, SHARE));
         let on = holders.iter().filter_map(|h| Blocker::of(h.txn)).map(|b| (b, false)).collect();

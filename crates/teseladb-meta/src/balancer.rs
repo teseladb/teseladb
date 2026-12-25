@@ -210,7 +210,7 @@ pub fn plan(v: &View<'_>) -> Vec<Decision> {
     let balancing = crate::config_settings::balancing(&v.group0.settings, local_ms);
     // Faulty variant (018 T007): the balancer places the replicas without looking at the zones.
     let zoned = balancing && !cfg!(teseladb_bug = "zones_ignored");
-    let zones = if zoned { Zones::from_settings(&v.group0.settings) } else { Zones::default() };
+    let zones = if zoned { Zones::of(v.group0) } else { Zones::default() };
     for r in v.ranges.values() {
         // A change in progress, or a split being cut: the range waits.
         if r.settling || r.pending_split.is_some() {
@@ -230,6 +230,10 @@ pub fn plan(v: &View<'_>) -> Vec<Decision> {
         let here: Vec<NodeId> = eligible.iter().copied().filter(|n| allowed(n)).collect();
         // The learners of the non-voting nodes are no voting replicas (025 FR-080).
         let voting: Vec<NodeId> = r.nodes().into_iter().filter(|n| v.votes(*n)).collect();
+        // No node of the zone can take the range and none has it: it stays where it is until one can.
+        if matches!(place, Placement::On(_)) && here.is_empty() && !voting.iter().any(allowed) {
+            continue;
+        }
         let change = replica_change(v, (&voting, &allowed), &here, wanted.min(usable_here))
             .or_else(|| learner_change(v, &r.nodes(), &allowed));
         if let Some((add, remove)) = change {
@@ -268,6 +272,20 @@ pub fn plan(v: &View<'_>) -> Vec<Decision> {
         }
     }
     out
+}
+
+/// The one order of a round that Group 0 gets: a change of replicas first, which may be the repair of a range, and only on
+/// its `regular` rounds a cut at the edge of a zone, the state of a node or the leader of a range. The changes of Group
+/// 0's own configuration go another way.
+pub fn order(decisions: Vec<Decision>, regular: bool) -> Option<Group0Command> {
+    let commands = decisions.into_iter().filter_map(|d| match d {
+        Decision::Command(c) => Some(c),
+        Decision::Group0Conf(_) => None,
+    });
+    let (replicas, others): (Vec<_>, Vec<_>) =
+        commands.partition(|c| matches!(c, Group0Command::SetReplicas { .. }));
+    let others = others.into_iter().filter(|_| regular);
+    replicas.into_iter().chain(others).next()
 }
 
 /// The next configuration change of Group 0, if any (one at a time).

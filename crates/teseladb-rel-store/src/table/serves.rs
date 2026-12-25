@@ -44,6 +44,14 @@ impl Served {
             .get(&oid)
             .is_some_and(|(at, known)| *at == place && (*known == mark || later(*known)))
     }
+
+    /// The first mark that sees it is the one that stays: those after it settle, however many statements come.
+    fn keep(&mut self, oid: Oid, place: Place, mark: Hlc) {
+        let known = self.0.entry(oid).or_insert((place, mark));
+        if known.0 != place || mark < known.1 {
+            *known = (place, mark);
+        }
+    }
 }
 
 /// A table as some snapshots still see it.
@@ -77,7 +85,7 @@ pub(crate) fn older(s: &mut Session, reader: &Reader) -> SqlResult<Option<Rc<Tab
         return Ok(Some(known.then.clone()));
     }
     if Layout::at(s, now.space, &reader.kv, ReadAt { order: 0, ..at })?.part == part {
-        s.slot::<Served>().0.insert(oid, (place, at.mark));
+        s.slot::<Served>().keep(oid, place, at.mark);
         return Ok(None);
     }
     let layout = Layout::at(s, now.space, &reader.kv, at)?;
@@ -117,7 +125,7 @@ pub(crate) fn serves(store: &RelStore, s: &mut Session, index: &Relation) -> Sql
     }
     // First without what the transaction itself has done.
     if sees(store, s, index, ReadAt { order: 0, ..at })? {
-        s.slot::<Served>().0.insert(index.oid, (place, at.mark));
+        s.slot::<Served>().keep(index.oid, place, at.mark);
         return Ok(true);
     }
     if !sees(store, s, index, at)? {

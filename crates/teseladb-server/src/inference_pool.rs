@@ -25,11 +25,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::error::{CommandError, EMBEDDING_INFERENCE_UNAVAILABLE};
 use teseladb_embed::encoder::job::ThreadMemory;
 use teseladb_infer::exec::Parallel;
 use teseladb_sys::process::Cpus;
 use teseladb_sys::task_board::{self, Helper, Owner};
-use teseladb_wire::error::{CommandError, EMBEDDING_INFERENCE_UNAVAILABLE};
 
 /// The most inference threads a node starts.
 pub const MOST_THREADS: usize = 256;

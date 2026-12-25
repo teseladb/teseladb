@@ -8,9 +8,10 @@ use teseladb_rel_core::{Row, Session, SqlError, SqlResult, TupleDesc, states};
 use teseladb_rel_nodes::{CmdType, MergeAction, Node, WCOKind};
 
 use super::Found;
+use super::changes::{Does, Settled};
 use super::recheck::{Locked, concurrent, lock_row, moved_away, one_snapshot};
 use super::target::{Assignments, Target, check_output};
-use super::write::{Tried, Writer, place};
+use super::write::{Tried, Writer, place, unwritten};
 use crate::expr::{Context, Env, Program, Projection, passes};
 use crate::state::{EState, Slot};
 
@@ -220,6 +221,56 @@ impl Writer {
         }
     }
 
+    /// What the statement says for a row of the join with a row of the target, as it sees it.
+    pub(super) fn settle_matched(
+        &mut self,
+        s: &mut Session,
+        es: &Rc<EState>,
+        plan: &Slot,
+        (id, old): (RowId, Option<Slot>),
+    ) -> SqlResult<Settled> {
+        let merge = &self.targets[0].merge;
+        if merge.is_empty(MATCHED) && merge.is_empty(NOT_MATCHED_BY_SOURCE) {
+            return Ok(Settled::Nothing);
+        }
+        let old = old.ok_or_else(|| SqlError::internal("failed to fetch the target tuple"))?;
+        let kind = if self.joins(s, es, 0, plan, &old)? { MATCHED } else { NOT_MATCHED_BY_SOURCE };
+        for action in 0..self.targets[0].merge.actions[kind].len() {
+            let cx = Context::new(es).joined(None, Some(plan)).scan(&old);
+            let when = &mut self.targets[0].merge.actions[kind][action];
+            if !passes(&mut when.condition, s, &cx)? {
+                continue;
+            }
+            let command = when.command;
+            self.merge_action = Some(command);
+            if command == CmdType::CmdUpdate {
+                self.targets[0].check_views(s, es, WCOKind::WcoRlsMergeUpdateCheck, &old)?;
+                let row = self.merged_row(s, 0, (kind, action), &cx, &old)?;
+                return self.settle_change(s, es, 0, (id, old, row));
+            }
+            if command == CmdType::CmdDelete {
+                self.targets[0].check_views(s, es, WCOKind::WcoRlsMergeDeleteCheck, &old)?;
+                return Ok(Settled::Does(Does::Remove(id, Some(old))));
+            }
+            return Ok(Settled::Nothing);
+        }
+        Ok(Settled::Nothing)
+    }
+
+    /// What the statement says for a row of the source without a match.
+    pub(super) fn settle_not_matched(
+        &mut self,
+        s: &mut Session,
+        es: &Rc<EState>,
+        plan: &Slot,
+    ) -> SqlResult<Settled> {
+        let Some(row) = self.row_not_matched(s, es, plan)? else { return Ok(Settled::Nothing) };
+        let mut row = unwritten(&self.targets[0].rel, row);
+        self.check_new_row(s, es, 0, &mut row)?;
+        self.targets[0].check_overlaps(s, &row.row)?;
+        Ok(Settled::Does(Does::Add(row, false)))
+    }
+
     /// Whether a row of the target meets the condition of the join.
     fn joins(
         &mut self,
@@ -274,6 +325,19 @@ impl Writer {
         es: &Rc<EState>,
         plan: &Slot,
     ) -> SqlResult<Option<Slot>> {
+        let Some(row) = self.row_not_matched(s, es, plan)? else { return Ok(None) };
+        let returned = self.insert(s, es, self.root, plan, (row, None))?;
+        self.counts.merged.0 += 1;
+        Ok(returned)
+    }
+
+    /// The row that is added for a row of the source without a match, if one is.
+    fn row_not_matched(
+        &mut self,
+        s: &mut Session,
+        es: &Rc<EState>,
+        plan: &Slot,
+    ) -> SqlResult<Option<Row>> {
         let cx = Context::new(es).joined(None, Some(plan));
         for when in &mut self.targets[0].merge.actions[NOT_MATCHED_BY_TARGET] {
             if !passes(&mut when.condition, s, &cx)? {
@@ -284,9 +348,7 @@ impl Writer {
             }
             let row = when.row(s, &cx)?;
             self.merge_action = Some(CmdType::CmdInsert);
-            let returned = self.insert(s, es, self.root, plan, (row, None))?;
-            self.counts.merged.0 += 1;
-            return Ok(returned);
+            return Ok(Some(row));
         }
         Ok(None)
     }

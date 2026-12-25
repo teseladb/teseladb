@@ -248,15 +248,7 @@ impl ExchangeSender {
             Partitioning::Broadcast | Partitioning::Gather => {
                 let mut bytes = Vec::new();
                 self.codec.encode_into(batch, &mut bytes)?;
-                let mut last = self.outlets.len() - 1;
-                if cfg!(teseladb_bug = "sql_broadcast_to_one_partition")
-                    && matches!(self.partitioning, Partitioning::Broadcast)
-                {
-                    // Faulty variant (025 FR-052, lane R7): a broadcast build side reaches only the first partition,
-                    // whose marks and end still reach every one; the simulator's `sql-exchange` workload catches the
-                    // rows the other partitions' joins miss.
-                    last = 0;
-                }
+                let last = self.outlets.len() - 1;
                 for partition in 0..last {
                     out.push((partition, bytes.clone()));
                 }
@@ -302,14 +294,6 @@ impl ExchangeSender {
             if !self.outlets[partition].seq.contains_key(&chunk) {
                 continue;
             }
-            // Faulty variant (025 FR-046, lane SIM1), only in the build of that variant: the last partition never gets
-            // the mark of a chunk it got rows of; the simulator's `sql-exchange` workload finds its receiver short of
-            // those rows.
-            #[cfg(teseladb_bug = "sql_chunk_end_skipped")]
-            if partition + 1 == self.outlets.len() {
-                self.outlets[partition].seq.remove(&chunk);
-                continue;
-            }
             self.frame(partition, chunk, Vec::new(), true, false);
             // The chunk is closed on this outlet: its sequence is not needed any more.
             self.outlets[partition].seq.remove(&chunk);
@@ -332,12 +316,6 @@ impl ExchangeSender {
             let (credit, whole) = (outlet.credit, outlet.whole);
             if let Some(frame) = outlet.queue.pop_front_if(|frame| may_send(credit, whole, frame)) {
                 outlet.credit -= (frame.bytes.len() as u64).min(outlet.credit);
-                // Faulty variant (025 T115), only in the build of that variant: the first batch of the second chunk
-                // never leaves; the simulator's `sql-exchange` workload catches it.
-                #[cfg(teseladb_bug = "sql_exchange_loses_batch")]
-                if frame.chunk == 1 && frame.seq == 0 && !frame.bytes.is_empty() {
-                    continue;
-                }
                 self.next = (partition + 1) % count;
                 return Some((partition, frame));
             }

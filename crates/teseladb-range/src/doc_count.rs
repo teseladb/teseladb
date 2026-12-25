@@ -226,15 +226,10 @@ impl Counts {
     }
 
     /// [`Counts::encode_for`] with `intents` in place of [`Counts::intents`]: what a range writes,
-    /// whose own count of the intents changes without its counts being written again. The faulty
-    /// variant `counts_short_layout_drops_intents` writes the short layout also while intents are
-    /// unresolved: the key then says none; the simulator's `doc_counts` check catches it.
+    /// whose own count of the intents changes without its counts being written again.
     pub fn encode_counted(&self, newer: bool, intents: u64) -> Vec<u8> {
         match (newer, intents) {
             (true, 0) => self.encode_layout(None, NO_INTENTS),
-            (true, _) if cfg!(teseladb_bug = "counts_short_layout_drops_intents") => {
-                self.encode_layout(None, NO_INTENTS)
-            }
             (true, n) => self.encode_layout(Some(n), 0),
             (false, _) => self.encode_layout(None, 0),
         }

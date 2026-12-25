@@ -742,6 +742,62 @@ fn a_key_without_overlaps_is_not_made_over_an_empty_value() {
     }
 }
 
+/// As `reindex_catalog` of the reference: what is looked for by its name is found once the indexes are made again, also by
+/// other sessions and by a node that starts with nothing in its memory.
+#[test]
+fn the_indexes_of_the_catalogs_are_made_again() {
+    let mut c = Client::new();
+    c.send("create schema s; create table s.t (a int); insert into s.t values (7)");
+    c.send("create function s.f(int) returns int language sql as 'select $1 + 1'");
+    c.send("create type s.e as enum ('x'); create role r");
+    let by_name = c.send(
+        "select distinct i.indexrelid::regclass from pg_index i \
+         join pg_class r on r.oid = i.indrelid and r.relnamespace = 'pg_catalog'::regnamespace \
+         join pg_attribute a on a.attrelid = i.indexrelid and a.atttypid = 'name'::regtype \
+         or a.attrelid = r.oid and a.attnum = any (i.indkey) and a.atttypid = 'name'::regtype",
+    );
+    let indexes: Vec<&str> = by_name.lines().filter(|l| l.ends_with("_index")).collect();
+    for known in ["pg_class_relname_nsp_index", "pg_authid_rolname_index", "pg_am_name_index"] {
+        assert!(indexes.contains(&known), "{known}: {by_name}");
+    }
+    let used = "select f(a), 'x'::s.e, 'r'::regrole, 's'::regnamespace, count(*) from s.t \
+                where a operator(pg_catalog.=) 7 group by a";
+    let look = |c: &mut Client, after: &str| {
+        c.send("set search_path = s");
+        let found = c.send(used);
+        assert!(found.contains("\n8|x|r|s|1\n"), "{after}: {found}");
+    };
+    for index in &indexes {
+        assert_eq!(c.send(&format!("reindex index {index}")), "[REINDEX]\n", "{index}");
+        look(&mut c.another(), index);
+    }
+    for table in ["pg_class", "pg_index", "pg_operator", "pg_database"] {
+        assert_eq!(c.send(&format!("reindex table {table}")), "[REINDEX]\n", "{table}");
+    }
+    look(&mut c, "the same session");
+    look(&mut c.another(), "another session");
+    look(&mut c.elsewhere(), "a node that starts");
+}
+
+/// The counts are those of a server of the reference.
+#[test]
+fn a_table_emptied_at_commit_is_known_as_it_was_counted() {
+    let mut c = Client::new();
+    c.send("create temp table a (x int) on commit delete rows");
+    c.send("create temp table b (x int) on commit delete rows; create index on b (x)");
+    c.send("create temp table never (x int) on commit delete rows; create index on never (x)");
+    c.send("begin; insert into a select generate_series(1, 5)");
+    c.send("insert into b select generate_series(1, 5); analyze a; analyze b; commit");
+    let counted = c.send(
+        "select relname, reltuples from pg_class \
+         where oid in ('a'::regclass, 'b'::regclass, 'b_x_idx'::regclass, 'never'::regclass) \
+         order by relname",
+    );
+    let wanted = "relname|reltuples\na|5\nb|0\nb_x_idx|0\nnever|-1\n[SELECT 4]\n";
+    assert_eq!(counted, wanted);
+    assert_eq!(c.send("select count(*) from b"), "count\n0\n[SELECT 1]\n");
+}
+
 /// The commands and the errors are those of `tid` of the reference.
 #[test]
 fn a_table_without_rows_has_no_places() {
@@ -797,4 +853,44 @@ fn a_temporary_table_is_not_measured_by_its_memory() {
     };
     let (own, shared) = (size("temp"), size(""));
     assert!(own.abs_diff(shared) * 10 <= shared, "{own} and {shared}");
+}
+
+const SIZES: &str = "select relname, relpages > 0 as p, reltuples from pg_class where relname like 'tt%' order by 1";
+
+fn sizes(c: &mut Client) -> String {
+    let answer = c.send(SIZES);
+    answer.strip_prefix("relname|p|reltuples\n").unwrap_or(&answer).to_owned()
+}
+
+/// `TRUNCATE` counts the indexes of a table of the transaction again, and forgets the size of one that was there before it.
+#[test]
+fn what_is_known_of_the_size_of_an_emptied_table() {
+    let mut c = Client::new();
+    let fill = "insert into tt select g, g from generate_series(1, 100) g";
+    let full = "tt|t|100\ntt_b|t|100\ntt_pkey|t|100\n[SELECT 3]\n";
+    c.send("begin; create table tt (a int primary key, b int); create index tt_b on tt (b)");
+    c.send(&format!("{fill}; analyze tt"));
+    assert_eq!(sizes(&mut c), full);
+    c.send("truncate tt");
+    let counted = "tt|f|0\ntt_b|f|0\ntt_pkey|f|0\n[SELECT 3]\n";
+    assert_eq!(sizes(&mut c), counted);
+    c.send(&format!("{fill}; analyze tt; savepoint s; truncate tt"));
+    let forgotten = "tt|f|-1\ntt_b|f|-1\ntt_pkey|f|-1\n[SELECT 3]\n";
+    assert_eq!(sizes(&mut c), forgotten);
+    c.send("rollback to s");
+    assert_eq!(sizes(&mut c), full);
+    c.send("release s; truncate tt");
+    assert_eq!(sizes(&mut c), counted);
+    c.send(&format!("{fill}; analyze tt; commit; truncate tt"));
+    assert_eq!(sizes(&mut c), forgotten);
+}
+
+/// A table without indexes that is new in the transaction keeps what was known of it.
+#[test]
+fn a_new_table_without_indexes_keeps_its_count_when_it_is_emptied() {
+    let mut c = Client::new();
+    c.send(
+        "begin; create table tt (a int); insert into tt values (1), (2); analyze tt; truncate tt",
+    );
+    assert_eq!(sizes(&mut c), "tt|t|2\n[SELECT 1]\n");
 }

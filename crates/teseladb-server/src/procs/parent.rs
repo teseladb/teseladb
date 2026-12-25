@@ -231,7 +231,6 @@ impl NodeProc {
         let parsed = (|| {
             Some(Ports {
                 peer: field("peer")?.parse().ok()?,
-                clients: parse_addrs(field("clients")?).ok()?,
                 admin: parse_addrs(field("admin")?).ok()?.first().copied(),
                 http: parse_addrs(field("http")?).ok()?,
                 rel: parse_addrs(field("rel")?).ok()?,
@@ -266,12 +265,6 @@ impl NodeProc {
     #[must_use]
     pub fn peer_addr(&self) -> SocketAddr {
         self.ports.peer
-    }
-
-    /// Clients' addresses.
-    #[must_use]
-    pub fn client_addrs(&self) -> &[SocketAddr] {
-        &self.ports.clients
     }
 
     /// Administration port.
@@ -316,18 +309,21 @@ impl NodeProc {
     ///
     /// If the process does not answer within `wait` and a margin.
     pub fn ask(&self, request: &str, wait: Duration) -> String {
+        self.try_ask(request, wait).unwrap_or_else(|e| {
+            panic!("node process {}: no answer to `{request}`: {e}", self.pid())
+        })
+    }
+
+    /// As [`NodeProc::ask`], with an error when the process does not answer.
+    fn try_ask(&self, request: &str, wait: Duration) -> io::Result<String> {
         let lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
         let mut stdin = self.stdin.lock().unwrap_or_else(PoisonError::into_inner);
         let sent = match stdin.as_mut() {
             Some(s) => writeln!(s, "{request}").and_then(|()| s.flush()),
             None => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
         };
-        if let Err(e) = sent {
-            panic!("node process {} takes no `{request}`: {e}", self.pid());
-        }
-        lines.recv_timeout(wait + ANSWER_MARGIN).unwrap_or_else(|e| {
-            panic!("node process {}: no answer to `{request}`: {e}", self.pid())
-        })
+        sent?;
+        lines.recv_timeout(wait + ANSWER_MARGIN).map_err(io::Error::other)
     }
 
     /// Whether the node serves within `timeout`: its `/healthz` answers 200 (its `ready` request
@@ -356,15 +352,26 @@ impl NodeProc {
         }
     }
 
-    /// Whether the node's SQL runs statements within `timeout` ([`Node::wait_sql_ready`]): right after a node starts
-    /// or joins, the `sql` command answers `CommandNotSupported` until every node recorded its versions (025 FR-056).
-    /// A zero `timeout` gives `false` without asking.
+    /// Whether the node's port of SQL takes sessions within `timeout` ([`Node::wait_sql_ready`]): until the databases are
+    /// made, or this node knows it, a session gets 57P03.
+    /// A zero `timeout` gives `false` without asking, and so does a process that ended.
     ///
     /// [`Node::wait_sql_ready`]: crate::node::Node::wait_sql_ready
     #[must_use]
     pub fn wait_sql_ready(&self, timeout: Duration) -> bool {
         !timeout.is_zero()
-            && self.ask(&format!("{} {}", super::SQL_READY, timeout.as_millis()), timeout) == "ok 1"
+            && self
+                .try_ask(&format!("{} {}", super::SQL_READY, timeout.as_millis()), timeout)
+                .is_ok_and(|answer| answer == "ok 1")
+    }
+
+    /// What the node's port of SQL waits for before it takes sessions ([`Node::rel_waits_for`]).
+    ///
+    /// [`Node::rel_waits_for`]: crate::node::Node::rel_waits_for
+    #[must_use]
+    pub fn rel_waits_for(&self) -> Option<String> {
+        let answer = self.ask("rel-waits-for", ASK);
+        answer.strip_prefix("ok ").filter(|cause| !cause.is_empty()).map(str::to_owned)
     }
 
     /// How many times a SQL session of the node stopped waiting for others because the node heard that one of them ended

@@ -9,50 +9,49 @@ mod common;
 #[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
+#[cfg(target_os = "linux")]
+#[path = "common/ranges.rs"]
+mod ranges;
+#[cfg(target_os = "linux")]
+#[path = "common/rel_client.rs"]
+mod rel_client;
 
 #[cfg(target_os = "linux")]
 mod cases {
-    use std::net::SocketAddr;
+    use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    use teseladb_bson::{Document, Value};
+    use teseladb_lsm::LsmConfig;
     use teseladb_server::admin_http::{Method, request};
     use teseladb_server::node::NodeConfig;
     use teseladb_server::procs::{NodeArgs, NodeProc, start_self};
     use teseladb_types::NodeId;
 
-    use super::common::{Client, READY, config, ok};
+    use super::common::{READY, config, local};
+    use super::ranges::{self, admin};
+    use super::rel_client::Client;
 
-    const DB: &str = "removed";
-    const COLL: &str = "c";
-    /// Documents of [`TEXT`] bytes each: about 6 MiB, which the store holds compressed in about 4.5 MiB.
-    const DOCS: i32 = 3000;
+    /// Rows of [`TEXT`] bytes each: about 6 MiB, which the store holds compressed in about 4.5 MiB.
+    const ROWS: usize = 3000;
     const TEXT: usize = 2000;
-    /// What a node's store holds once it holds the collection, and the most it may hold once it lets go of it.
+    /// Far less than the rows, so that nearly all of them go to files.
+    const MEMTABLE: u64 = 256 << 10;
+    /// What a node's store holds once it holds the table, and the most it may hold once it lets go of it.
     const HELD_BYTES: u64 = 3 << 20;
     const LEFT_BYTES: u64 = 1 << 20;
     /// How long a drain and the removal that follows it may take.
     const MOVE: Duration = Duration::from_secs(120);
-    /// The code of a node that authorizes nothing until its copy of the users and roles catches up.
-    const NOT_PRIMARY_OR_SECONDARY: i32 = 13436;
+    const MOVED: &str = "the ranges to leave the drained node";
 
     /// A node on files in the directory it is given, with an administration port.
     pub fn recipe(a: &NodeArgs) -> NodeConfig {
         NodeConfig {
             data_dir: a.dir.clone(),
-            admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            admin_listen: Some(local()),
+            lsm: LsmConfig { memtable_bytes: MEMTABLE, ..LsmConfig::default() },
             ..config(a.join.clone())
         }
-    }
-
-    /// Runs `teseladb admin --node <at> <args>`: exit code, standard output and error.
-    fn admin(at: &str, args: &[&str]) -> (i32, String, String) {
-        let argv: Vec<String> =
-            ["admin", "--node", at].iter().chain(args).map(|s| (*s).to_owned()).collect();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = teseladb_server::run(&argv, &mut out, &mut err, &|| true);
-        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
 
     fn admin_at(n: &NodeProc) -> String {
@@ -73,9 +72,9 @@ mod cases {
     }
 
     /// Text of `len` characters that a compression does not shrink much.
-    fn text(seed: i32, len: usize) -> String {
+    fn text(seed: usize, len: usize) -> String {
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut x = u64::from(seed.unsigned_abs()).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut x = u64::try_from(seed).unwrap().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         (0..len)
             .map(|_| {
                 x ^= x << 13;
@@ -87,42 +86,19 @@ mod cases {
     }
 
     fn insert(c: &mut Client) {
-        for first in (0..DOCS).step_by(250) {
-            let docs = (first..first + 250)
-                .map(|i| Value::Document(Document::new().with("_id", i).with("t", text(i, TEXT))))
-                .collect();
-            let r = c.run(
-                DB,
-                Document::new().with("insert", COLL).with("documents", Value::Array(docs)),
-            );
-            assert_eq!(r.get("n"), Some(&Value::Int32(250)), "{r:?}");
+        c.run("create table t (a int primary key, b text)");
+        for first in (0..ROWS).step_by(250) {
+            let row = |i: usize| format!("({i}, '{}')", text(i, TEXT));
+            let rows: Vec<String> = (first..first + 250).map(row).collect();
+            c.run(&format!("insert into t values {}", rows.join(", ")));
         }
     }
 
-    /// The documents the collection counts through node `n`.
-    fn count(n: &NodeProc) -> Result<i64, String> {
-        let r = Client::new(n).run(DB, Document::new().with("count", COLL));
-        match r.get("n") {
-            Some(Value::Int32(k)) => Ok(i64::from(*k)),
-            Some(Value::Int64(k)) => Ok(*k),
-            _ => Err(format!("{r:?}")),
-        }
-    }
-
-    /// `compact` on node `n`: its memtables flushed and its files compacted (007 FR-018).
-    fn compact(n: &NodeProc) {
-        let r = Client::new(n).run(DB, Document::new().with("compact", COLL).with("force", true));
-        assert!(ok(&r), "{r:?}");
-    }
-
-    /// `compact` on node `n` if it authorizes commands. A node removed from the cluster while it was down holds no
-    /// authorization lease (013 FR-012): its copy of Group 0 stopped before the drain and no longer catches up, so it
-    /// refuses every command, `compact` too, with `NotPrimaryOrSecondary` (007 FR-001); its replica's files then go
-    /// without one, as a drained node's do.
-    fn compact_if_authorized(n: &NodeProc) {
-        let r = Client::new(n).run(DB, Document::new().with("compact", COLL).with("force", true));
-        let refused = r.get("code") == Some(&Value::Int32(NOT_PRIMARY_OR_SECONDARY));
-        assert!(ok(&r) || refused, "{r:?}");
+    /// The table read through node `n` has all its rows.
+    fn full(n: &NodeProc) -> Result<(), String> {
+        let rows = Client::of(n).attempt("select count(*), sum(length(b)) from t")?;
+        let all = [[ROWS.to_string(), (ROWS * TEXT).to_string()]];
+        if rows == all { Ok(()) } else { Err(format!("{rows:?}")) }
     }
 
     /// The bytes of the files of every core's store under `dir`.
@@ -145,13 +121,9 @@ mod cases {
             .sum()
     }
 
-    /// The replicas of data ranges node `n` runs on its cores, as its administration port lists them.
+    /// The replicas node `n` runs on its cores, as its administration port lists them.
     fn replicas_on(n: &NodeProc) -> Result<usize, String> {
-        let (code, out, err) = admin(&admin_at(n), &["--format", "json", "ranges"]);
-        if code != 0 {
-            return Err(err);
-        }
-        Ok(out.matches("\"awaitingSnapshot\"").count())
+        Ok(ranges::all(&admin_at(n))?.iter().map(|r| r.replicas_here).sum())
     }
 
     /// The ranges node `n` reports in its metrics.
@@ -169,9 +141,8 @@ mod cases {
             .collect())
     }
 
-    /// Node `n`, on `dir`, holds no replica of a data range: no group, no metric and almost nothing
-    /// in its store, after a compaction when it `serves_clients`.
-    fn holds_nothing(n: &NodeProc, dir: &Path, after: &str, serves_clients: bool) {
+    /// Node `n`, on `dir`, holds no replica: no group, no metric and almost nothing in its store.
+    fn holds_nothing(n: &NodeProc, dir: &Path, after: &str) {
         wait(&format!("no replica on the node after {after}"), || {
             let here = replicas_on(n)?;
             let metrics = ranges_in_metrics(n)?;
@@ -180,28 +151,24 @@ mod cases {
                 .ok_or_else(|| format!("{here} replicas, metrics {metrics:?}"))
         });
         wait(&format!("the store emptied after {after}"), || {
-            // A drained node closed its clients' port (FR-015): its files go without a `compact`.
-            if serves_clients {
-                compact_if_authorized(n);
-            }
             let bytes = store_bytes(dir);
             (bytes < LEFT_BYTES).then_some(()).ok_or_else(|| format!("{bytes} bytes in the store"))
         });
     }
 
-    /// Waits until Group 0's data range has `kept` among its replicas, not `gone`, and settled.
-    fn moved(n1: &NodeProc, kept: &[&NodeProc], gone: NodeId) {
-        let kept: Vec<_> = kept.iter().map(|n| n.node_id()).collect();
-        wait("the range to leave the drained node", || {
-            let d = n1.view(READY).and_then(|v| v.data_range).ok_or("no view")?;
-            let nodes = d.nodes();
-            let done =
-                kept.iter().all(|n| nodes.contains(n)) && !nodes.contains(&gone) && !d.settling;
-            done.then_some(()).ok_or_else(|| format!("{d:?}"))
+    /// Waits until the voters of every range are these nodes, as `n1` has them.
+    fn placed(what: &str, n1: &NodeProc, on: &[NodeId]) {
+        let on: BTreeSet<u64> = on.iter().map(|n| n.0).collect();
+        wait(what, || {
+            let all = ranges::all(&admin_at(n1))?;
+            let there = |r: &ranges::Range| r.voters.iter().copied().collect::<BTreeSet<_>>() == on;
+            // The first range and that of SQL.
+            let done = all.len() > 1 && all.iter().all(there);
+            done.then_some(()).ok_or_else(|| format!("{all:?}"))
         });
     }
 
-    /// Three nodes holding the collection, each with its data on disk, and a fourth with nothing yet.
+    /// Three nodes holding the table, each with its data on disk, and a fourth with nothing yet.
     fn cluster(root: &Path) -> (Vec<PathBuf>, Vec<NodeProc>, Vec<String>) {
         let _ = std::fs::remove_dir_all(root);
         let dirs: Vec<PathBuf> = (1..=4).map(|i| root.join(format!("n{i}"))).collect();
@@ -215,18 +182,13 @@ mod cases {
         let n3 = start_self("node", &seed, Some(&dirs[2]), &[]);
         assert!(n2.wait_ready(READY) && n3.wait_ready(READY));
         let three = [n1.node_id(), n2.node_id(), n3.node_id()];
-        wait("three replicas", || {
-            let d = n1.view(READY).and_then(|v| v.data_range).ok_or("no view")?;
-            (d.nodes() == three && !d.settling).then_some(()).ok_or_else(|| format!("{d:?}"))
+        placed("three replicas", &n1, &three);
+        insert(&mut Client::of(&n1));
+        wait("the table on node 3", || full(&n3));
+        wait("the rows in the store of node 3", || {
+            let held = store_bytes(&dirs[2]);
+            (held >= HELD_BYTES).then_some(()).ok_or_else(|| format!("{held} bytes"))
         });
-        insert(&mut Client::new(&n1));
-        wait("the documents on node 3", || match count(&n3)? {
-            k if k == i64::from(DOCS) => Ok(()),
-            k => Err(format!("{k} documents")),
-        });
-        compact(&n3);
-        let held = store_bytes(&dirs[2]);
-        assert!(held >= HELD_BYTES, "node 3 holds the collection: {held} bytes in its store");
         let n4 = start_self("node", &seed, Some(&dirs[3]), &[]);
         assert!(n4.wait_ready(READY));
         (dirs, vec![n1, n2, n3, n4], seed)
@@ -234,10 +196,7 @@ mod cases {
 
     fn serves(nodes: &[&NodeProc]) {
         for n in nodes {
-            wait("the collection served", || match count(n)? {
-                k if k == i64::from(DOCS) => Ok(()),
-                k => Err(format!("{k} documents")),
-            });
+            wait("the table served", || full(n));
         }
     }
 
@@ -255,14 +214,14 @@ mod cases {
         let [n1, n2, n3, n4]: [NodeProc; 4] = nodes.try_into().ok().unwrap();
         let (code, _, err) = admin(&admin_at(&n1), &["node", "drain", &n3.node_id().0.to_string()]);
         assert_eq!(code, 0, "{err}");
-        moved(&n1, &[&n2, &n4], n3.node_id());
-        holds_nothing(&n3, &dirs[2], "the drain", false);
+        placed(MOVED, &n1, &[n1.node_id(), n2.node_id(), n4.node_id()]);
+        holds_nothing(&n3, &dirs[2], "the drain");
         serves(&[&n1, &n2, &n4]);
 
         // A restart brings back nothing.
         assert!(n3.stop().success());
         let n3 = start_self("node", &seed, Some(&dirs[2]), &[]);
-        holds_nothing(&n3, &dirs[2], "a restart", false);
+        holds_nothing(&n3, &dirs[2], "a restart");
         serves(&[&n1, &n2, &n4]);
         stop_all(vec![n1, n2, n3, n4], &root);
     }
@@ -276,11 +235,9 @@ mod cases {
         assert!(n3.stop().success());
         let (code, _, err) = admin(&admin_at(&n1), &["node", "drain", &gone.0.to_string()]);
         assert_eq!(code, 0, "{err}");
-        moved(&n1, &[&n2, &n4], gone);
+        placed(MOVED, &n1, &[n1.node_id(), n2.node_id(), n4.node_id()]);
         let n3 = start_self("node", &seed, Some(&dirs[2]), &[]);
-        // Its copy of Group 0 stopped before the drain: it still names the node, whose clients'
-        // port stays open, though without an authorization lease it refuses the commands.
-        holds_nothing(&n3, &dirs[2], "its start", true);
+        holds_nothing(&n3, &dirs[2], "its start");
         serves(&[&n1, &n2, &n4]);
         stop_all(vec![n1, n2, n3, n4], &root);
     }

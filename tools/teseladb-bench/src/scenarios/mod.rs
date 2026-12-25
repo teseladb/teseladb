@@ -1,50 +1,28 @@
-//! Scenarios (contract `bench-cli.md` of 002): 001 registers `raftlog`, its `raftlog-recover`
-//! variant and the copied `deflate`; 003 adds `bson` and `keys`; 004 adds `lsm` and `lsm-compression`; 005 adds `write`, `read` and
-//! `failover`; 006 adds `wire` and `crud`; 007 adds `follower-read`, `group0-limits`, `split`, `add-node`, `rebalance` and `noisy-tenant`; 008 adds `txn`, `txn-readers` and `contention`; 013 adds
-//! `tls-handshake` and `scram`; 010 adds `aggregate`, `sort` and `group-large`; 015 adds
-//! `timeseries`; 014 adds `changestream-lag`; 016 adds `js`; 017 adds `fle-query`; 012 adds
-//! `cores-curve` and `disk-usage`; 019 adds `rest`; 009 adds `prefetch`; 025 adds `sql`, `sql-kernels` and `spill`; 026 adds `embed`, `vector-sql` and `infer-kernels`; every specification
-//! adds its own.
+//! Scenarios (contract `bench-cli.md` of 002). In this process, over the pieces of a node: `raftlog`, its
+//! `raftlog-recover` and `deflate` of 001; `lsm`, `lsm-sustained` and `lsm-compression` of 004; `write`, `read` and
+//! `failover` of 005; `follower-read` and `group0-limits` of 007; `sql-kernels` of 025 and `infer-kernels` of 026. Over
+//! the port of SQL: `reference` and YCSB of 002, `crud` of 006, the transactions of 008, the queries of 010, `cores-curve`
+//! of 012, `sql`, `sql-first` and `vector-sql`.
 
-pub mod bson;
-pub mod changestream;
-pub mod cluster;
 pub mod cores_curve;
 pub mod crud;
 pub mod deflate;
-pub mod disk_usage;
-pub mod embed;
 pub mod failover;
-pub mod fle;
 pub mod follower_read;
 pub mod group0_limits;
-pub mod index;
 pub mod infer_kernels;
-pub mod ingest;
-pub mod js;
-pub mod keys;
 pub mod lsm;
 pub mod lsm_compression;
-pub mod noisy_tenant;
 pub mod on_engine;
-pub mod open;
-pub mod prefetch;
-pub mod profiles;
 pub mod query;
 pub mod raftlog;
 pub mod read;
 pub mod reference;
-pub mod reshard;
-pub mod rest;
-pub mod search;
-pub mod security;
-pub mod spill;
 pub mod sql;
 pub mod sql_kernels;
-pub mod timeseries;
+pub mod tables;
 pub mod txn;
 pub mod vector;
-pub mod wire;
 pub mod write;
 pub mod ycsb;
 pub mod ycsb_gen;
@@ -164,10 +142,6 @@ pub fn run(args: &Args) -> Result<Report, String> {
         "raftlog" => raftlog::run(args),
         "raftlog-recover" => raftlog::recover_existing(args),
         "deflate" => deflate::run(args),
-        "bson" => bson::run(args),
-        "js" => js::run(args),
-        "keys" => keys::run(args),
-        "prefetch" => prefetch::run(args),
         "lsm" => lsm::run(args),
         "lsm-sustained" => lsm::sustained(args),
         "lsm-compression" => lsm_compression::run_with(args, lsm_compression::MEASUREMENT),
@@ -176,56 +150,25 @@ pub fn run(args: &Args) -> Result<Report, String> {
         "failover" => failover::run(args),
         "follower-read" => follower_read::run(args),
         "group0-limits" => group0_limits::run(args),
-        "noisy-tenant" => noisy_tenant::run(args),
-        "split" => cluster::split(args),
-        "add-node" => cluster::add_node(args),
-        "rebalance" => cluster::rebalance(args),
+        "sql-kernels" => sql_kernels::run(args),
+        "infer-kernels" => infer_kernels::run(args),
         "reference" => reference::run(args),
-        "wire" => wire::run(args),
         "crud" => crud::run(args),
-        "rest" => rest::run(args),
         "sql" => sql::run(args),
         "sql-first" => sql::run_first(args),
-        "vector-sql" => sql::run_vector(args),
-        "sql-kernels" => sql_kernels::run(args),
-        "index-write" => index::run_write(args),
-        "index-read" => index::run_read(args),
-        "index-build-load" => index::run_build_load(args),
+        "vector-sql" => vector::run(args),
         "aggregate" => query::run_aggregate(args),
         "sort" => query::run_sort(args),
         "group-large" => query::run_group_large(args),
-        "spill" => spill::run(args),
-        "ingest" => ingest::run(args),
-        "open-read" => open::read(args),
-        "open-insert" => open::insert(args),
-        "profile-a" => profiles::a(args),
-        "profile-b" => profiles::b(args),
-        "profile-c" => profiles::c(args),
-        "profile-d" => profiles::d(args),
-        "profile-e" => profiles::e(args),
-        "fle-query" => fle::run(args),
         "txn" => txn::run(args),
         "txn-readers" => txn::readers_run(args),
         "contention" => txn::contention(args),
-        "tls-handshake" => security::tls_handshake(args),
-        "scram" => security::scram(args),
-        "timeseries" => timeseries::run(args),
-        "changestream-lag" => changestream::run(args),
-        "reshard" => reshard::run(args),
-        "vector-search" | "vector" => vector::run(args),
-        "embed" => embed::run(args),
-        "infer-kernels" => infer_kernels::run(args),
-        "search-term" | "search-multi" | "search-phrase" | "search-fuzzy" | "search-visibility" => {
-            search::run(args)
-        }
         "cores-curve" => cores_curve::run(args),
-        "disk-usage" => disk_usage::run(args),
         s if s.len() == 6 && s.starts_with("ycsb-") => {
             ycsb::run(args, s.chars().last().unwrap_or('?'))
         }
         other => Err(format!(
-            "unknown scenario: {other} (available: raftlog, raftlog-recover, deflate, bson, js, keys, lsm, lsm-sustained, lsm-compression, \
-             write, read, failover, follower-read, group0-limits, noisy-tenant, split, add-node, rebalance, reference, wire, crud, rest, index-write, index-read, index-build-load, aggregate, sort, group-large, spill, fle-query, txn, txn-readers, contention, tls-handshake, scram, timeseries, changestream-lag, reshard, search-term, search-multi, search-phrase, search-fuzzy, search-visibility, vector-search (vector), vector-sql, embed, infer-kernels, cores-curve, disk-usage, ycsb-a … ycsb-f)"
+            "unknown scenario: {other} (available: raftlog, raftlog-recover, deflate, lsm, lsm-sustained, lsm-compression, write, read, failover, follower-read, group0-limits, sql-kernels, infer-kernels, reference, crud, sql, sql-first, vector-sql, aggregate, sort, group-large, txn, txn-readers, contention, cores-curve, ycsb-a … ycsb-f)"
         )),
     }
 }

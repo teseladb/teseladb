@@ -230,6 +230,7 @@ pub(crate) fn http(status: &str, fields: &str, body: &str) -> Vec<u8> {
 fn target(port: u16, timeout: Duration) -> Target {
     Target {
         provider: "0/p".into(),
+        name: "p".into(),
         endpoint: Endpoint { host: "localhost".into(), port, base_path: "/api".into() },
         timeout,
         max_connections: 4,
@@ -401,12 +402,19 @@ fn a_job_runs_to_its_end_with_a_retry_and_the_key_opened_for_each_request() {
             count.fetch_add(1, Ordering::SeqCst);
             Ok(KEY.to_vec())
         };
-        embed(out, target(port, Duration::from_secs(5)), open, job)
+        let target = Target { name: "retried".into(), ..target(port, Duration::from_secs(5)) };
+        embed(out, target, open, job)
     })
     .unwrap();
     let want = vec![TextResult::Vector(vec![1.0, 2.0]), TextResult::Vector(vec![3.0, 4.0])];
     assert_eq!(outcome, Outcome::Embedded { results: want, tokens: 5 });
     assert_eq!(opened.load(Ordering::SeqCst), 2, "one opening per request");
+    // 026 FR-102: the requests, their errors and the one sent again, each under the code of its answer.
+    let counts = |code: &str| {
+        let c = crate::embed_metrics::provider_counts_of("retried", code);
+        (c.requests, c.errors, c.retries, c.buckets.iter().sum::<u64>())
+    };
+    assert_eq!((counts("503"), counts("200")), ((1, 1, 1, 1), (1, 0, 0, 1)));
     assert_eq!(fake.connections.load(Ordering::SeqCst), 2);
 }
 
@@ -420,11 +428,14 @@ fn a_job_whose_address_is_refused_fails_the_index() {
     let outcome = crate::outbound::call(move || {
         let out = ProviderOutbound::with_trust(trust, Vec::new());
         let job = Job::new(client_config(), Mode::Query, vec!["q".into()], None);
-        embed(out, target(port, Duration::from_secs(5)), |_| Ok(KEY.to_vec()), job)
+        let target = Target { name: "refused".into(), ..target(port, Duration::from_secs(5)) };
+        embed(out, target, |_| Ok(KEY.to_vec()), job)
     })
     .unwrap();
     assert!(matches!(outcome, Outcome::Failed(IndexError::NotSent(_))), "{outcome:?}");
     assert_eq!(fake.connections.load(Ordering::SeqCst), 0);
+    let counted = crate::embed_metrics::provider_counts_of("refused", "address");
+    assert_eq!((counted.requests, counted.errors, counted.retries), (1, 1, 0));
 }
 
 #[test]

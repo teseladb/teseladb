@@ -17,10 +17,9 @@ use teseladb_auth::ldap_ber::{self, tag};
 use teseladb_auth::roles::ADMIN_DB;
 use teseladb_auth::users::RoleName;
 use teseladb_server::cli::Password;
-use teseladb_server::ldap_client::{LdapOpts, LdapServer, SharedLdap};
+use teseladb_server::ldap_client::{LdapLogin, LdapOpts, LdapServer, SharedLdap};
 use teseladb_server::outbound::{self, test_engine};
 use teseladb_tls::{CertifiedKey, ServerConfig, Trust};
-use teseladb_wire::commands::LdapLogin;
 use teseladb_x509::ext::GeneralName;
 
 const NONE: &str = "none";

@@ -32,7 +32,7 @@ use crate::budget::Budget;
 use crate::cut::{rows_bytes, rows_within};
 use crate::error;
 use crate::error::Invariant;
-use crate::operator::{Batch, InputId, Inputs, Operator, SpillFile, StatementEnv, Step};
+use crate::operator::{Batch, InputId, Inputs, Operator, SpillFile, StatementEnv, Step, Took};
 use crate::physical_expr::PhysicalExpr;
 use crate::spill::{SpillCodec, SpillWriter};
 
@@ -344,6 +344,8 @@ pub struct HashJoin {
     /// The probe rows kept that are joined now, a partition after another: each batch, its partition and the row it
     /// goes on from.
     to_probe: VecDeque<(RecordBatch, usize, usize)>,
+    /// Where it says what it took, for whoever asked.
+    told: Option<Rc<Took>>,
     /// Whether the join may go through a direct table when its build side allows one (module `direct`).
     direct_allowed: bool,
     /// The build side kept together, as it comes, while the join may go through a direct table.
@@ -448,6 +450,7 @@ impl HashJoin {
             deferred: Vec::new(),
             deferred_bytes: 0,
             to_probe: VecDeque::new(),
+            told: None,
             direct_allowed: true,
             together: None,
             direct: None,
@@ -488,6 +491,13 @@ impl HashJoin {
     #[cfg(test)]
     fn through_tables(mut self) -> Self {
         self.direct_allowed = false;
+        self
+    }
+
+    /// The same join, which leaves in `told` the most bytes it held between two steps, among how many partitions the rows
+    /// of its build side were and how many of them went to disk.
+    pub fn with_took(mut self, told: Rc<Took>) -> Self {
+        self.told = Some(told);
         self
     }
 
@@ -975,6 +985,12 @@ impl Operator for HashJoin {
     fn step(&mut self, budget: &mut Budget, input: &mut Inputs, env: &StatementEnv) -> Step {
         let step = self.step_inner(budget, input, env).unwrap_or_else(Step::Failed);
         self.hold_outside(env);
+        if let Some(told) = &self.told {
+            told.held(self.buffers.memory_usage() + self.outside_bytes());
+            let used = |part: &&Part| part.build_file.is_some() || !part.batches.is_empty();
+            let parts = self.parts.iter().filter(used).count();
+            told.parts.set(told.parts.get().max(parts));
+        }
         step
     }
 

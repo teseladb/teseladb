@@ -50,18 +50,12 @@ fn start_args<'a>(data: &'a Path, extra: &[&'a str]) -> Vec<&'a str> {
         "1",
         "--peer-listen",
         "127.0.0.1:0",
-        "--port",
-        "0",
         "--admin-listen",
         "127.0.0.1:0",
-        // Several nodes on one machine: none opens the HTTP port of 019 nor the SQL ports of 025.
+        // Several nodes on one machine: none opens the HTTP port of 019 nor the port of SQL.
         "--http-port",
         "0",
         "--sql-port",
-        "0",
-        "--bi-port",
-        "0",
-        "--flight-port",
         "0",
     ];
     a.extend(["--dbpath", data.to_str().unwrap()]);
@@ -193,8 +187,8 @@ fn start_with_only_a_configuration_file() {
     let d = Dir::new("config");
     let conf = d.0.join("teseladb.yaml");
     let yaml = format!(
-        "storage:\n  dbPath: {}\nnet:\n  port: 0\nteseladb:\n  insecure: true\n  cores: 1\n  \
-         peerListen: 127.0.0.1:0\n  adminListen: 127.0.0.1:0\n  http:\n    port: 0\n",
+        "storage:\n  dbPath: {}\nteseladb:\n  insecure: true\n  cores: 1\n  \
+         peerListen: 127.0.0.1:0\n  adminListen: 127.0.0.1:0\n  http:\n    port: 0\n  sql:\n    port: 0\n",
         d.0.join("data").display()
     );
     fs::write(&conf, yaml).unwrap();

@@ -99,7 +99,11 @@ impl Client {
 
     /// Takes away of a key what a prepared transaction wrote in attempts that do not commit: whether there was something.
     /// One that said nothing for too long is undone first, if its record still allows it.
-    pub(super) fn without_attempts(&mut self, key: &[u8], r: TxnRecord) -> SqlResult<bool> {
+    pub(super) fn without_attempts(
+        &mut self,
+        (key, batch): (&[u8], &[Vec<u8>]),
+        r: TxnRecord,
+    ) -> SqlResult<bool> {
         if r.sql.as_ref().is_none_or(|s| s.attempt.is_none()) {
             return Ok(false);
         }
@@ -121,7 +125,7 @@ impl Client {
             wrote.map(|(order, _)| *order).chain(locked).any(|o| is_undone(&sql.undone, o))
         });
         if left {
-            self.release_keys(r.txn, &RowEnd::Undone(sql.undone.clone()), &[key.to_vec()])?;
+            self.release_keys(r.txn, &RowEnd::Undone(sql.undone.clone()), batch)?;
         }
         Ok(left)
     }

@@ -79,7 +79,7 @@ pub use core_loop::{
 pub use disk_port::{CoreDisk, DiskWaker};
 #[cfg(target_os = "linux")]
 pub use node_engine::{CoreConfig, CoreHandle, EngineLease, EnginePost, NodeEngine, lease_engine};
-pub use options::{DirectIo, EngineConfig, Placement};
+pub use options::{AioShare, DirectIo, EngineConfig, Placement};
 #[cfg(target_os = "linux")]
 pub use stats::EngineProbe;
 

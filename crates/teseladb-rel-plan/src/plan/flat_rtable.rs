@@ -23,8 +23,10 @@ pub fn add_entries(p: &mut Planner<'_>, root: RootId, only_tables: bool) -> SqlR
         };
         p.st.glob.subrtinfos.push(info.into());
     }
-    let parse = &p.st[root].parse;
-    let (rtable, permissions) = (parse.rtable.clone(), parse.rteperminfos.clone());
+    // They go back when they are looked at.
+    let parse = &mut p.st[root].parse;
+    let rtable = std::mem::take(&mut parse.rtable);
+    let permissions = std::mem::take(&mut parse.rteperminfos);
     for node in &rtable {
         let Node::RangeTblEntry(rte) = node else { continue };
         if !only_tables || is_table(rte) {
@@ -49,6 +51,8 @@ pub fn add_entries(p: &mut Planner<'_>, root: RootId, only_tables: bool) -> SqlR
             add_entries(p, subroot, true)?;
         }
     }
+    let parse = &mut p.st[root].parse;
+    (parse.rtable, parse.rteperminfos) = (rtable, permissions);
     Ok(())
 }
 

@@ -172,9 +172,9 @@ fn in_range_function(
         (pg_amproc::AMPROCLEFTTYPE, of.into()),
         (pg_amproc::AMPROCNUM, IN_RANGE.into()),
     ];
-    let rows = s.catalog().scan(s, pg_amproc::ACCESS_METHOD_PROCEDURE_RELATION_ID, &filter)?;
+    let rows = s.catalog().known(s, pg_amproc::ACCESS_METHOD_PROCEDURE_RELATION_ID, &filter)?;
     let (mut matches, mut selected) = (0, (Oid::INVALID, Oid::INVALID));
-    for row in &rows {
+    for row in rows.iter() {
         let form = PgAmproc::of(row)?;
         if !can_coerce_type(s, given, form.amprocrighttype, CoercionContext::CoercionImplicit)? {
             continue;

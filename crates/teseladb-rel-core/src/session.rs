@@ -33,6 +33,11 @@ pub struct Services {
     pub spi: Rc<dyn Spi>,
 }
 
+/// How the client of a session proved who it is, and who that is, as `method:identity`: `SYSTEM_USER`. `None` when it
+/// was not asked. `SET SESSION AUTHORIZATION` does not change it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemUser(pub Option<String>);
+
 /// A connection. To use a service, take a copy of its `Rc`: `s.store().scan(s, …)`.
 pub struct Session {
     /// The configuration variables.

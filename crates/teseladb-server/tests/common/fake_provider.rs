@@ -6,22 +6,26 @@
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 
+use crate::admin::{self, Admin};
 use crate::blocking_tls::TlsStream;
-use crate::common::{Client, READY, batch, config, ok};
+use crate::common::{READY, config};
+use crate::rel_client::Client;
 use teseladb_bson::{Document, Value};
 use teseladb_crypto::at_rest::CipherMode;
 use teseladb_io::engine::disk::DiskPlace;
 use teseladb_names::PROVIDER_API_WITH_RERANK;
+use teseladb_server::admin_providers::PROVIDERS;
 use teseladb_server::archive_keys::{KeyCell, shared_ring};
 use teseladb_server::embed_outbound::Network;
 use teseladb_server::embed_providers::ProviderRings;
 use teseladb_server::node::{Node, NodeConfig};
 use teseladb_tls::{CertifiedKey, ServerConfig, Trust};
-use teseladb_wire::commands::embedding_providers::SET_EMBEDDING_PROVIDER;
 use teseladb_x509::ext::GeneralName;
 
-pub const ADMIN: &str = "admin";
-pub const DB: &str = "shop";
+/// The name of the provider.
+pub const PROVIDER: &str = "remote";
+/// Its rerank model.
+pub const RERANK_MODEL: &str = "rr-test";
 pub const MODEL: &str = "gen-test";
 pub const DIMS: usize = 256;
 /// The provider's `timeoutMillis`: how long a pass of the embedding leader retries a failing provider.
@@ -311,28 +315,10 @@ pub fn start_shaped(shape: impl FnOnce(NodeConfig) -> NodeConfig) -> Node {
         admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
         ..config(Vec::new())
     };
-    if let Some(c) = cfg.client.as_mut() {
-        c.provider_keys = Some(rings);
-    }
+    cfg.service.provider_keys = Some(rings);
     let node = Node::start(shape(cfg), DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
     node
-}
-
-pub fn arr(items: Vec<Document>) -> Value {
-    Value::Array(items.into_iter().map(Value::Document).collect())
-}
-
-/// The `_id`s `$vectorSearch` with `text` gives on index `ae` of `pets`, in order; `None` while the index refuses
-/// the query.
-pub fn search(c: &mut Client, text: &str) -> Option<Vec<i32>> {
-    search_in(c, ("pets", "ae"), text)
-}
-
-/// [`search`] on index `index` of `collection`.
-pub fn search_in(c: &mut Client, target: (&str, &str), text: &str) -> Option<Vec<i32>> {
-    let r = c.run(DB, search_command(target, text, None));
-    ok(&r).then(|| ids_of(&r))
 }
 
 /// The texts the provider embedded in document mode, in the order asked; a failed request embedded nothing.
@@ -341,45 +327,24 @@ pub fn documents_asked(asked: &Asked) -> Vec<String> {
     all.iter().filter(|(mode, _)| mode == "document").flat_map(|(_, t)| t.clone()).collect()
 }
 
-/// Sets the fake provider at `port` with the model of [`MODEL`].
-pub fn set_provider(c: &mut Client, port: u16) {
-    set_provider_reranking(c, port, &[]);
-}
-
-/// [`set_provider`] with the rerank models `rerank`.
-pub fn set_provider_reranking(c: &mut Client, port: u16, rerank: &[&str]) {
+/// The configuration of the fake provider at `port` with its keys, with [`MODEL`] and the rerank models `rerank`.
+pub fn configuration(port: u16, keys: &(String, String), rerank: &[&str]) -> Document {
     let model =
         Document::new().with("name", MODEL).with("dimensions", i32::try_from(DIMS).unwrap());
     let rerank = Value::Array(rerank.iter().map(|m| Value::from(*m)).collect());
-    let set = Document::new()
-        .with(SET_EMBEDDING_PROVIDER, "remote")
+    Document::new()
         .with("api", PROVIDER_API_WITH_RERANK)
         .with("endpoint", format!("https://localhost:{port}/api"))
-        .with("models", arr(vec![model]))
+        .with("models", Value::Array(vec![Value::Document(model)]))
         .with("rerankModels", rerank)
-        .with("indexingKey", test_key(1))
-        .with("queryKey", test_key(2))
-        .with("timeoutMillis", PROVIDER_TIMEOUT_MS);
-    let r = c.run(ADMIN, set);
-    assert!(ok(&r), "{r:?}");
+        .with("indexingKey", keys.0.as_str())
+        .with("queryKey", keys.1.as_str())
+        .with("timeoutMillis", PROVIDER_TIMEOUT_MS)
 }
 
-/// The definition of an index over `body` with the provider's model, its passages cut at `max_tokens`.
-pub fn chunked_definition(max_tokens: i32) -> Document {
-    let field = Document::new()
-        .with("type", "autoEmbed")
-        .with("path", "body")
-        .with("model", MODEL)
-        .with("modality", "text")
-        .with("numDimensions", i32::try_from(DIMS).unwrap())
-        .with(
-            "chunking",
-            Document::new()
-                .with("strategy", "fixed")
-                .with("maxTokens", max_tokens)
-                .with("overlapTokens", 0),
-        );
-    Document::new().with("fields", arr(vec![field]))
+/// Where the administration port has the fake provider.
+pub fn provider_path() -> String {
+    format!("{PROVIDERS}/{PROVIDER}")
 }
 
 /// Writes the lines the node deferred to the standard error when the test fails: an in-process node has no logger
@@ -404,83 +369,30 @@ impl Drop for NodeLog {
     }
 }
 
-/// A node with the fake provider set for its default tenant, a client of it and what the provider was asked.
-pub fn setup() -> (Node, Client, Asked) {
-    let (node, c, asked, _) = setup_controlled();
-    (node, c, asked)
+/// The connections to providers trust the test authority `ca` and may go to this machine.
+pub fn trust(ca: teseladb_x509::Certificate) {
+    let loopback = ["127.0.0.0/8", "::1/128"].iter().filter_map(|n| Network::parse(n)).collect();
+    teseladb_server::embed_provider::trust_for_tests(Trust::anchors(vec![ca]), loopback);
 }
 
-/// [`setup`], with the control of the provider's mode.
-pub fn setup_controlled() -> (Node, Client, Asked, Control) {
-    setup_with(start)
-}
-
-/// [`setup_controlled`] with the node `start_node` starts.
+/// The fake provider with the node `start_node` starts, which knows it: a session of the node with the extension of the
+/// search, what the provider was asked and the control of its mode.
 pub fn setup_with(start_node: impl FnOnce() -> Node) -> (Node, Client, Asked, Control) {
     let (ca, server) = test_pki();
     let control: Control = Arc::new(Mutex::new(Mode::Answer));
     let (port, asked) = controlled_provider(server, control.clone());
-    let loopback = ["127.0.0.0/8", "::1/128"].iter().filter_map(|n| Network::parse(n)).collect();
-    teseladb_server::embed_provider::trust_for_tests(Trust::anchors(vec![ca]), loopback);
+    trust(ca);
     let node = start_node();
-    let mut c = Client::new(&node);
-    set_provider(&mut c, port);
+    let mut c = Client::new(node.rel_addrs()[0]);
+    let keys = (test_key(1), test_key(2));
+    let admin = Admin::of(node.admin_addr());
+    let r = admin.post(&provider_path(), &configuration(port, &keys, &[RERANK_MODEL]));
+    assert!(admin::ok(&r), "{r:?}");
+    c.values("create extension tesela_search");
     (node, c, asked, control)
 }
 
 /// Sets the mode the provider answers in from now on.
 pub fn set_mode(control: &Control, mode: Mode) {
     *control.lock().unwrap() = mode;
-}
-
-/// The aggregate of `$vectorSearch` with `text` on index `index` of `collection`, with `maxTimeMS` when given.
-pub fn search_command(
-    (collection, index): (&str, &str),
-    text: &str,
-    max_time_ms: Option<i32>,
-) -> Document {
-    let stage = Document::new().with(
-        "$vectorSearch",
-        Document::new()
-            .with("index", index)
-            .with("path", "body")
-            .with("query", Document::new().with("text", text))
-            .with("numCandidates", 10)
-            .with("limit", 5),
-    );
-    let cmd = Document::new()
-        .with("aggregate", collection)
-        .with("pipeline", arr(vec![stage]))
-        .with("cursor", Document::new());
-    match max_time_ms {
-        Some(ms) => cmd.with("maxTimeMS", ms),
-        None => cmd,
-    }
-}
-
-/// The `_id`s of the first batch of a reply, in order.
-pub fn ids_of(r: &Document) -> Vec<i32> {
-    batch(r, "firstBatch")
-        .iter()
-        .filter_map(|d| match d {
-            Value::Document(d) => match d.get("_id") {
-                Some(Value::Int32(i)) => Some(*i),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect()
-}
-
-/// Creates search index `name` of `collection` with `definition`.
-pub fn create_index(c: &mut Client, collection: &str, name: &str, definition: Document) {
-    let index = Document::new()
-        .with("name", name)
-        .with("type", "vectorSearch")
-        .with("definition", definition);
-    let r = c.run(
-        DB,
-        Document::new().with("createSearchIndexes", collection).with("indexes", arr(vec![index])),
-    );
-    assert!(ok(&r), "{r:?}");
 }

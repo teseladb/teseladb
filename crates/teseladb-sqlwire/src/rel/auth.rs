@@ -11,7 +11,7 @@ use super::hba::{ClientCert, Method, Peer, Rule};
 use super::message::Body;
 use super::out::AuthRequest;
 use super::password::{
-    PasswordType, parse_secret, password_type, verify_challenge, verify_password,
+    NOBODY, PasswordType, parse_secret, password_type, verify_challenge, verify_password,
 };
 use super::start::Replication;
 use crate::auth::{SaslServer, SaslStep};
@@ -69,6 +69,17 @@ pub struct Known<'a> {
     pub nonce: String,
     /// The key that makes up the salt of a role that is not there.
     pub decoy_key: [u8; 32],
+}
+
+/// What a client that does not speak the protocol gives to prove who it is.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Given {
+    /// Its password.
+    Password(String),
+    /// Its certificate, which is [`Known::certificate`].
+    Certificate,
+    /// A token.
+    Token(String),
 }
 
 /// The authentication of a connection.
@@ -245,6 +256,39 @@ impl Exchange {
             }
         };
         fatal(code, format!("{kind} authentication failed for user \"{}\"", self.user))
+    }
+
+    /// Goes on with all that a client gives at once, which has to be what the method asks for.
+    pub fn given(&mut self, given: &Given) -> SqlResult<Next> {
+        match (given, self.rule.method) {
+            (Given::Password(password), Method::Password | Method::Md5 | Method::Scram) => {
+                let secret = self.secret.as_deref();
+                let good = verify_password(&self.user, secret.unwrap_or(NOBODY), password);
+                if good && secret.is_some() && !password.is_empty() {
+                    return Ok(Next::Accepted(Vec::new()));
+                }
+                Err(self.failed())
+            }
+            (Given::Password(password), Method::Ldap) if !password.is_empty() => {
+                self.state = State::Checking;
+                Ok(Next::CheckDirectory(password.clone()))
+            }
+            (Given::Token(token), Method::OAuth) => {
+                self.state = State::Checking;
+                Ok(Next::CheckToken(token.clone()))
+            }
+            // Its name was looked at with the rule.
+            (Given::Certificate, Method::Cert) => Ok(Next::Accepted(Vec::new())),
+            _ => {
+                let (line, user) = (self.rule.line, &self.user);
+                Err(fatal(
+                    states::INVALID_AUTHORIZATION_SPECIFICATION,
+                    format!(
+                        "line {line} of pg_hba.conf asks user \"{user}\" for another credential"
+                    ),
+                ))
+            }
+        }
     }
 
     /// Takes the answer of the client.

@@ -9,7 +9,7 @@ use teseladb_bson::{Document, Value, extjson};
 use teseladb_http::http1::{Limits, Request, Response, ResponseReader};
 use teseladb_names::rel::PRODUCT_LOWER;
 
-use crate::common::until;
+use crate::common::{until, until_in};
 
 /// The password of the initial role.
 pub const OWNER: &str = "of the owner";
@@ -51,7 +51,7 @@ pub fn body(text: &str, rest: &str) -> String {
 impl Statements {
     pub fn open(&self, request: Request) -> TcpStream {
         let mut s = TcpStream::connect(self.at).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
         s.write_all(&request.encode().unwrap()).unwrap();
         s
     }
@@ -103,12 +103,8 @@ impl Statements {
     }
 
     pub fn call(&self, text: &str, rest: &str) -> String {
-        let id = self.node;
         let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}"#;
-        let arguments = format!(
-            r#"{{"connectionId":"{id}.stateless","database":"{PRODUCT_LOWER}","sql":{}{rest}}}"#,
-            quoted(text)
-        );
+        let arguments = format!(r#"{{"database":"{PRODUCT_LOWER}","sql":{}{rest}}}"#, quoted(text));
         format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{{meta},"name":"sql","arguments":{arguments}}}}}"#
         )
@@ -118,7 +114,9 @@ impl Statements {
     pub fn tool(&self, who: Who<'_>, text: &str, rest: &str) -> (bool, String) {
         let r = self.send(with(Some(who), "/mcp", &self.call(text, rest)));
         let shown = String::from_utf8(r.body).unwrap();
-        assert_eq!(r.status, 200, "{text}: {shown}");
+        if r.status != 200 {
+            return (true, format!("{} {shown}", r.status));
+        }
         (shown.contains("\"isError\":true"), shown)
     }
 
@@ -138,11 +136,7 @@ impl Statements {
 
     /// Waits for the cluster to be made, which happens after the ports are open.
     pub fn wait_made(&self) {
-        until("the cluster", || {
-            let answer = self.sql(ROOT, "select 1 as one", "");
-            assert!([200, 503].contains(&answer.0), "{answer:?}");
-            (answer.0 == 200).then_some(())
-        });
+        wait_made(|| self.sql(ROOT, "select 1 as one", "").0);
     }
 
     /// What a request about a cursor gets.
@@ -152,4 +146,13 @@ impl Statements {
         let r = self.send(request);
         (r.status, String::from_utf8(r.body).unwrap())
     }
+}
+
+/// Waits until a statement gets a 200, which is seconds in a machine that does nothing else.
+pub fn wait_made(mut status: impl FnMut() -> u16) {
+    until_in(Duration::from_secs(180), "the cluster", || {
+        let status = status();
+        assert!([200, 503].contains(&status), "{status}");
+        (status == 200).then_some(())
+    });
 }

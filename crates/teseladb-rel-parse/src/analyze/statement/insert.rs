@@ -1,13 +1,13 @@
 //! Translated from transformInsertStmt and transformOnConflictClause of parser/analyze.c of the reference (see NOTICE).
 
-use teseladb_rel_catalog::lsyscache::get_rel_type_id;
+use teseladb_rel_catalog::lsyscache::{get_rel_type_id, get_typcollation};
 use teseladb_rel_core::ids::{pg_class, pg_type as t};
 use teseladb_rel_core::{Oid, Relation, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::typing::{Typed, describe, need};
 use teseladb_rel_nodes::{
     ACL_INSERT, ACL_UPDATE, Alias, CmdType, InsertStmt, LockClauseStrength, Node, OnConflictAction,
-    OnConflictClause, OnConflictExpr, Query, RTEKind, ResTarget, SelectStmt, TargetEntry, Var,
-    expr_location,
+    OnConflictClause, OnConflictExpr, ParamKind, Query, RTEKind, ResTarget, SelectStmt,
+    TargetEntry, Var, expr_location,
 };
 
 use super::returning::transform_returning;
@@ -80,8 +80,10 @@ pub(super) fn transform_insert(
             p.top = inner;
             let made = transform(s, p, source.into())?;
             p.leave()?;
-            let exprs = query_values(s, p, made)?;
-            transform_row(s, p, exprs, written, &targets, false)?
+            let (place, exprs) = query_values(s, p, made)?;
+            let exprs = transform_row(s, p, exprs, written, &targets, false)?;
+            type_parameters(s, p, place)?;
+            exprs
         }
         Some(source) if source.values_lists.len() > 1 => {
             let exprs = many_rows(s, p, source.values_lists, written, &targets)?;
@@ -136,7 +138,12 @@ pub(super) fn target_columns(
 }
 
 /// The values of an `INSERT … SELECT`: the columns of the query, which goes to the range table.
-fn query_values(s: &mut Session, p: &mut ParseState<'_>, made: Query) -> SqlResult<Vec<Node>> {
+/// The place of the query in the range table comes with them.
+fn query_values(
+    s: &mut Session,
+    p: &mut ParseState<'_>,
+    made: Query,
+) -> SqlResult<(usize, Vec<Node>)> {
     if made.command_type != CmdType::CmdSelect {
         return Err(SqlError::internal("unexpected non-SELECT command in INSERT ... SELECT"));
     }
@@ -165,7 +172,30 @@ fn query_values(s: &mut Session, p: &mut ParseState<'_>, made: Query) -> SqlResu
             made.into()
         });
     }
-    Ok(exprs)
+    let place = usize::try_from(item.rtindex - 1).map_err(|_| SqlError::internal("no subquery"))?;
+    Ok((place, exprs))
+}
+
+/// The parameters that took the type of their column are the same nodes in the query of the `INSERT`, so they have it
+/// there too.
+fn type_parameters(s: &mut Session, p: &mut ParseState<'_>, place: usize) -> SqlResult<()> {
+    let Some(params) = p.params.as_deref().filter(|params| !params.fixed) else { return Ok(()) };
+    let query = p.top.rtable.get_mut(place).and_then(|entry| entry.subquery.as_deref_mut());
+    for column in query.into_iter().flat_map(|query| &mut query.target_list) {
+        let Node::TargetEntry(column) = column else { continue };
+        let Some(Node::Param(param)) = column.expr.as_mut().filter(|_| !column.resjunk) else {
+            continue;
+        };
+        if param.paramkind != ParamKind::ParamExtern || param.paramtype != t::UNKNOWNOID {
+            continue;
+        }
+        let found = usize::try_from(param.paramid - 1).ok().and_then(|n| params.types.get(n));
+        if let Some(oid) = found {
+            param.paramtype = *oid;
+            param.paramcollid = get_typcollation(s, *oid)?;
+        }
+    }
+    Ok(())
 }
 
 /// The values of several rows: the columns of a `VALUES`, which goes to the range table.

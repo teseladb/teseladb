@@ -16,10 +16,10 @@ use teseladb_http::http1::{Limits, Response};
 use teseladb_http::server::Settings;
 use teseladb_io::engine::disk::DiskPlace;
 use teseladb_names::rel::PRODUCT_LOWER;
-use teseladb_server::client_listener::ClientConfig;
 use teseladb_server::http_listener::HttpPortConfig;
 use teseladb_server::node::{Node, NodeConfig};
 use teseladb_server::rel::{Access, RelPortConfig};
+use teseladb_server::service_config::ServiceConfig;
 
 /// The password of the roles that are not the initial one.
 const SECRET: &str = "s3cret: with a colon";
@@ -42,17 +42,21 @@ impl std::ops::Deref for Port {
 }
 
 fn start() -> Port {
+    started(true, Access { password: Some(OWNER.into()), ..Access::default() })
+}
+
+/// A node with some rules, which asks who sends a request or does not.
+fn started(auth: bool, access: Access) -> Port {
     let local = SocketAddr::from(([127, 0, 0, 1], 0));
     let base = config(Vec::new());
-    let client = base.client.clone().map(|c| ClientConfig { auth: true, ..c });
-    let access = Access { password: Some(OWNER.into()), ..Access::default() };
     let settings = Settings {
         http1: Limits { max_body: BODY, ..Settings::default().http1 },
         ..Settings::default()
     };
     let http = HttpPortConfig { addrs: vec![local], tls: None, settings };
     let rel = RelPortConfig { addrs: vec![local], tls: None, access };
-    let config = NodeConfig { client, http: Some(http), rel: Some(rel), ..base };
+    let service = ServiceConfig { auth, ..ServiceConfig::default() };
+    let config = NodeConfig { service, http: Some(http), rel: Some(rel), ..base };
     let node = Node::start(config, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
     let asks = Statements { at: node.http_addrs()[0], node: node.node_id().0 };
@@ -100,6 +104,16 @@ fn a_refusal_does_not_say_why() {
 }
 
 #[test]
+fn a_node_that_asks_nobody_takes_whoever_says_who_it_is_as_that_role() {
+    let port = started(false, Access { insecure: true, ..Access::default() });
+    with_ana(&port);
+    assert_eq!(port.rows(ANA, "select current_user::text", ""), ["ana"]);
+    let nobody = port.send(with(None, "/v1/sql", &body("select current_user::text as who", "")));
+    let answer = String::from_utf8(nobody.body).unwrap();
+    assert!(nobody.status == 200 && answer.contains(PRODUCT_LOWER), "{answer}");
+}
+
+#[test]
 fn a_statement_has_the_rights_of_its_role() {
     let port = start();
     with_ana(&port);
@@ -138,8 +152,8 @@ fn a_value_is_never_text_of_the_statement() {
     let (failed, answer) = port.tool(ROOT, "select v from kept where v = $1", &given);
     assert!(!failed && answer.contains("drop table kept"), "{answer}");
     // One that is missing, and one too many.
-    assert_eq!(port.fails(ROOT, "select $1::text", "").1, "08P01");
-    assert_eq!(port.fails(ROOT, "select 1", &given).1, "08P01");
+    assert_eq!(port.fails(ROOT, "select $1::text", ""), (400, "08P01".into()));
+    assert_eq!(port.fails(ROOT, "select 1", &given), (400, "08P01".into()));
     // Only one statement, and none of two runs.
     let two = "insert into kept values ('a'); insert into kept values ('b')";
     assert_eq!(port.fails(ROOT, two, ""), (400, "42601".into()));
@@ -240,8 +254,7 @@ fn a_cursor_is_only_of_who_opened_it() {
     assert_eq!(status, 200);
     let Some(Value::String(id)) = first.get("cursor") else { panic!("{first:?}") };
     assert_eq!(port.cursor(ANA, "GET", id).0, 404);
-    let (_, text) = port.cursor(ANA, "DELETE", id);
-    assert!(text.contains("\"cursorsKilled\":[]"), "{text}");
+    assert_eq!(port.cursor(ANA, "DELETE", id).0, 404);
     assert_eq!(port.cursor(Who(PRODUCT_LOWER, "another"), "GET", id).0, 401);
     let (status, text) = port.cursor(ROOT, "GET", id);
     assert_eq!(status, 200, "{text}");
@@ -249,35 +262,39 @@ fn a_cursor_is_only_of_who_opened_it() {
 }
 
 #[test]
-fn a_password_is_only_for_statements() {
+fn only_statements_are_served_and_only_to_a_role() {
     let port = start();
-    let c = "/v1/databases/app/collections/c";
     let routes = [
-        ("GET", "/v1/databases".to_owned(), ""),
-        ("GET", "/v1/databases/app/collections".to_owned(), ""),
-        ("GET", "/v1/status".to_owned(), ""),
-        ("GET", "/v1/apiKeys".to_owned(), ""),
-        ("POST", "/v1/apiKeys".to_owned(), "{}"),
-        ("POST", "/v1/databases/admin/command".to_owned(), r#"{"listDatabases":1}"#),
-        ("POST", format!("{c}/find"), r#"{"filter":{}}"#),
-        ("POST", format!("{c}/insertOne"), r#"{"document":{"a":1}}"#),
-        ("DELETE", c.to_owned(), ""),
-        ("POST", "/v1/embeddings".to_owned(), r#"{"model":"m","input":"x"}"#),
+        ("GET", "/v1/databases", ""),
+        ("GET", "/v1/status", ""),
+        ("POST", "/v1/apiKeys", "{}"),
+        ("POST", "/v1/databases/admin/command", r#"{"listDatabases":1}"#),
+        ("POST", "/v1/databases/app/collections/c/find", r#"{"filter":{}}"#),
+        ("DELETE", "/v1/databases/app/collections/c", ""),
+        ("POST", "/v1/embeddings", r#"{"model":"m","input":"x"}"#),
+        ("GET", "/v1/openapi.json", ""),
+        ("GET", "/v1/cursors/1.x", ""),
     ];
-    for (method, target, body) in &routes {
-        let mut request = with(Some(ROOT), target, body);
-        request.method = (*method).into();
-        let r = port.send(request);
-        assert_eq!(r.status, 401, "{method} {target}: {}", String::from_utf8_lossy(&r.body));
+    for (method, target, body) in routes {
+        let status = |who| {
+            let mut request = with(who, target, body);
+            request.method = method.into();
+            port.send(request).status
+        };
+        assert_eq!(status(None), 401, "{method} {target}");
+        assert_eq!(status(Some(Who(PRODUCT_LOWER, "another"))), 401, "{method} {target}");
+        let served = if target == "/v1/openapi.json" { 200 } else { 404 };
+        assert_eq!(status(Some(ROOT)), served, "{method} {target}");
     }
-    // The other tools of MCP neither.
-    let of_sql = format!(",\"database\":\"{PRODUCT_LOWER}\",\"sql\":\"select 1\"");
-    let call = port.call("select 1", "").replace(&of_sql, "");
-    let call = call.replace("\"name\":\"sql\"", "\"name\":\"list-databases\"");
-    let r = port.send(with(Some(ROOT), "/mcp", &call));
+    // Nor does MCP say what it has to who is no role.
+    let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#;
+    let r = port.send(with(None, "/mcp", list));
+    assert_eq!(r.status, 401);
+    let key = with(None, "/mcp", list).header("Authorization", "Bearer tdb_0123456789");
+    assert_eq!(port.send(key).status, 401);
+    let r = port.send(with(Some(ROOT), "/mcp", list));
     let shown = String::from_utf8(r.body).unwrap();
-    assert_eq!(r.status, 200, "{shown}");
-    assert!(shown.contains("\"isError\":true"), "{shown}");
+    assert!(r.status == 200 && shown.contains("\"name\":\"sql\""), "{shown}");
 }
 
 #[test]
@@ -293,5 +310,76 @@ fn the_arrow_stream_takes_a_password_too() {
     let r = ask("select n from generate_series(1, 5000) n");
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     assert!(r.body.ends_with(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]), "the end of the stream");
+    // One that fails after its first rows has no mark of the end.
+    let r = ask("select 1 / (9000 - n) from generate_series(1, 9000) n");
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert!(!r.body.ends_with(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]), "it was cut short");
     assert_eq!(ask("select id from closed").status, 403);
+}
+
+/// The most that a change of the schema may wait.
+const SOON: &str = ", \"maxTimeMS\": 20000";
+
+/// Opens a cursor over the table `kept`, whose rows it leaves for later.
+fn leave_open(port: &Port, who: Who<'_>) -> String {
+    let (status, first) = port.sql(who, "select n from kept", ", \"batchSize\": 2");
+    assert_eq!(status, 200, "{first:?}");
+    let Some(Value::String(id)) = first.get("cursor") else { panic!("{first:?}") };
+    id.clone()
+}
+
+/// The schema can change: that of the table of the cursor, that of its database and that of the cluster, each twice, since a
+/// change waits for who works at the version before the last.
+fn changes(port: &Port, how: &str) {
+    for n in 0..2 {
+        for text in [
+            format!("alter table kept add {how}{n} int"),
+            format!("create schema {how}{n}"),
+            format!("create role {how}{n}"),
+        ] {
+            port.rows(ROOT, &text, SOON);
+        }
+    }
+}
+
+#[test]
+fn a_cursor_holds_back_only_who_changes_its_table_and_only_while_it_is_open() {
+    let port = start();
+    with_ana(&port);
+    port.rows(ROOT, "create table kept (n int)", "");
+    port.rows(ROOT, "insert into kept select generate_series(1, 9)", "");
+    port.rows(ROOT, "grant select on kept to ana", "");
+
+    let id = leave_open(&port, ROOT);
+    let blocked = port.fails(ROOT, "alter table kept add never int", ", \"maxTimeMS\": 1000");
+    assert_eq!(blocked, (504, "57014".into()), "the reference waits for the statement too");
+    for n in 0..3 {
+        port.rows(ROOT, &format!("create schema open{n}"), SOON);
+        port.rows(ROOT, &format!("create role open{n}"), SOON);
+    }
+    let (status, text) = port.cursor(ROOT, "GET", &id);
+    assert!(status == 200 && text.contains("[[3],[4],[5],[6],[7],[8],[9]]"), "{text}");
+    changes(&port, "read");
+
+    let id = leave_open(&port, ROOT);
+    assert_eq!(port.cursor(ROOT, "DELETE", &id).0, 200);
+    changes(&port, "ended");
+
+    // Nobody reads it for as long as its role may wait.
+    port.rows(ROOT, "alter role ana set idle_in_transaction_session_timeout = '1s'", "");
+    let id = leave_open(&port, ANA);
+    changes(&port, "forgotten");
+    assert_eq!(port.cursor(ANA, "GET", &id).0, 404);
+
+    // Its client leaves while it reads.
+    let slow = "select n, case when n > 1 then pg_sleep(120) end as left_alone from kept";
+    let (_, first) = port.sql(ROOT, slow, ", \"batchSize\": 1");
+    let Some(Value::String(id)) = first.get("cursor") else { panic!("{first:?}") };
+    let mut request = with(Some(ROOT), &format!("/v1/cursors/{id}"), "");
+    request.method = "GET".into();
+    let s = port.open(request);
+    port.waits_start("left_alone");
+    s.shutdown(Shutdown::Both).unwrap();
+    port.waits_end("left_alone");
+    changes(&port, "left");
 }

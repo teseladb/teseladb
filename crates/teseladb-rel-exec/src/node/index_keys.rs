@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use teseladb_rel_catalog::access_method::builtin_method;
 use teseladb_rel_core::array::Array;
 use teseladb_rel_core::ids::pg_am::BTREE_AM_OID;
 use teseladb_rel_core::services::ScanKey;
@@ -209,7 +210,10 @@ impl IndexKeys {
         let builder = Builder { env: Env::new(es), index, ordering };
         let keys = quals.iter().map(|q| builder.key(s, q)).collect::<SqlResult<_>>()?;
         let loose = quals.iter().any(|q| matches!(q, Node::RowCompareExpr(_)));
-        let lists = index.index.as_ref().is_some_and(|i| i.method == BTREE_AM_OID);
+        let lists = match &index.index {
+            Some(info) => builtin_method(s, info.method)? == Some(BTREE_AM_OID),
+            None => false,
+        };
         Ok(IndexKeys { keys, loose, lists })
     }
 

@@ -24,6 +24,8 @@ pub trait ColumnScan {
     /// The next batch, of at most [`BATCH_ROWS`] rows and with the columns that were asked for, in their order. Each one is
     /// of the type [`data_type`] says; one of bytes can come as `BinaryView` too.
     fn next(&mut self, s: &mut Session) -> SqlResult<Option<RecordBatch>>;
+    /// See [`crate::services::RowScan::given_again`].
+    fn given_again(&mut self, _starts: i64, _rows: i64) {}
 }
 
 /// The type of the column of a batch for the values a [`Datum`] holds so.
@@ -151,9 +153,55 @@ pub fn value(column: &dyn Array, row: usize) -> SqlResult<Option<Datum>> {
     }))
 }
 
+/// Puts the value of a row of a column where another one was, whose bytes it takes when nobody else has them.
+pub fn put_value(column: &dyn Array, row: usize, out: &mut Option<Datum>) -> SqlResult<()> {
+    if let Some(Datum::Bytes(old)) = out
+        && !column.is_null(row)
+        && let Some(old) = Rc::get_mut(old)
+    {
+        let new = match column.data_type() {
+            DataType::Binary => Some(column.as_binary::<i32>().value(row)),
+            DataType::BinaryView => Some(column.as_binary_view().value(row)),
+            _ => None,
+        };
+        if let Some(new) = new.filter(|new| new.len() == old.len()) {
+            old.copy_from_slice(new);
+            return Ok(());
+        }
+    }
+    *out = value(column, row)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_takes_the_place_of_another_only_when_it_is_of_nobody_else() {
+        let of = |value: Option<&Datum>, views| {
+            let mut builder = ColumnBuilder::new(Storage::Bytes, views);
+            builder.push(value).unwrap();
+            builder.finish()
+        };
+        for views in [false, true] {
+            let new = of(Some(&Datum::bytes(b"new")), views);
+            let mut out = Some(Datum::bytes(b"old"));
+            let place = out.as_ref().unwrap().as_bytes().unwrap().as_ptr();
+            put_value(&new, 0, &mut out).unwrap();
+            assert_eq!(out, Some(Datum::bytes(b"new")));
+            assert_eq!(out.as_ref().unwrap().as_bytes().unwrap().as_ptr(), place);
+            // Somebody has it.
+            let held = out.clone();
+            put_value(&of(Some(&Datum::bytes(b"two")), views), 0, &mut out).unwrap();
+            assert_eq!((held, &out), (Some(Datum::bytes(b"new")), &Some(Datum::bytes(b"two"))));
+            // Of another length, and a null.
+            put_value(&of(Some(&Datum::bytes(b"longer")), views), 0, &mut out).unwrap();
+            assert_eq!(out, Some(Datum::bytes(b"longer")));
+            put_value(&of(None, views), 0, &mut out).unwrap();
+            assert_eq!(out, None);
+        }
+    }
 
     #[test]
     fn a_column_gives_back_the_values_it_was_made_of() {

@@ -1,272 +1,108 @@
-//! The executor behind the REST API (019 FR-005, research R1): each command a route builds runs
-//! through [`dispatch_with`], the same path as a command of the wire protocol, on a connection
-//! that carries the request's credential, so authorization, semantics and errors are the same.
-//! A request for a cursor another node opened goes to that node with the caller's credential
-//! ([`Forwarded`], 019 FR-008).
+//! Who sends a request of the HTTP port, and what runs its statements (036 FR-013): a session of SQL as the role that its
+//! credential proves. A request for a cursor that another node opened goes to that node with the caller's credential
+//! ([`Forwarded`], 019 FR-008), which proves it again there.
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use teseladb_auth::apikey::ApiKey;
-use teseladb_auth::bearer::{self, Bearer};
-use teseladb_auth::sasl::SaslMechanism;
-use teseladb_auth::users::EXTERNAL_DB;
+use teseladb_auth::audit::{AuditType, Client};
+use teseladb_auth::audit_param;
+use teseladb_auth::bearer;
+use teseladb_auth::throttle::{FailedLogins, address_of};
+use teseladb_auth::users::UserName;
+use teseladb_bson::Document;
 use teseladb_http::http1::Request;
 use teseladb_http::server::Response;
-use teseladb_rest::api::{Executor, header};
-use teseladb_rest::problem::status;
-use teseladb_rest::statement::Order;
-use teseladb_wire::commands::auth;
-use teseladb_wire::commands::{Backend, Shared, lock, new_object_id};
-use teseladb_wire::connection::{Connection, Kind, Request as WireRequest};
-use teseladb_wire::dispatch::{self, Action, dispatch_with};
-use teseladb_wire::error::{CommandError, INTERNAL_ERROR, UNAUTHORIZED};
-use teseladb_wire::msg::{Header, opcode};
+use teseladb_io::engine::CoreInput;
+use teseladb_io::engine::answer::{self, RecvTimeoutError};
+use teseladb_rel_session::limits::Door as Entry;
+use teseladb_rest::api::{Executor, error_response, header};
+use teseladb_rest::error::{AUTHENTICATION_FAILED, CommandError};
+use teseladb_rest::media::Format;
+use teseladb_rest::statement::{Ask, Batch};
+use teseladb_sqlwire::rel::auth::CertNames;
+use teseladb_types::{DecodeError, Decoder, Encoder, NodeId};
 
-use teseladb_types::{DecodeError, Decoder, Encoder};
-
-use crate::backend::{NodeHandle, ServerBackend};
-use crate::client_listener::NodeState;
+use crate::audit_log::Pending;
+use crate::clock::wall_ms;
 use crate::http_listener::Caller;
 use crate::late_answers;
+use crate::logic::NodeMsg;
+use crate::node_client::REQUEST_DEADLINE;
+use crate::node_handle::NodeHandle;
+use crate::rel::audit::{ADMIN, client_of};
+use crate::rel::identity::{self, Sender};
 use crate::rel::requests::{self, Who};
-use crate::sql::flight_auth::basic_credentials;
 
-/// The database of the users of the cluster.
-const ADMIN_DB: &str = "admin";
+/// How often a request that waits for another node looks whether its client left.
+const LOOK: Duration = Duration::from_millis(200);
+
+/// The failed attempts to come in by the HTTP port of the node.
+pub type Attempts = Arc<Mutex<FailedLogins>>;
 
 /// The executor of one request on the node.
 pub struct NodeExecutor {
-    conn: Connection,
-    /// The X.509 authentication user of the caller's certificate, which a forwarded request
-    /// carries.
-    x509_user: Option<String>,
-    backend: ServerBackend,
-    shared: std::sync::Arc<Shared>,
-    state: std::sync::Arc<dyn NodeState>,
-    node: u64,
-    /// Whether its statements run in the sessions of the relational layer.
-    has_sessions: bool,
-    /// The role that signed in with its password, which only runs statements.
-    role: Option<String>,
+    handle: NodeHandle,
+    /// Who sent the request, which a forwarded one carries.
+    caller: Credential,
+    /// Who its statements run as.
+    who: Who,
+    /// What tokens have to be issued for, which a forwarded request carries.
+    resource: Option<String>,
+    /// How the audit names whoever sent it; nobody in a node without an audit.
+    client: Option<Client>,
+    /// Whether only the node of its cursor can say that it may come in.
+    elsewhere: bool,
+    /// Whether that node answered.
+    answered: bool,
     /// Turns true when the client gives up the request.
     given_up: Arc<AtomicBool>,
 }
 
-impl NodeExecutor {
-    /// An executor on the node of `handle` with `backend`, with the node's state from `state`.
-    #[must_use]
-    pub fn new(
-        handle: &NodeHandle,
-        backend: ServerBackend,
-        state: std::sync::Arc<dyn NodeState>,
-    ) -> NodeExecutor {
-        NodeExecutor {
-            conn: Connection::new(0),
-            x509_user: None,
-            backend,
-            shared: handle.sessions.clone(),
-            state,
-            node: handle.node.0,
-            has_sessions: false,
-            role: None,
-            given_up: Arc::default(),
-        }
-    }
-
-    /// The same with its statements in sessions of the relational layer, as the role of whoever signed in
-    /// (036 FR-013). They stop when `given_up` turns true.
-    #[must_use]
-    pub fn with_sessions(self, given_up: &Arc<AtomicBool>) -> NodeExecutor {
-        NodeExecutor { has_sessions: true, given_up: given_up.clone(), ..self }
-    }
-
-    /// Who asks for a statement: the role that signed in, or the one with the name of the user that did.
-    ///
-    /// # Errors
-    ///
-    /// Nobody signed in, or the user is of a tenant or of another database: the roles are of the cluster, and one
-    /// with the same name is somebody else. Nor does a key that was given fewer roles than its user has: a session
-    /// has all that the role has.
-    fn who(&mut self) -> Result<Who, CommandError> {
-        let peer = self.conn.peer.as_deref().and_then(|p| p.parse().ok());
-        // The port of a node with credentials is always over TLS.
-        let encrypted = self.conn.auth.required;
-        if !self.conn.auth.required {
-            return Ok(Who { role: None, peer, encrypted });
-        }
-        if self.role.is_some() {
-            return Ok(Who { role: self.role.clone(), peer, encrypted });
-        }
-        let user = self.conn.auth.user.as_ref();
-        let of = user.filter(|u| u.tenant == 0 && [ADMIN_DB, EXTERNAL_DB].contains(&&*u.name.db));
-        let of = of.cloned().ok_or_else(|| {
-            let text = "a statement runs as a role, and the user that signed in is none";
-            CommandError::new(UNAUTHORIZED, text)
-        })?;
-        if let (SaslMechanism::ApiKey, Some(given)) = (of.mechanism, &of.roles) {
-            let has = Backend::user(&mut self.backend, &of.name)?.map(|u| u.roles);
-            if !has.unwrap_or_default().iter().all(|role| given.contains(role)) {
-                let text =
-                    "a statement runs with all that its role may do, and the key has fewer roles";
-                return Err(CommandError::new(UNAUTHORIZED, text));
-            }
-        }
-        Ok(Who { role: Some(of.name.user), peer, encrypted })
-    }
-
-    /// Answers a command about a statement in a session; `None` for any other.
-    fn answer_in_session(
-        &mut self,
-        db: &str,
-        command: &teseladb_bson::Document,
-    ) -> Option<teseladb_bson::Document> {
-        if !self.has_sessions || matches!(Order::read(command), Ok(None)) {
-            return None;
-        }
-        match self.who() {
-            Ok(who) => requests::answer(&who, db, command, &self.given_up),
-            Err(e) => Some(e.to_document()),
-        }
-    }
-
-    /// What the connection keeps of its authentication: the node's mechanisms and the resource
-    /// an OIDC token must be issued for go there before [`authenticate`].
-    pub fn auth_state(&mut self) -> &mut teseladb_wire::commands::auth::AuthState {
-        &mut self.conn.auth
-    }
-
-    /// Its backend, for the next request.
-    #[must_use]
-    pub fn into_backend(self) -> ServerBackend {
-        self.backend
-    }
-
-    /// Sets the addresses of a connection of a port of the SQL (025 FR-070, FR-076): where the client is, which the
-    /// user's `authenticationRestrictions` and the audit read, and whether its commands need a user.
-    pub fn set_peer(&mut self, peer: &str, required: bool) {
-        self.conn.peer = Some(peer.to_owned());
-        self.conn.auth.client_addr = self.conn.peer.clone();
-        self.conn.auth.required = required;
-    }
-
-    /// The SCRAM-SHA-256 credentials of `user` of `db`, for the port of the BI tools, which runs the exchange itself
-    /// (025 FR-071).
-    pub fn scram_credentials(
-        &mut self,
-        user: &str,
-        db: &str,
-    ) -> Option<teseladb_auth::scram::Credentials> {
-        let name = teseladb_auth::users::UserName::new(user, db);
-        auth::scram_sha256_credentials(&mut self.backend, &name)
-    }
-
-    /// Signs the connection in as `user` of `db` once the port of the BI tools checked the proof (`proved`), or
-    /// records the failed attempt; the authentication goes to the audit log as one of the drivers' port.
-    ///
-    /// # Errors
-    ///
-    /// `Authentication failed.`: the proof failed, or the user is not let in from the connection's address or its
-    /// tenant is suspended.
-    pub fn login_proven(&mut self, user: &str, db: &str, proved: bool) -> Result<(), CommandError> {
-        let name = teseladb_auth::users::UserName::new(user, db);
-        let shared = self.shared.clone();
-        dispatch::login(&mut self.conn, &mut self.backend, &shared, |state, backend| {
-            auth::scram_proven_login(state, name, proved, backend)
-        })
-    }
-
-    /// The node's failed password attempts, which the drivers' port, the BI port and Flight SQL share (013, 025
-    /// FR-071, FR-076).
-    #[must_use]
-    pub fn failed_logins(
-        &self,
-    ) -> std::sync::Arc<std::sync::Mutex<teseladb_auth::throttle::FailedLogins>> {
-        teseladb_wire::commands::lock(&self.shared).failed_logins.clone()
-    }
-
-    /// The tenant and the name of the user the connection signed in as, if it did.
-    #[must_use]
-    pub fn signed_in(&self) -> Option<(u32, teseladb_auth::users::UserName)> {
-        self.conn.auth.user.as_ref().map(|u| (u.tenant, u.name.clone()))
-    }
-
-    /// The node's state of tenant `tenant`.
-    pub fn tenant_state(&mut self, tenant: u32) -> Option<teseladb_meta::tenants::TenantState> {
-        teseladb_wire::commands::Backend::tenant_state(&mut self.backend, tenant)
-    }
-}
-
 /// A `401` problem with the challenge of `WWW-Authenticate`; `invalid` when a credential came
 /// and failed (RFC 6750, 3.1).
-fn unauthenticated(invalid: bool) -> Response {
+pub fn unauthenticated(invalid: bool) -> Response {
     let mut r = Response::problem(401);
     r.headers.push(("WWW-Authenticate".to_owned(), bearer::challenge(invalid, None)));
     r
 }
 
-/// Who sent a request, as the executor needs it.
+/// Who sent a request, before it proves who it is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Credential {
     /// The client's address.
     pub peer: String,
-    /// The X.509 authentication user of its certificate, if it sent one.
+    /// The whole name of its certificate, if it sent one.
     pub x509_user: Option<String>,
+    /// The common name of that certificate.
+    pub common: Option<String>,
+    /// Whether it came over TLS.
+    pub encrypted: bool,
 }
 
 impl Credential {
     /// The credential of `caller`.
     #[must_use]
     pub fn of(caller: &Caller) -> Credential {
+        let names = crate::rel::names(&caller.certificates).unwrap_or_default();
         Credential {
             peer: caller.peer.to_string(),
-            x509_user: caller.certificates.first().map(|c| c.subject.x509_user_name()),
+            x509_user: names.whole,
+            common: names.common,
+            encrypted: caller.tls,
         }
     }
-}
 
-/// Authenticates the request of `who` on `exec`'s connection (019 FR-015): without `auth` every
-/// request runs, as on a node started with `--insecure`; with it, `Authorization: Bearer` with an
-/// API key or an OIDC access token, or else the client certificate as X.509 authentication (013
-/// FR-007). A request with no credential, or one that does not authenticate, gets `401` with
-/// `WWW-Authenticate`. The API key that logged in, if one did.
-///
-/// Every check of a presented credential is under the node's limit of failed attempts, the table the drivers' port,
-/// the BI port and Flight SQL share (013 FR-038, security review R54): an address past its failures gets, before its
-/// credential is checked, the very `401` of a credential that does not verify; a presented credential that does not
-/// verify counts for its address (an IPv6 address for its `/64`). A credential that verifies never counts, and a
-/// request without any guesses nothing and is neither refused by the limit nor counted. No user is counted: a key, a
-/// token or a certificate that does not verify names no user that exists.
-pub fn authenticate(
-    exec: &mut NodeExecutor,
-    request: &Request,
-    who: &Credential,
-    auth: bool,
-) -> Result<Option<ApiKey>, Response> {
-    let conn = &mut exec.conn;
-    conn.peer = Some(who.peer.clone());
-    conn.auth.client_addr = conn.peer.clone();
-    conn.auth.required = auth;
-    exec.x509_user.clone_from(&who.x509_user);
-    if !auth {
-        return Ok(None);
+    /// Who asks for a statement, before it proves who it is.
+    fn asks(&self, door: Entry) -> Who {
+        let certificate = self
+            .x509_user
+            .clone()
+            .map(|whole| CertNames { common: self.common.clone(), whole: Some(whole) });
+        let peer = self.peer.parse().ok();
+        Who { role: None, peer, encrypted: self.encrypted, certificate, proof: None, door }
     }
-    let presented = presents_credential(request, who);
-    let address = teseladb_auth::throttle::address_of(&who.peer);
-    let now = crate::clock::wall_ms();
-    let table = exec.failed_logins();
-    let lock = || table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if presented && lock().refuses(Some(&address), None, now) {
-        return Err(unauthenticated(true));
-    }
-    let checked = verify(exec, request, who);
-    if let Err(r) = &checked
-        && counts_as_failed(r.status, presented)
-    {
-        lock().failed(Some(&address), None, now);
-    }
-    checked
 }
 
 /// Whether the request presents a credential: an `Authorization` field or a client certificate.
@@ -282,159 +118,217 @@ pub fn counts_as_failed(status: u16, presented: bool) -> bool {
     status == 401 && presented
 }
 
-/// Whether a route runs statements or goes on with them: only there a role signs in with its password.
-fn takes_password(target: &str) -> bool {
-    let path = target.split('?').next().unwrap_or_default();
-    let of_rest = path.strip_prefix(teseladb_rest::routes::BASE);
-    path == crate::http_service::MCP
-        || of_rest.is_some_and(|path| path == "/sql" || path.starts_with("/cursors/"))
+/// What the node has for the requests of its port.
+pub struct Door<'a> {
+    /// The node.
+    pub handle: &'a NodeHandle,
+    /// The failed attempts to come in.
+    pub attempts: &'a Attempts,
+    /// Whether a request needs a credential: not in a node started with `--insecure`.
+    pub auth: bool,
 }
 
-/// [`authenticate`]'s check of the credential of a node with credentials, without the limit.
-fn verify(
-    exec: &mut NodeExecutor,
-    request: &Request,
-    who: &Credential,
-) -> Result<Option<ApiKey>, Response> {
-    if exec.has_sessions
-        && takes_password(&request.target)
-        && let Some(given) = basic_credentials(request)
-    {
-        let (role, password) = given.map_err(|_| unauthenticated(true))?;
-        let good = requests::proves(&role, &password);
-        if !good.map_err(|e| Response::problem(status(&e)))? {
+impl Door<'_> {
+    /// The executor of the request of `caller`, as the role that its credential proves; tokens have to be issued for
+    /// `resource` or, without one, for the port of SQL. Its statements stop when `given_up` turns true.
+    ///
+    /// Every check of a presented credential is under the limit of failed attempts of the node (013 FR-038, security review
+    /// R54): an address past its failures gets, before its credential is checked, the very `401` of one that does not verify,
+    /// and one that does not verify counts for its address (an IPv6 address for its `/64`).
+    ///
+    /// # Errors
+    ///
+    /// The `401` of a request whose credential is not there or proves no role, the `403` of a database that does not take its
+    /// statements, or the problem of a node that takes no session now.
+    pub fn enter(
+        &self,
+        request: &Request,
+        caller: &Credential,
+        resource: Option<String>,
+        given_up: &Arc<AtomicBool>,
+    ) -> Result<NodeExecutor, Response> {
+        let is_mcp = request.target.split('?').next() == Some(crate::http_service::MCP);
+        let door = if is_mcp { Entry::Mcp } else { Entry::Rest };
+        let mut exec = NodeExecutor {
+            handle: self.handle.clone(),
+            who: caller.asks(door),
+            client: self
+                .handle
+                .audit
+                .as_ref()
+                .map(|_| client_of(caller.peer.parse().ok(), crate::rel::random())),
+            caller: caller.clone(),
+            resource,
+            elsewhere: false,
+            answered: false,
+            given_up: given_up.clone(),
+        };
+        let presented = presents_credential(request, caller);
+        // Whoever says who it is comes in as that, and not as the first role of a node that asks nobody.
+        if !self.auth && !presented {
+            return Ok(exec);
+        }
+        let address = address_of(&caller.peer);
+        let table = || self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+        if presented && table().refuses(Some(&address), None, wall_ms()) {
             return Err(unauthenticated(true));
         }
-        exec.role = Some(role);
-        return Ok(None);
+        let proved = exec.prove(request);
+        if let Err(r) = &proved
+            && counts_as_failed(r.status, presented)
+        {
+            table().failed(Some(&address), None, wall_ms());
+        }
+        proved.map(|()| exec)
     }
-    if let Some(value) = header(request, "Authorization") {
-        return match bearer::parse(value) {
-            Ok(Bearer::ApiKey(key)) => {
-                let shared = exec.shared.clone();
-                dispatch::login(&mut exec.conn, &mut exec.backend, &shared, |state, backend| {
-                    auth::api_key_login(state, key, backend)
-                })
-                .map(Some)
-                .map_err(|_| unauthenticated(true))
-            }
-            Ok(Bearer::Jwt(jwt)) => {
-                let payload = teseladb_bson::Document::new().with("jwt", jwt);
-                let bytes = payload.to_bytes().map_err(|_| unauthenticated(true))?;
-                let command = teseladb_bson::Document::new()
-                    .with("saslStart", 1)
-                    .with("mechanism", teseladb_names::SASL_OIDC)
-                    .with("payload", teseladb_bson::Value::Binary { subtype: 0, bytes });
-                ok_reply(&exec.run(EXTERNAL_DB, command)).map(|()| None)
-            }
-            Err(_) => Err(unauthenticated(true)),
-        };
-    }
-    let Some(user) = &who.x509_user else { return Err(unauthenticated(false)) };
-    exec.conn.auth.peer_user = Some(user.clone());
-    let command = teseladb_bson::Document::new()
-        .with("authenticate", 1)
-        .with("mechanism", teseladb_names::SASL_X509);
-    ok_reply(&exec.run(EXTERNAL_DB, command)).map(|()| None)
-}
 
-/// The part of the HTTP port a request reaches, which a tenant turns on or off (007 FR-036).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Surface {
-    /// The REST API.
-    Rest,
-    /// `/mcp`.
-    Mcp,
-}
-
-/// `Ok` unless the user the request logged in as belongs to a tenant with `surface` off and is
-/// not its service user (007 FR-036): then the `401` of a credential this part does not take.
-pub fn tenant_switch(exec: &mut NodeExecutor, surface: Surface) -> Result<(), Response> {
-    let Some(user) = exec.conn.auth.user.clone() else { return Ok(()) };
-    if user.tenant == 0 {
-        return Ok(());
-    }
-    let state = teseladb_wire::commands::Backend::tenant_state(&mut exec.backend, user.tenant);
-    let Some(state) = state else { return Ok(()) };
-    let on = match surface {
-        Surface::Rest => state.limits.http_enabled,
-        Surface::Mcp => state.limits.mcp_enabled,
-    };
-    if on || crate::tenant_limits::is_service_user(&state.limits, &user.name) {
-        return Ok(());
-    }
-    Err(unauthenticated(false))
-}
-
-/// `Ok` if `reply` has `ok: 1`, else the `401` of a credential that failed.
-fn ok_reply(reply: &teseladb_bson::Document) -> Result<(), Response> {
-    match reply.get("ok") {
-        Some(teseladb_bson::Value::Double(x)) if *x == 1.0 => Ok(()),
-        _ => Err(unauthenticated(true)),
+    /// The answer to a request that came in. One that only the node of its cursor can let in gets a `401` if that node did not
+    /// answer, and counts as a failed attempt if it did not let it in.
+    pub fn leave(&self, exec: &NodeExecutor, answer: Response) -> Response {
+        if !exec.elsewhere {
+            return answer;
+        }
+        if !exec.answered {
+            return unauthenticated(true);
+        }
+        if answer.status == 401 {
+            let address = address_of(&exec.caller.peer);
+            let mut table = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+            table.failed(Some(&address), None, wall_ms());
+        }
+        answer
     }
 }
 
 impl NodeExecutor {
-    /// The cluster parameters as this node's copy of Group 0 has them.
-    pub fn cluster_parameters(
-        &mut self,
-    ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, teseladb_wire::error::CommandError>
-    {
-        teseladb_wire::commands::Backend::cluster_parameters(&mut self.backend)
+    /// Looks who sends the request.
+    fn prove(&mut self, request: &Request) -> Result<(), Response> {
+        let node = self.handle.node.0;
+        let sender = identity::sender(request, self.who.clone(), self.resource.as_deref(), node);
+        match sender.map_err(|e| error_response(&e, Format::Relaxed))? {
+            Sender::Role(role, method) => {
+                self.audit_role(role.role.as_deref(), method, true);
+                self.who = *role;
+                Ok(())
+            }
+            Sender::Elsewhere => {
+                self.elsewhere = true;
+                Ok(())
+            }
+            Sender::Refused(role, method) => {
+                self.audit_role(role.as_deref(), method, false);
+                Err(unauthenticated(true))
+            }
+            Sender::Nobody => Err(unauthenticated(false)),
+        }
     }
 
-    /// Writes the `sqlStatement` event of a statement of a port of the SQL to the audit log (025 FR-078), with the
-    /// connection's user and addresses: `transport` the port, `text` the statement, written with its literals as `?`,
-    /// and `sql_state` the SQLSTATE of a statement that failed.
-    pub fn audit_statement(
-        &mut self,
-        transport: teseladb_auth::audit_param::Transport,
-        database: &str,
-        text: &str,
-        sql_state: Option<&str>,
-    ) {
-        let redacted = teseladb_wire::redact::sql_text(text);
-        let param =
-            teseladb_auth::audit_param::sql_statement(transport, database, &redacted, sql_state);
-        let result = i32::from(sql_state.is_some());
-        let events = vec![(teseladb_auth::audit::AuditType::SqlStatement, param)];
-        teseladb_wire::commands::audit::record(
-            &self.shared,
-            &mut self.conn,
-            &mut self.backend,
-            events,
-            result,
-        );
+    fn record(&self, client: &Client, events: &Pending, result: i32) {
+        if let Some(log) = &self.handle.audit {
+            log.record(client, wall_ms(), events, result);
+        }
     }
 
-    /// Writes the `httpRequest` event of the request to the audit log (019 FR-018), with the
-    /// connection's user and addresses; `0` as the result of an answer below `400`, else its
-    /// status.
-    pub fn audit(&mut self, param: teseladb_bson::Document, status: u16) {
-        let result = if status < 400 { 0 } else { i32::from(status) };
-        let events = vec![(teseladb_auth::audit::AuditType::HttpRequest, param)];
-        teseladb_wire::commands::audit::record(
-            &self.shared,
-            &mut self.conn,
-            &mut self.backend,
-            events,
-            result,
-        );
+    /// The `authenticate` event of the credential of a role, which was good or was not. There is none without a role.
+    fn audit_role(&mut self, role: Option<&str>, method: &str, good: bool) {
+        let (Some(role), Some(mut client)) = (role, self.client.take()) else { return };
+        let name = UserName::new(role, ADMIN);
+        let param = audit_param::authenticate(&name, method);
+        if good {
+            client.users = vec![name];
+        }
+        let result = if good { 0 } else { AUTHENTICATION_FAILED.code };
+        self.record(&client, &vec![(AuditType::Authenticate, param)], result);
+        self.client = Some(client);
+    }
+
+    /// Writes the `httpRequest` event of the request to the audit log (019 FR-018), with who sent it; `0` as the result of
+    /// an answer below `400`, else its status.
+    pub fn audit(&self, param: Document, status: u16) {
+        let Some(client) = &self.client else { return };
+        audit_request(&self.handle, client, param, status);
+    }
+
+    /// A request for another node, with who sent it.
+    fn forwarded(&self, request: &Request) -> Vec<u8> {
+        let (who, resource) = (self.caller.clone(), self.resource.clone());
+        Forwarded { who, request: request.clone(), resource }.encode()
+    }
+
+    /// What another node answers to a forwarded request; `None` when it cannot be reached, has no HTTP port or does not
+    /// answer, or once `given_up` is true.
+    fn ask(&self, node: u64, body: Vec<u8>, given_up: &AtomicBool) -> Option<Response> {
+        let until = Instant::now() + REQUEST_DEADLINE;
+        let (tx, rx) = answer::channel();
+        let core = self.handle.senders.first()?.sender();
+        core.send(CoreInput::App(NodeMsg::ForwardHttp(NodeId(node), body, tx))).ok()?;
+        loop {
+            match rx.recv_deadline(until.min(Instant::now() + LOOK)) {
+                Ok(answers) => {
+                    let answer = answers?.into_iter().next().filter(|a| !a.is_empty())?;
+                    return decode_response(&answer).ok();
+                }
+                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => {
+                    if given_up.load(Ordering::Relaxed) || Instant::now() >= until {
+                        return None;
+                    }
+                }
+            }
+        }
     }
 }
 
-/// Moves the `lastUsedAt` of `key` (at most once a minute) in an engine thread of its own on the
-/// request's shard (023 FR-019), so that the request does not wait for the change in Group 0.
-pub fn touch_later(exec: &mut NodeExecutor, key: ApiKey) {
-    let now =
-        i64::try_from(teseladb_wire::commands::Backend::wall_ms(&exec.backend)).unwrap_or(i64::MAX);
-    if !key.due_touch(now) {
-        return;
+/// Writes the `httpRequest` event of a request of `client` to the audit log of a node.
+fn audit_request(handle: &NodeHandle, client: &Client, param: Document, status: u16) {
+    let result = if status < 400 { 0 } else { i32::from(status) };
+    if let Some(log) = &handle.audit {
+        log.record(client, wall_ms(), &vec![(AuditType::HttpRequest, param)], result);
     }
-    let mut backend = exec.backend.fresh();
-    crate::engine_jobs::spawn_or_run(move || {
-        let _ = teseladb_wire::commands::api_keys::touch(&mut backend, &key);
-    });
+}
+
+/// The same for a request that did not come in.
+pub fn audit_refused(handle: &NodeHandle, caller: &Credential, param: Document, status: u16) {
+    let client = client_of(caller.peer.parse().ok(), crate::rel::random());
+    audit_request(handle, &client, param, status);
+}
+
+impl Executor for NodeExecutor {
+    fn run(&mut self, database: &str, ask: Ask) -> Result<Batch, CommandError> {
+        requests::run(&self.who, database, ask, &self.given_up)
+    }
+
+    fn next(&mut self, id: i64, rows: usize) -> Result<Batch, CommandError> {
+        requests::next(&self.who, id, rows, &self.given_up)
+    }
+
+    fn kill(&mut self, id: i64) -> Result<(), CommandError> {
+        requests::kill(&self.who, id)
+    }
+
+    fn node(&self) -> u64 {
+        self.handle.node.0
+    }
+
+    fn forward(&mut self, node: u64, request: &Request) -> Option<Response> {
+        let number = format!("{:032x}", u128::from_le_bytes(crate::rel::random()));
+        let numbered = late_answers::numbered(request, &number);
+        loop {
+            match self.ask(node, self.forwarded(&numbered), &self.given_up) {
+                Some(answer) if late_answers::still_runs(&answer) => {}
+                Some(answer) => {
+                    self.answered = true;
+                    return Some(answer);
+                }
+                None => {
+                    // Its client left, or the other node does not answer: it stops there, if it can be told.
+                    let body = self.forwarded(&late_answers::left(request, &number));
+                    let _ = self.ask(node, body, &AtomicBool::new(false));
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 /// A request forwarded to the node that opened its cursor: the caller and the request.
@@ -445,8 +339,35 @@ pub struct Forwarded {
     /// The request.
     pub request: Request,
     /// The URI of `/mcp` the node the client reached took for the request (019 FR-027), so that
-    /// an OIDC token is checked against the same resource on this node.
+    /// a token is checked against the same resource on this node.
     pub resource: Option<String>,
+}
+
+fn encode_text(e: &mut Encoder, text: Option<&String>) {
+    match text {
+        Some(text) => e.bool(true).str(text),
+        None => e.bool(false),
+    };
+}
+
+fn decode_text(d: &mut Decoder<'_>) -> Result<Option<String>, DecodeError> {
+    Ok(if d.bool()? { Some(d.str()?.to_owned()) } else { None })
+}
+
+fn encode_headers(e: &mut Encoder, headers: &[(String, String)]) {
+    e.u32(headers.len() as u32);
+    for (k, v) in headers {
+        e.str(k).str(v);
+    }
+}
+
+fn decode_headers(d: &mut Decoder<'_>) -> Result<Vec<(String, String)>, DecodeError> {
+    let n = d.u32()?;
+    let mut headers = Vec::new();
+    for _ in 0..n {
+        headers.push((d.str()?.to_owned(), d.str()?.to_owned()));
+    }
+    Ok(headers)
 }
 
 impl Forwarded {
@@ -455,40 +376,38 @@ impl Forwarded {
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Encoder::new();
         e.str(&self.who.peer);
-        match &self.who.x509_user {
-            Some(u) => e.bool(true).str(u),
-            None => e.bool(false),
-        };
+        encode_text(&mut e, self.who.x509_user.as_ref());
+        encode_text(&mut e, self.who.common.as_ref());
+        e.bool(self.who.encrypted);
         e.str(&self.request.method).str(&self.request.target);
-        e.u32(self.request.headers.len() as u32);
-        for (k, v) in &self.request.headers {
-            e.str(k).str(v);
-        }
+        encode_headers(&mut e, &self.request.headers);
         e.bytes(&self.request.body);
-        match &self.resource {
-            Some(r) => e.bool(true).str(r),
-            None => e.bool(false),
-        };
+        encode_text(&mut e, self.resource.as_ref());
         e.finish()
     }
 
     /// Reads [`Forwarded::encode`].
+    ///
+    /// # Errors
+    ///
+    /// The bytes are not of one.
     pub fn decode(b: &[u8]) -> Result<Forwarded, DecodeError> {
         let mut d = Decoder::new(b);
-        let peer = d.str()?.to_owned();
-        let x509_user = if d.bool()? { Some(d.str()?.to_owned()) } else { None };
-        let method = d.str()?.to_owned();
-        let target = d.str()?.to_owned();
-        let n = d.u32()?;
-        let mut headers = Vec::new();
-        for _ in 0..n {
-            headers.push((d.str()?.to_owned(), d.str()?.to_owned()));
-        }
-        let body = d.bytes()?.to_vec();
-        let resource = if d.bool()? { Some(d.str()?.to_owned()) } else { None };
+        let who = Credential {
+            peer: d.str()?.to_owned(),
+            x509_user: decode_text(&mut d)?,
+            common: decode_text(&mut d)?,
+            encrypted: d.bool()?,
+        };
+        let request = Request {
+            method: d.str()?.to_owned(),
+            target: d.str()?.to_owned(),
+            headers: decode_headers(&mut d)?,
+            body: d.bytes()?.to_vec(),
+        };
+        let resource = decode_text(&mut d)?;
         d.finish()?;
-        let request = Request { method, target, headers, body };
-        Ok(Forwarded { who: Credential { peer, x509_user }, request, resource })
+        Ok(Forwarded { who, request, resource })
     }
 }
 
@@ -496,177 +415,24 @@ impl Forwarded {
 #[must_use]
 pub fn encode_response(r: &Response) -> Vec<u8> {
     let mut e = Encoder::new();
-    e.u16(r.status).u32(r.headers.len() as u32);
-    for (k, v) in &r.headers {
-        e.str(k).str(v);
-    }
+    e.u16(r.status);
+    encode_headers(&mut e, &r.headers);
     e.bytes(&r.body);
     e.finish()
 }
 
 /// Reads [`encode_response`].
+///
+/// # Errors
+///
+/// The bytes are not of an answer.
 pub fn decode_response(b: &[u8]) -> Result<Response, DecodeError> {
     let mut d = Decoder::new(b);
     let status = d.u16()?;
-    let n = d.u32()?;
-    let mut headers = Vec::new();
-    for _ in 0..n {
-        headers.push((d.str()?.to_owned(), d.str()?.to_owned()));
-    }
+    let headers = decode_headers(&mut d)?;
     let body = d.bytes()?.to_vec();
     d.finish()?;
     Ok(Response { status, headers, body })
-}
-
-impl Executor for NodeExecutor {
-    fn run(&mut self, db: &str, mut command: teseladb_bson::Document) -> teseladb_bson::Document {
-        if let Some(reply) = self.answer_in_session(db, &command) {
-            return reply;
-        }
-        command.push("$db", db);
-        let req = WireRequest {
-            header: Header { length: 0, request_id: 1, response_to: 0, op_code: opcode::OP_MSG },
-            kind: Kind::Msg,
-            compressor: None,
-            flags: 0,
-            db: db.to_owned(),
-            command,
-            sequences: Vec::new(),
-            problem: None,
-        };
-        loop {
-            let info = self.state.info();
-            let action = dispatch_with(
-                &mut self.conn,
-                &req,
-                &info,
-                Some((&mut self.backend, &*self.shared)),
-            );
-            teseladb_wire::commands::txn::resolve_queued(&mut self.backend, &self.shared);
-            match action {
-                Action::Reply(d) => return d,
-                // `failCommand` with `blockConnection`: hold the request, then run it again.
-                Action::Delay { ms } => teseladb_io::engine::wait::sleep(Duration::from_millis(ms)),
-                Action::Close | Action::Await { .. } => {
-                    return CommandError::new(INTERNAL_ERROR, "the command closed the request")
-                        .to_document();
-                }
-            }
-        }
-    }
-
-    fn node(&self) -> u64 {
-        self.node
-    }
-
-    fn cursor_ns(&mut self, id: i64) -> Option<String> {
-        if self.has_sessions && requests::has_cursor(id) {
-            return Some(teseladb_rest::statement::namespace());
-        }
-        let ns = lock(&self.shared).cursors.get(id).map(|c| c.ns.clone())?;
-        Some(public_ns(&ns))
-    }
-
-    fn object_id(&mut self) -> [u8; 12] {
-        new_object_id(&mut self.backend, &self.shared)
-    }
-
-    fn random(&mut self, out: &mut [u8]) {
-        // Mixed with the backend's generator, so that the bytes vary without the system's too.
-        let _filled = teseladb_wire::commands::Backend::secure_random(&mut self.backend, out);
-        for chunk in out.chunks_mut(8) {
-            let r = teseladb_wire::commands::Backend::random(&mut self.backend).to_le_bytes();
-            for (x, y) in chunk.iter_mut().zip(r) {
-                *x ^= y;
-            }
-        }
-    }
-
-    fn now_ms(&self) -> u64 {
-        teseladb_wire::commands::Backend::wall_ms(&self.backend)
-    }
-
-    /// `POST /v1/embeddings` (026 FR-099): authorized with the request's credential, embedded as `embed()` of the SQL
-    /// embeds, with the call's line in the audit log.
-    fn embeddings(
-        &mut self,
-        ask: &teseladb_rest::embeddings::EmbeddingsAsk,
-    ) -> Result<teseladb_rest::embeddings::Embedded, CommandError> {
-        let shared = std::sync::Arc::clone(&self.shared);
-        let embedded = crate::rest_embed::embed(&mut self.conn, &mut self.backend, &shared, ask);
-        teseladb_wire::commands::Backend::end_operation(&mut self.backend);
-        embedded
-    }
-
-    fn principal(&self) -> String {
-        self.conn
-            .auth
-            .user
-            .as_ref()
-            .map(|u| format!("{}@{}", u.name.user, u.name.db))
-            .unwrap_or_default()
-    }
-
-    fn run_internal(
-        &mut self,
-        db: &str,
-        command: teseladb_bson::Document,
-    ) -> teseladb_bson::Document {
-        let (required, user) = (self.conn.auth.required, self.conn.auth.user.take());
-        self.conn.auth.required = false;
-        let reply = self.run(db, command);
-        self.conn.auth.required = required;
-        self.conn.auth.user = user;
-        reply
-    }
-
-    fn forward(&mut self, node: u64, request: &Request) -> Option<Response> {
-        let mut bytes = [0u8; 16];
-        teseladb_rest::api::Executor::random(self, &mut bytes);
-        let number = format!("{:032x}", u128::from_le_bytes(bytes));
-        let numbered = late_answers::numbered(request, &number);
-        loop {
-            let given_up = self.given_up.clone();
-            let body = self.forwarded(&numbered);
-            let answer = self.backend.forward_http(node, body, &given_up);
-            let answer = answer.and_then(|answer| decode_response(&answer).ok());
-            match answer {
-                Some(answer) if late_answers::still_runs(&answer) => {}
-                Some(answer) => return Some(answer),
-                None => {
-                    // Its client left, or the other node does not answer: it stops there, if it can be told.
-                    let body = self.forwarded(&late_answers::left(request, &number));
-                    let _ = self.backend.forward_http(node, body, &AtomicBool::new(false));
-                    return None;
-                }
-            }
-        }
-    }
-
-    // `sql_batches` keeps the trait's default: the node answers the Arrow stream of `POST /v1/sql` only through
-    // `crate::sql::http::open`, which streams the statement's batches as they come; nothing of the node reaches the
-    // whole answer of `teseladb_rest::api::sql_arrow`, which would hold every batch in memory.
-}
-
-impl NodeExecutor {
-    /// A request for another node, with who sent it.
-    fn forwarded(&self, request: &Request) -> Vec<u8> {
-        let who = Credential {
-            peer: self.conn.peer.clone().unwrap_or_default(),
-            x509_user: self.x509_user.clone(),
-        };
-        let resource = self.conn.auth.oidc_resource.clone();
-        Forwarded { who, request: request.clone(), resource }.encode()
-    }
-}
-
-/// Namespace `ns` of a cursor as the user who opened it names it: the node keeps a tenant's databases qualified by the
-/// tenant (007 FR-025), and the `getMore` of the cursor routes runs as that user, in its tenant, with the name it gives.
-fn public_ns(ns: &str) -> String {
-    match ns.split_once('.') {
-        Some((db, coll)) => format!("{}.{coll}", teseladb_meta::tenants::split_db(db).1),
-        None => teseladb_meta::tenants::split_db(ns).1.to_owned(),
-    }
 }
 
 #[cfg(test)]
@@ -677,13 +443,40 @@ mod tests {
     #[test]
     fn a_forwarded_request_keeps_its_caller_and_the_resource_it_was_taken_for() {
         let request = Request::new("POST", "/mcp").header("Host", "a").body(b"{}".to_vec());
-        for (x509_user, resource) in
-            [(None, None), (Some("CN=c".to_owned()), Some("https://db.example.com/mcp".to_owned()))]
+        let certified = Credential {
+            peer: "127.0.0.1:9".to_owned(),
+            x509_user: Some("CN=c".to_owned()),
+            common: Some("c".to_owned()),
+            encrypted: true,
+        };
+        let plain = Credential { peer: "127.0.0.1:9".to_owned(), ..Credential::default() };
+        for (who, resource) in
+            [(plain, None), (certified, Some("https://db.example.com/mcp".to_owned()))]
         {
-            let who = Credential { peer: "127.0.0.1:9".to_owned(), x509_user };
             let f = Forwarded { who, request: request.clone(), resource };
             assert_eq!(Forwarded::decode(&f.encode()), Ok(f));
         }
         assert!(Forwarded::decode(b"").is_err());
+    }
+
+    #[test]
+    fn an_answer_of_another_node_keeps_its_fields() {
+        let headers = vec![("Content-Type".to_owned(), "text/plain".to_owned())];
+        let answer = Response { status: 409, headers, body: b"no".to_vec() };
+        let read = decode_response(&encode_response(&answer)).unwrap();
+        assert_eq!((read.status, read.headers, read.body), (409, answer.headers, b"no".to_vec()));
+        assert!(decode_response(b"x").is_err());
+    }
+
+    #[test]
+    fn only_a_credential_that_does_not_verify_counts() {
+        let request = Request::new("POST", "/v1/sql");
+        let nobody = Credential::default();
+        let certified = Credential { x509_user: Some("CN=c".to_owned()), ..nobody.clone() };
+        assert!(!presents_credential(&request, &nobody));
+        assert!(presents_credential(&request, &certified));
+        assert!(presents_credential(&request.header("authorization", "Basic x"), &nobody));
+        assert!(counts_as_failed(401, true));
+        assert!(!counts_as_failed(401, false) && !counts_as_failed(503, true));
     }
 }

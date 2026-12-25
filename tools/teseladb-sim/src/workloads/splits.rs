@@ -33,7 +33,7 @@ use teseladb_types::{GroupId, NodeId};
 use crate::checkers::Violation;
 use crate::history::History;
 use crate::workloads::Workload;
-use crate::workloads::changestream::{self, CURSORS, Cursor};
+use crate::workloads::changes::{self, CURSORS, Cursor};
 use crate::workloads::multirange::{CLIENTS, MultiRangeWorkload, Profile};
 use crate::workloads::search::{self, SEARCHERS, Searcher};
 use crate::world::World;
@@ -51,12 +51,12 @@ const PROFILE: Profile = Profile {
     refreeze: false,
     restart_left: false,
 };
-/// The `changestream` workload: the same space and cuts, with merges (014 T003).
-const STREAMS: Profile = Profile { name: "changestream", merges: true, ..PROFILE };
+/// The `changes` workload: the same space and cuts, with merges and cursors (014 T003).
+const CHANGES: Profile = Profile { name: "changes", merges: true, ..PROFILE };
 /// The `search` workload: the same space, cuts and merges, with searchers (011 T004).
-const SEARCH: Profile = Profile { name: "search", ..STREAMS };
+const SEARCH: Profile = Profile { name: "search", ..CHANGES };
 /// The `vector` workload: the same, with searchers of a vector index (011 T004).
-const VECTOR: Profile = Profile { name: "vector", ..STREAMS };
+const VECTOR: Profile = Profile { name: "vector", ..CHANGES };
 /// Keys the transactions write, spread over the data keys and never a single document's.
 const TXN_KEYS: u64 = 8;
 /// Writers and readers of transactions.
@@ -139,11 +139,9 @@ pub struct SplitsWorkload {
     /// The keys each tag was written on.
     keys: BTreeMap<u64, Vec<Vec<u8>>>,
     seen: Vec<Seen>,
-    /// The key of each transaction key: a document's with cursors.
-    key_of: fn(u64) -> Vec<u8>,
-    /// The change stream cursors, by client (`changestream`).
+    /// The cursors, by client (`changes`).
     cursors: BTreeMap<u32, Cursor>,
-    streams: bool,
+    changes: bool,
     /// The searchers, by client (`search`).
     searchers: BTreeMap<u32, Searcher>,
     search: bool,
@@ -157,12 +155,11 @@ impl SplitsWorkload {
         Box::new(SplitsWorkload::new(nodes, cores))
     }
 
-    /// The `changestream` workload over `nodes` nodes of `cores` cores (014 T003).
-    pub fn streams(nodes: u32, cores: u16) -> Box<dyn Workload> {
+    /// The `changes` workload over `nodes` nodes of `cores` cores (014 T003).
+    pub fn following(nodes: u32, cores: u16) -> Box<dyn Workload> {
         let mut wl = SplitsWorkload::new(nodes, cores);
-        wl.engine = MultiRangeWorkload::new(nodes, cores, STREAMS);
-        wl.key_of = changestream::doc_key;
-        wl.streams = true;
+        wl.engine = MultiRangeWorkload::new(nodes, cores, CHANGES);
+        wl.changes = true;
         Box::new(wl)
     }
 
@@ -179,8 +176,7 @@ impl SplitsWorkload {
     fn with_searchers(nodes: u32, cores: u16, vector: bool) -> SplitsWorkload {
         let mut wl = SplitsWorkload::new(nodes, cores);
         wl.engine = MultiRangeWorkload::new(nodes, cores, if vector { VECTOR } else { SEARCH });
-        wl.key_of = changestream::doc_key;
-        wl.streams = true;
+        wl.changes = true;
         wl.search = true;
         wl.vector = vector;
         wl
@@ -188,9 +184,8 @@ impl SplitsWorkload {
 
     fn new(nodes: u32, cores: u16) -> SplitsWorkload {
         SplitsWorkload {
-            key_of: txn_key,
             cursors: BTreeMap::new(),
-            streams: false,
+            changes: false,
             searchers: BTreeMap::new(),
             search: false,
             vector: false,
@@ -220,8 +215,7 @@ impl SplitsWorkload {
         // takes the cluster time from the server it asks: a leader gives marks under the clock
         // rule (005 FR-006). A node out of margin or cut off from its peers gives none here, which
         // would carry the HLC of the ranges it reads ahead of every clock.
-        let key_of = self.key_of;
-        let first = key_of(if read { 0 } else { a });
+        let first = txn_key(if read { 0 } else { a });
         let Some(node) = self.leader_of(w, &first) else { return };
         let local = w.local(node);
         let core = self.engine.core();
@@ -234,20 +228,12 @@ impl SplitsWorkload {
         let tag = self.next_tag;
         self.next_tag += 1;
         self.fates.insert(tag, Fate::Unknown);
-        self.keys.insert(tag, vec![key_of(a), key_of(b)]);
+        self.keys.insert(tag, vec![txn_key(a), txn_key(b)]);
         // The tag's low byte goes first, so that the records spread over the cuts of `02`.
         let txn = TxnId(u128::from(tag).rotate_right(8));
         let mut coord = Coordinator::new(txn, (u128::from(client) + 1, 1), at, local);
         let put = || IntentOp::Put { value_type: VALUE_TYPE, value: tag_value(tag) };
-        let mut writes = vec![(key_of(a), put()), (key_of(b), put())];
-        if self.streams {
-            // The meta of each write, as the server's transactions write it (014 D-114).
-            for (op, key) in [key_of(a), key_of(b)].iter().enumerate() {
-                let (k, value) = changestream::meta_write(key, tag, op as u32);
-                let value_type = teseladb_changestream::HISTORY_VALUE;
-                writes.push((k, IntentOp::Put { value_type, value }));
-            }
-        }
+        let writes = vec![(txn_key(a), put()), (txn_key(b), put())];
         if coord.write(&Table(&self.engine), writes).is_err() {
             self.fates.insert(tag, Fate::Not);
             return;
@@ -335,7 +321,7 @@ impl SplitsWorkload {
             self.readers.remove(&client);
             return;
         }
-        let key = (self.key_of)(r.next);
+        let key = txn_key(r.next);
         let spec = |g| ReadSpec {
             g,
             key: key.clone(),
@@ -365,9 +351,8 @@ impl SplitsWorkload {
     }
 
     fn read_done(&mut self, w: &mut World, client: u32, r: Result<Reply, RangeError>) {
-        let key_of = self.key_of;
         let Some(rd) = self.readers.get_mut(&client) else { return };
-        let key = key_of(rd.next);
+        let key = txn_key(rd.next);
         match r {
             Ok(Reply::Value { value, .. }) => {
                 let tag = value.map(|(_, v)| tag_of(&v).unwrap_or(0));
@@ -398,7 +383,7 @@ impl SplitsWorkload {
             return;
         };
         rd.view.known.insert(rec.txn, learn(&rec));
-        let key = (self.key_of)(rd.next);
+        let key = txn_key(rd.next);
         if let Some(op) = lazy_resolve(&rec, vec![key.clone()])
             && let Some(g) = self.engine.range_of(&key)
         {
@@ -425,9 +410,8 @@ impl SplitsWorkload {
             }
             Asker::Feed(client) => {
                 let batch = w.rng.range(1, 4);
-                let now = self.mark_now(w);
                 if let Some(c) = self.cursors.get_mut(&client) {
-                    c.answered(r, batch, now);
+                    c.answered(r, batch, tag_of);
                 }
             }
         }
@@ -505,10 +489,10 @@ impl SplitsWorkload {
         Ok(())
     }
 
-    /// A mark from a leader's clock, for a cursor that resumes.
+    /// A mark from a leader's clock, for a cursor or a search that begins.
     fn mark_now(&mut self, w: &mut World) -> Hlc {
         let zero = Hlc { physical: 0, logical: 0 };
-        let Some(node) = self.leader_of(w, changestream::START) else { return zero };
+        let Some(node) = self.leader_of(w, changes::START) else { return zero };
         let local = w.local(node);
         let core = self.engine.core();
         w.cluster_core(node, core).and_then(|c| c.read_mark(local)).unwrap_or(zero)
@@ -598,21 +582,21 @@ impl SplitsWorkload {
         search::check(&committed, &unknown, &searchers)
     }
 
-    /// The `changestream_delivery` checker over the cursors.
-    fn check_streams(&self) -> Result<(), Violation> {
+    /// The `changes_delivery` checker over the cursors.
+    fn check_changes(&self) -> Result<(), Violation> {
         let mut committed = Vec::new();
         let mut unknown = Vec::new();
         for (tag, fate) in &self.fates {
             match fate {
                 Fate::Committed(ts) => {
-                    committed.extend(changestream::committed(*tag, *ts, &self.keys_of(*tag)))
+                    committed.extend(changes::committed(*tag, *ts, &self.keys_of(*tag)))
                 }
                 Fate::Unknown => unknown.push((*tag, self.keys_of(*tag))),
                 Fate::Not => {}
             }
         }
         let logs: Vec<_> = self.cursors.values().map(|c| &c.log).collect();
-        changestream::check(&committed, &unknown, &logs)
+        changes::check(&committed, &unknown, &logs)
     }
 
     /// The keys tag `tag` was written on.
@@ -623,10 +607,10 @@ impl SplitsWorkload {
 
 impl Workload for SplitsWorkload {
     fn name(&self) -> &'static str {
-        match (self.search, self.streams) {
+        match (self.search, self.changes) {
             (true, _) if self.vector => VECTOR.name,
             (true, _) => SEARCH.name,
-            (false, true) => STREAMS.name,
+            (false, true) => CHANGES.name,
             (false, false) => PROFILE.name,
         }
     }
@@ -637,7 +621,7 @@ impl Workload for SplitsWorkload {
 
     fn start(&mut self, w: &mut World) {
         self.engine.start(w);
-        let cursors = match (self.search, self.streams) {
+        let cursors = match (self.search, self.changes) {
             (true, _) => SEARCHERS,
             (false, true) => CURSORS,
             (false, false) => 0,
@@ -698,9 +682,9 @@ impl Workload for SplitsWorkload {
     fn finish(&mut self, w: &mut World) -> Result<(), Violation> {
         self.engine.finish(w)?;
         self.check()?;
-        match (self.search, self.streams) {
+        match (self.search, self.changes) {
             (true, _) => self.check_search(),
-            (false, true) => self.check_streams(),
+            (false, true) => self.check_changes(),
             (false, false) => Ok(()),
         }
     }

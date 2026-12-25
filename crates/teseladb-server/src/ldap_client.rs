@@ -19,9 +19,20 @@ use teseladb_auth::ldap::{AuthzTemplate, LdapError, Login, Mapping};
 use teseladb_auth::roles::ADMIN_DB;
 use teseladb_auth::users::RoleName;
 use teseladb_tls::{ClientConfig, Trust};
-use teseladb_wire::commands::LdapLogin;
 
 use crate::cli::Password;
+
+/// What the LDAP server answered to a PLAIN login (013 FR-025, FR-026).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LdapLogin {
+    /// A wrong password, or a user the LDAP server does not know.
+    Refused,
+    /// Logged in; the roles are those of the role of the same name.
+    LoggedIn,
+    /// Logged in with the roles of its LDAP groups (`security.ldap.authz.queryTemplate`): each
+    /// group's DN, a role of `admin`.
+    Authorized(Vec<RoleName>),
+}
 
 /// LDAP's port without TLS.
 const LDAP_PORT: u16 = 389;

@@ -3,19 +3,21 @@
 //! a reactor.
 //!
 //! - The command's thread hands one job to the queue of queries of the pool ([`crate::inference_pool`]) and waits for
-//!   its answer on a channel of its own, as the work handed to the fold threads answers ([`crate::fold_pool`]): the
-//!   reactors go on with their work meanwhile. A full queue answers `EmbeddingInferenceUnavailable`.
+//!   its answer on a channel of its own: the reactors go on with their work meanwhile. A full queue answers `EmbeddingInferenceUnavailable`.
 //! - The job runs the model's encoder ([`teseladb_embed::encoder::job::Encoder::score`]) within a budget whose deadline
 //!   is the operation's `maxTimeMS` and whose cancellation is the operation's, or the command's thread giving up: the
 //!   work in flight stops between two nodes of the graph. Past `maxTimeMS` the answer is `MaxTimeMSExpired`.
-//! - What the tokens of the pairs cost, the special ones included, is given back with the scores so that the
-//!   tenant's `embedTokensPerSecond` counts them.
+//! - The tokens of the pairs, the special ones included, are given back with the scores.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Instant;
 
+use crate::error::{
+    CommandError, EMBEDDING_INFERENCE_UNAVAILABLE, EMBEDDING_MODEL_KIND_MISMATCH,
+    EMBEDDING_MODEL_NOT_FOUND, EMBEDDING_MODEL_NOT_READY, INTERRUPTED, MAX_TIME_MS_EXPIRED,
+};
 use teseladb_embed::encoder::input::TextTokenizer;
 use teseladb_embed::encoder::job::{Embedding, JobError, ScoreRequest, TextOutput};
 use teseladb_embed::tokenizer::stream::Scratch;
@@ -23,14 +25,9 @@ use teseladb_infer::exec::{Budget, Cancellation, Deadline};
 use teseladb_meta::embedding_models::{
     EmbeddingModels, ModelEntry, ModelKind, ModelLevel, ModelState,
 };
-use teseladb_wire::error::{
-    CommandError, EMBEDDING_INFERENCE_UNAVAILABLE, EMBEDDING_MODEL_KIND_MISMATCH,
-    EMBEDDING_MODEL_NOT_FOUND, EMBEDDING_MODEL_NOT_READY, INTERRUPTED, MAX_TIME_MS_EXPIRED,
-};
 
 use crate::embed_prepare::{self, PreparedGraph};
 use crate::inference_pool::{InferencePool, JobFailure, QueueKind, Submission, refusal};
-use crate::tenant_limits::{TenantLimiter, embed_refusal};
 
 /// A tokenizer the inference threads share.
 pub type SharedTokenizer = Arc<dyn TextTokenizer + Send + Sync>;
@@ -170,40 +167,6 @@ fn file_tokenizer(prepared: &Arc<PreparedGraph>) -> SharedTokenizer {
         separator,
         second_type,
     })
-}
-
-/// The `embedTokensPerSecond` of the tenant of a call (026 FR-071, FR-088).
-#[derive(Clone, Copy, Debug)]
-pub struct Quota<'a> {
-    /// The node's limits of the tenants.
-    pub limiter: &'a TenantLimiter,
-    /// The tenant's `embedTokensPerSecond`; 0 is no limit.
-    pub rate: u64,
-    /// The tenant's name, for the error.
-    pub tenant_name: &'a str,
-}
-
-/// [`score`] within the tenant's `embedTokensPerSecond`: a tenant that owes more than the wait its limit allows is
-/// refused before anything is scored, and the tokens of the pairs scored count after.
-///
-/// # Errors
-///
-/// `EmbeddingQuotaExceeded` for a tenant past its limit, and the errors of [`score`].
-pub fn score_within_quota(
-    pool: &InferencePool,
-    tenant: u32,
-    model: &CrossEncoder,
-    pairs: (&str, &[&str]),
-    limits: &Limits,
-    quota: &Quota<'_>,
-) -> Result<Scored, CommandError> {
-    let limiter = quota.limiter;
-    limiter
-        .embed_query(tenant, quota.rate, limiter.now())
-        .map_err(|_| embed_refusal(quota.tenant_name, quota.rate))?;
-    let scored = score(pool, tenant, model, pairs.0, pairs.1, limits)?;
-    limiter.embed_spend(tenant, quota.rate, scored.tokens, limiter.now());
-    Ok(scored)
 }
 
 /// The deadline of a job: `maxTimeMS` of its operation.
@@ -363,11 +326,11 @@ fn scored(answer: JobAnswer, limits: &Limits, model: &str) -> Result<Scored, Com
 mod tests {
     use std::collections::BTreeMap;
 
+    use crate::error::{
+        EMBEDDING_MODEL_KIND_MISMATCH, EMBEDDING_MODEL_NOT_FOUND, EMBEDDING_MODEL_NOT_READY,
+    };
     use teseladb_meta::embedding_models::{
         EmbeddingModels, ModelEntry, ModelKind, ModelLevel, ModelSource, ModelState,
-    };
-    use teseladb_wire::error::{
-        EMBEDDING_MODEL_KIND_MISMATCH, EMBEDDING_MODEL_NOT_FOUND, EMBEDDING_MODEL_NOT_READY,
     };
 
     use super::catalog_entry;

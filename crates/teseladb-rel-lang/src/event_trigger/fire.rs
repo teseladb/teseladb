@@ -7,6 +7,7 @@ use teseladb_rel_catalog::forms::{Form, PgDatabase};
 use teseladb_rel_catalog::increment;
 use teseladb_rel_catalog::lock::ACCESS_EXCLUSIVE;
 use teseladb_rel_core::fmgr::FnState;
+use teseladb_rel_core::ids::pg_database;
 use teseladb_rel_core::services::{Isolation, WaitPolicy};
 use teseladb_rel_core::trigger::EventTriggerData;
 use teseladb_rel_core::{FnCall, Oid, Session, SqlResult};
@@ -150,11 +151,12 @@ fn forget_login(s: &mut Session) -> SqlResult<()> {
     // The last of them is gone: the next sessions do not look for them. If somebody is making one, it is left as it is.
     let id = s.database;
     if s.txn().lock_table(s, id, ACCESS_EXCLUSIVE, WaitPolicy::Skip)? && !has(s, Event::Login)? {
-        let row = database(s)?;
-        if row.dathasloginevt {
-            let row = PgDatabase { dathasloginevt: false, ..row };
-            s.catalog().update(s, PgDatabase::CATALOG, row.row())?;
-        }
+        let filter = [(pg_database::OID, id.into())];
+        s.catalog().update_in_place(s, PgDatabase::CATALOG, &filter, &|row| {
+            let row = PgDatabase::of(row)?;
+            let without = |row| PgDatabase { dathasloginevt: false, ..row }.row();
+            Ok(row.dathasloginevt.then(|| without(row)))
+        })?;
     }
     Ok(())
 }

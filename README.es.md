@@ -347,16 +347,16 @@ El servidor MCP tiene las herramientas de base de datos de MongoDB MCP Server, c
 Arranca en solo lectura: las herramientas que escriben aparecen cuando las activas con el parámetro de clúster
 `mcpOptions`. Un cliente MCP puede hablar con `https://<nodo>:27080/mcp` con la clave en `Authorization: Bearer`, o
 lanzar el servidor por stdio. Con Docker, esta es la entrada para los `mcpServers` de tu cliente, como Claude Desktop,
-Claude Code o Cursor; cambia `tdb_…` por tu clave.
+Claude Code o Cursor; pon ahí un papel de SQL y su contraseña.
 
 ```json
 {
   "mcpServers": {
     "teseladb": {
       "command": "docker",
-      "args": ["exec", "-i", "-e", "TESELADB_API_KEY", "teseladb", "teseladb", "mcp",
-               "--uri", "https://127.0.0.1:27080", "--tlsCAFile", "/data/pki/ca.pem"],
-      "env": { "TESELADB_API_KEY": "tdb_…" }
+      "args": ["exec", "-i", "-e", "TESELADB_USER", "-e", "TESELADB_PASSWORD", "teseladb",
+               "teseladb", "mcp", "--uri", "https://127.0.0.1:27080", "--tlsCAFile", "/data/pki/ca.pem"],
+      "env": { "TESELADB_USER": "agent", "TESELADB_PASSWORD": "<contraseña>" }
     }
   }
 }
@@ -526,7 +526,6 @@ crates/   las bibliotecas del workspace: lógica sin E/S, entrada y salida, el m
 tools/    herramientas de desarrollo que no van en el binario: el simulador, el benchmark y los generadores de tablas
 scripts/  puertas de calidad y scripts de publicación
 spec/tla/ modelos TLA+
-docs/     notas de arquitectura para quien mantiene el código, como la del SQL nativo (docs/native-sql.md, en inglés)
 docker/   la imagen de publicación
 ```
 

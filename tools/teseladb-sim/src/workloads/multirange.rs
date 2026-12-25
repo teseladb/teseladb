@@ -1430,8 +1430,7 @@ pub(crate) fn record_answer(
             | RangeError::ReadUncertain { .. }
             | RangeError::NoSuchTransaction
             | RangeError::Fenced
-            | RangeError::KeyLocked
-            | RangeError::EntryLost,
+            | RangeError::KeyLocked,
         ) => unreachable!("the workload runs no transactions, change streams, fences nor barriers"),
         // Refused before anything was proposed: it imposes nothing.
         Err(RangeError::NotLeader { hint }) => {
@@ -1455,7 +1454,7 @@ pub(crate) fn record_answer(
         }
         // No answer on whether it was applied: it may take effect later (it has no end in
         // the history), and the client stopped waiting for it.
-        Err(e @ (RangeError::Timeout | RangeError::Unavailable)) => {
+        Err(e @ (RangeError::Timeout | RangeError::Unavailable | RangeError::EntryLost)) => {
             rec.result = OpResult::Unknown;
             rec.error = Some(format!("{e:?}"));
             rec.ended = Some(now);

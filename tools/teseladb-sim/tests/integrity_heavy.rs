@@ -7,13 +7,13 @@
 //!   the clock whether or not anything vouched for it). After the heal a node that restarted
 //!   waited for its wall clock to pass a bound seconds ahead, and with a third node lost no write
 //!   was answered (005 FR-003, FR-006).
-//! - `changestream` 160 and 683, `search` 381: a merge froze a range and was then given up; the
+//! - `changes` 160 and 683 (which followed documents then), `search` 381: a merge froze a range and was then given up; the
 //!   statements its frozen range refused waited for good for the route to change, so no
 //!   transaction committed after the heal (008).
 //! - `multirange` 1 569 and `splits` 1 392 of the `heavy` plan (at its usual rate), found while
 //!   checking the fix above: a node whose wall clock had jumped and that nothing vouched for gave
 //!   reads marks from it, which raised the cluster time the same way (005 FR-006).
-//! - `changestream` 87 and 304: cursors that could not read until the heal caught up one second
+//! - `changes` 87 and 304: cursors that could not read until the heal caught up one second
 //!   of history per read and never reached the transactions committed after it; a range's
 //!   answer is now bounded by bytes instead of a window of time (014 FR-003, T027).
 
@@ -29,10 +29,10 @@ fn the_seeds_of_the_integrity_run_pass() {
         ("multirange", 313),
         ("splits", 712),
         ("relocate", 999),
-        ("changestream", 87),
-        ("changestream", 304),
-        ("changestream", 160),
-        ("changestream", 683),
+        ("changes", 87),
+        ("changes", 304),
+        ("changes", 160),
+        ("changes", 683),
         ("search", 381),
     ];
     for (workload, seed) in seeds {

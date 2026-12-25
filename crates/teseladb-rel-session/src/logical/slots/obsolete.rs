@@ -5,17 +5,16 @@ use teseladb_rel_core::{Session, Severity, SqlError, SqlResult, states};
 
 use super::{Invalidation, Slot, sweep};
 use crate::channel::Stop;
-use crate::logical::{node, shown};
+use crate::logical::{Lsn, history, node, shown};
 use crate::node::{Ask, peers};
 
 const TIMEOUT: &str = "idle_replication_slot_timeout";
 const SECOND: i64 = 1_000_000;
 
 /// The moment at which the slots are looked at.
-#[derive(Clone, Copy)]
 struct Moment {
-    /// The end of the log.
-    log: teseladb_hlc::Hlc,
+    /// The places whose changes are not kept.
+    lost: Vec<Lsn>,
     now: i64,
     /// How long a slot can be idle, in seconds; 0 for ever.
     timeout: i64,
@@ -23,11 +22,11 @@ struct Moment {
 
 impl Moment {
     /// Why a slot is of no use, if it is so: `DetermineSlotInvalidationCause`.
-    fn cause(self, slot: &Slot) -> Option<Invalidation> {
+    fn cause(&self, slot: &Slot) -> Option<Invalidation> {
         if slot.invalidated.is_some() || slot.restart == 0 {
             return None;
         }
-        if !node::has_history(self.log, slot.restart) {
+        if self.lost.contains(&slot.restart) {
             return Some(Invalidation::WalRemoved);
         }
         let idle = self.timeout != 0
@@ -37,7 +36,7 @@ impl Moment {
     }
 
     /// `ReportSlotInvalidation`.
-    fn report(self, s: &mut Session, slot: &Slot, why: Invalidation) {
+    fn report(&self, s: &mut Session, slot: &Slot, why: Invalidation) {
         let text = match slot.active {
             0 => format!("invalidating obsolete replication slot \"{}\"", slot.name),
             by => format!("terminating process {by} to release replication slot \"{}\"", slot.name),
@@ -66,9 +65,10 @@ impl Moment {
 /// The slots cannot be read or written.
 pub fn invalidate(s: &mut Session) -> SqlResult<()> {
     sweep::<Slot>(s)?;
-    let log = node::shared(s)?.cluster.now();
-    let moment = Moment { log, now: s.env().now(), timeout: s.guc.int(TIMEOUT, 0) };
-    if node::all::<Slot>(s)?.iter().all(|slot| moment.cause(slot).is_none()) {
+    let slots = node::all::<Slot>(s)?;
+    let lost = history::lost(&*node::shared(s)?, &slots)?;
+    let moment = Moment { lost, now: s.env().now(), timeout: s.guc.int(TIMEOUT, 0) };
+    if slots.iter().all(|slot| moment.cause(slot).is_none()) {
         return Ok(());
     }
     let mut found = Vec::new();
@@ -98,29 +98,22 @@ pub fn invalidate(s: &mut Session) -> SqlResult<()> {
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
-    use teseladb_hlc::Hlc;
-
     use super::*;
-    use crate::logical::position;
-
-    const DAY_MS: u64 = 86_400_000;
 
     #[test]
     fn a_slot_is_of_use_while_its_history_is_kept_and_it_is_used() {
-        let log = Hlc { physical: 10 * DAY_MS, logical: 0 };
-        let moment = Moment { log, now: 100 * SECOND, timeout: 60 };
-        let at = |ms: u64| position(Hlc { physical: ms, logical: 0 });
+        let (lost, fresh) = (5, 9);
+        let moment = Moment { lost: vec![1, lost], now: 100 * SECOND, timeout: 60 };
         let slot = |restart, inactive_since| Slot { restart, inactive_since, ..Slot::default() };
-        let fresh = at(10 * DAY_MS - 1_000);
         assert_eq!(moment.cause(&slot(fresh, 0)), None);
         assert_eq!(moment.cause(&slot(fresh, 41 * SECOND)), None);
         assert_eq!(moment.cause(&slot(fresh, 40 * SECOND)), Some(Invalidation::IdleTimeout));
-        let forever = Moment { timeout: 0, ..moment };
+        let forever = Moment { timeout: 0, lost: Vec::new(), ..moment };
         assert_eq!(forever.cause(&slot(fresh, 1)), None);
-        assert_eq!(moment.cause(&slot(at(5 * DAY_MS), 0)), Some(Invalidation::WalRemoved));
+        assert_eq!(moment.cause(&slot(lost, 0)), Some(Invalidation::WalRemoved));
         // One that needs nothing, and one that was marked before.
         assert_eq!(moment.cause(&slot(0, 1)), None);
-        let marked = Slot { invalidated: Some(Invalidation::IdleTimeout), ..slot(at(1), 1) };
+        let marked = Slot { invalidated: Some(Invalidation::IdleTimeout), ..slot(1, 1) };
         assert_eq!(moment.cause(&marked), None);
     }
 }

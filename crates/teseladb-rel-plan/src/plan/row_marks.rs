@@ -16,12 +16,13 @@ use crate::prep::jointree::relids_in_from;
 /// `preprocess_rowmarks`: which rows are locked, and which have to be found again if another transaction changed the one that
 /// is written.
 pub(super) fn preprocess_rowmarks(p: &mut Planner<'_>, root: RootId) -> SqlResult<()> {
-    let parse = p.st[root].parse.clone();
+    let parse = &p.st[root].parse;
     let writes =
         matches!(parse.command_type, CmdType::CmdUpdate | CmdType::CmdDelete | CmdType::CmdMerge);
     if parse.row_marks.is_empty() && !writes {
         return Ok(());
     }
+    let parse = parse.clone();
     if let Some(Node::RowMarkClause(first)) = parse.row_marks.first() {
         // The one that wrote the query could not see it when the lock is of a view.
         check_select_locking(&parse, first.strength)?;

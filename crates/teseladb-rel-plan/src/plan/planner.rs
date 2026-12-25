@@ -93,8 +93,8 @@ pub fn plan(
         fraction = if fraction >= 1.0 { 0.0 } else { fraction.max(1e-10) };
     }
     let p = &mut Planner { s, st: &mut st };
-    let head =
-        Query { target_list: Vec::new(), rtable: Vec::new(), jointree: None, ..query.clone() };
+    let mut query = query;
+    let head = head_of(&mut query);
     let has_returning = !query.returning_list.is_empty();
     let root = subquery_planner(p, query, Level { fraction, ..Level::default() })?;
     let last = fetch_upper_rel(p.st, root, UpperRel::Final, &Relids::new());
@@ -168,6 +168,18 @@ pub fn plan(
         stmt_len: head.stmt_len,
         ..PlannedStmt::default()
     })
+}
+
+/// A query without what comes out of it, its tables and its conditions, which are the most of it.
+fn head_of(query: &mut Query) -> Query {
+    let targets = std::mem::take(&mut query.target_list);
+    let tables = std::mem::take(&mut query.rtable);
+    let permissions = std::mem::take(&mut query.rteperminfos);
+    let from = query.jointree.take();
+    let head = query.clone();
+    (query.target_list, query.rtable, query.rteperminfos) = (targets, tables, permissions);
+    query.jointree = from;
+    head
 }
 
 /// The kinds of paths the settings ask for.
@@ -254,9 +266,9 @@ pub fn subquery_planner(p: &mut Planner<'_>, query: Query, level: Level) -> SqlR
         flatten_union_all(p, root)?;
     }
     p.st[root].has_having_qual = p.st[root].parse.having_qual.is_some();
-    for (i, node) in p.st[root].parse.rtable.clone().iter().enumerate() {
+    let r = &mut p.st[root];
+    for (i, node) in r.parse.rtable.iter().enumerate() {
         let Node::RangeTblEntry(rte) = node else { continue };
-        let r = &mut p.st[root];
         r.has_lateral_rtes |= rte.lateral;
         r.qual_security_level = r.qual_security_level.max(rte.security_quals.len() as u32);
         if rte.rtekind == RTEKind::RteGroup {
@@ -286,11 +298,11 @@ pub fn subquery_planner(p: &mut Planner<'_>, query: Query, level: Level) -> SqlR
 
 /// Who cannot read a view cannot learn what it has from how it is planned.
 fn check_views(p: &mut Planner<'_>, root: RootId) -> SqlResult<()> {
-    for node in p.st[root].parse.rtable.clone() {
+    let parse = &p.st[root].parse;
+    for node in &parse.rtable {
         let Node::RangeTblEntry(rte) = node else { continue };
         if rte.perminfoindex != 0 && rte.relkind == RELKIND_VIEW {
-            let info = permission_info(&p.st[root].parse.rteperminfos, &rte)?.clone();
-            check_permissions(p.s, &info)?;
+            check_permissions(p.s, permission_info(&parse.rteperminfos, rte)?)?;
         }
     }
     Ok(())
@@ -613,7 +625,9 @@ fn grouping_planner(p: &mut Planner<'_>, root: RootId, fraction: f64) -> SqlResu
         query_steps(p, root, limit_tuples)?
     };
     let last = fetch_upper_rel(p.st, root, UpperRel::Final, &Relids::new());
-    let query = p.st[root].parse.clone();
+    let parse = &mut p.st[root].parse;
+    let reads = parse.command_type == CmdType::CmdSelect;
+    let query = if reads { head_of(parse) } else { parse.clone() };
     let limited = limit_needed(&query)?;
     let limit: Vec<_> = query.limit_offset.iter().chain(&query.limit_count).cloned().collect();
     mode::finish(p, root, (current, last), (limited, &limit))?;

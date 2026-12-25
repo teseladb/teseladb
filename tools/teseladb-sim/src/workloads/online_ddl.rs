@@ -34,8 +34,9 @@ const THINKS_MS: u64 = 60;
 /// Of every so many milliseconds, those in which transactions that write begin. A reader cannot tell a write of just after
 /// its snapshot from one of before, with the clocks of two nodes, and gives an error: only in the rest does it read.
 const WRITERS_MS: (u64, u64) = (1300, 2000);
-/// When a run without faults, which nothing heals, is over its changes.
-const CALM: Nanos = Nanos::from_secs(15);
+/// When a run without faults, which nothing heals, is over its changes: both indexes are made after it, and the steps that a
+/// run has by default end some seconds later.
+const CALM: Nanos = Nanos::from_secs(6);
 /// The indexes, with what makes each one.
 const INDEXES: [(&str, &str); 2] = [
     ("t_n", "create index concurrently t_n on t (n)"),
@@ -85,6 +86,9 @@ struct Script {
     founded: bool,
     made: bool,
     healed: bool,
+    /// Whether the table was there at the last fault. A cluster whose creation was cut has to undo it first, row by row, and
+    /// the rest of the run may not be enough for that and for the indexes.
+    due: bool,
     doing: BTreeMap<usize, Doing>,
     indexes: [State; 2],
     /// The last value given of the column of the unique index.
@@ -109,6 +113,7 @@ impl Script {
             founded: false,
             made: false,
             healed: false,
+            due: false,
             doing: BTreeMap::new(),
             indexes: [State::Absent; 2],
             last: ROWS,
@@ -119,6 +124,11 @@ impl Script {
             audits: 0,
             wrong: None,
         }
+    }
+
+    /// There are no more faults.
+    fn calm(&mut self) {
+        (self.healed, self.due) = (true, self.made);
     }
 
     fn is_doing(&self, what: impl Fn(&Doing) -> bool) -> bool {
@@ -247,12 +257,16 @@ impl driver::Script<Plan, Report> for Script {
             ];
             (Doing::Make, Plan::Run(works))
         } else {
-            self.healed |= w.heal_at.is_none() && w.now() >= CALM;
+            if w.heal_at.is_none() && w.now() >= CALM && !self.healed {
+                self.calm();
+            }
             let writers = w.now().as_millis() % WRITERS_MS.1 < WRITERS_MS.0;
             let free = !self.is_doing(|d| matches!(d, Doing::Change(..)));
             let changes = free && (self.healed || w.rng.chance(0.5));
             match changes.then(|| self.change(w)).flatten() {
                 Some(change) => change,
+                // A change waits for every transaction that is older: nobody begins one until they are made.
+                None if self.healed && self.indexes != [State::Public; 2] => return Plan::Tend,
                 None if self.healed || !writers || w.rng.chance(0.4) => {
                     (Doing::Read, Script::read(w))
                 }
@@ -338,6 +352,11 @@ impl Workload for OnlineDdl {
         true
     }
 
+    fn heals_for(&self, sim_time: Nanos) -> Nanos {
+        // Both indexes may have to be dropped and made, and each change waits several times for the others.
+        crate::HEAL_PERIOD.max(Nanos(sim_time.0 / 2))
+    }
+
     fn start(&mut self, w: &mut World) {
         self.driver.start(w);
     }
@@ -364,7 +383,7 @@ impl Workload for OnlineDdl {
     }
 
     fn on_heal(&mut self, _w: &mut World) {
-        self.script.healed = true;
+        self.script.calm();
     }
 
     fn finish(&mut self, w: &mut World) -> Result<(), Violation> {
@@ -383,8 +402,8 @@ impl Workload for OnlineDdl {
         if let Some(detail) = s.wrong.take() {
             return Err(Violation::safety(NAME, detail));
         }
-        if s.audits == 0 {
-            let detail = format!("nobody read both indexes after the last fault: {s:?}");
+        if s.due && s.audits == 0 && s.indexes != [State::Public; 2] {
+            let detail = format!("the indexes are not there after the last fault: {s:?}");
             return Err(Violation::liveness(NAME, detail));
         }
         Ok(())

@@ -302,6 +302,13 @@ fn analyze_as_owner(
         for index in &indexes {
             update_relation(s, index.index.oid, (index.fraction * sample.total).ceil(), None)?;
         }
+        // One whose entries are the rows of the table is not among them, and has them all.
+        let is_apart = |oid: &&Oid| !indexes.iter().any(|on| on.index.oid == **oid);
+        if is_stored {
+            for index in rel.indexes.iter().filter(is_apart) {
+                update_relation(s, *index, sample.total, None)?;
+            }
+        }
     } else if rel.kind == pg_class::RELKIND_PARTITIONED_TABLE {
         update_relation(s, rel.oid, sample.total, Some(!rel.indexes.is_empty()))?;
     }
@@ -380,8 +387,6 @@ pub fn update_relation(
     has_index: Option<bool>,
 ) -> SqlResult<()> {
     let rel = s.relation(relation)?;
-    let row = &rel.row;
-    let mut new = row.with(pg_class::RELTUPLES, Some((rows as f32).into()));
     let stored = matches!(
         rel.kind,
         pg_class::RELKIND_RELATION | pg_class::RELKIND_MATVIEW | pg_class::RELKIND_INDEX
@@ -396,18 +401,21 @@ pub fn update_relation(
         // As the reference says that there is nothing in it.
         -1
     };
-    new = new.with(pg_class::RELPAGES, Some(count.into()));
-    if stored && rel.kind != pg_class::RELKIND_INDEX {
-        new = new
-            .with(pg_class::RELALLVISIBLE, Some(count.into()))
-            .with(pg_class::RELALLFROZEN, Some(count.into()));
-    }
-    if has_index == Some(false) {
-        new = new.with(pg_class::RELHASINDEX, Some(false.into()));
-    }
-    if new == **row {
-        return Ok(());
-    }
+    let change = |row: &Row| {
+        let mut new = row
+            .with(pg_class::RELTUPLES, Some((rows as f32).into()))
+            .with(pg_class::RELPAGES, Some(count.into()));
+        if stored && rel.kind != pg_class::RELKIND_INDEX {
+            new = new
+                .with(pg_class::RELALLVISIBLE, Some(count.into()))
+                .with(pg_class::RELALLFROZEN, Some(count.into()));
+        }
+        if has_index == Some(false) {
+            new = new.with(pg_class::RELHASINDEX, Some(false.into()));
+        }
+        Ok((new != *row).then_some(new))
+    };
     let catalog = s.catalog();
-    catalog.update(s, pg_class::RELATION_RELATION_ID, new)
+    let filter = [(pg_class::OID, relation.into())];
+    catalog.update_in_place(s, pg_class::RELATION_RELATION_ID, &filter, &change)
 }

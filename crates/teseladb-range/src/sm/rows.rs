@@ -56,7 +56,12 @@ impl RangeSm {
             self.resolved.fetch_max(ctx.index, std::sync::atomic::Ordering::SeqCst);
         }
         let live = self.live.saturating_add_signed(live_delta);
-        self.write_txn_entry(versions, (Some(live), None), 0, ctx)
+        self.write_txn_entry(versions, (Some(live), None), 0, ctx)?;
+        // Once they can be read: who counts first and reads after finds them in one or in the other.
+        if let Some(written) = &self.written {
+            written.note_changes(self.core.map_or(0, usize::from), changes);
+        }
+        Ok(())
     }
 
     pub(super) fn apply_sequence(

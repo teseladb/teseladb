@@ -8,7 +8,8 @@ use crate::clustertime_keys::SealedKey;
 use crate::embedding_models::{ModelEntry, ModelKey, NodeInference, StateChange};
 use crate::embedding_providers::ProviderChange;
 use crate::enroll_tokens::{
-    EnrollToken, SECRET_HASH_LEN, TOKEN_ID_LEN, decode_token, decode_use, encode_token,
+    EnrollToken, KEY_HASH_LEN, SECRET_HASH_LEN, TOKEN_ID_LEN, decode_key, decode_token, decode_use,
+    encode_token,
 };
 use crate::indexes::IndexCommand;
 use crate::meta2::Meta2Range;
@@ -105,6 +106,8 @@ pub mod kind {
     pub const SET_NODE_INFERENCE: u16 = 60;
     /// [`super::Group0Command::EndRestore`].
     pub const END_RESTORE: u16 = 61;
+    /// [`super::Group0Command::EnrollNode`].
+    pub const ENROLL_NODE: u16 = 62;
 }
 
 /// Addresses, name and cores of a node.
@@ -389,6 +392,15 @@ pub enum Group0Command {
         /// SHA-256 of the secret the node gave.
         secret_hash: [u8; SECRET_HASH_LEN],
     },
+    /// A node uses an enrollment token for its key, or asks again with the same key.
+    EnrollNode {
+        /// The token's id.
+        id: [u8; TOKEN_ID_LEN],
+        /// SHA-256 of the secret the node gave.
+        secret_hash: [u8; SECRET_HASH_LEN],
+        /// SHA-256 of the node's public key (its SubjectPublicKeyInfo).
+        key_hash: [u8; KEY_HASH_LEN],
+    },
     /// The descriptors go to these Meta2 ranges, which split space `04` in order, the last with
     /// no end (007 FR-014); Group 0 numbers them when it applies the entry.
     HandoffMeta2 {
@@ -640,6 +652,7 @@ impl Group0Command {
             Group0Command::ExpireClusterTimeKey { .. } => kind::EXPIRE_CLUSTER_TIME_KEY,
             Group0Command::CreateEnrollToken(_) => kind::CREATE_ENROLL_TOKEN,
             Group0Command::ConsumeEnrollToken { .. } => kind::CONSUME_ENROLL_TOKEN,
+            Group0Command::EnrollNode { .. } => kind::ENROLL_NODE,
             Group0Command::HandoffMeta2 { .. } => kind::HANDOFF_META2,
             Group0Command::Meta2Seeded { .. } => kind::META2_SEEDED,
             Group0Command::RestoreCatalog { .. } => kind::RESTORE_CATALOG,
@@ -798,6 +811,9 @@ impl Group0Command {
             Group0Command::CreateEnrollToken(t) => encode_token(t, &mut e),
             Group0Command::ConsumeEnrollToken { id, secret_hash } => {
                 e.raw(id).raw(secret_hash);
+            }
+            Group0Command::EnrollNode { id, secret_hash, key_hash } => {
+                e.raw(id).raw(secret_hash).raw(key_hash);
             }
         }
         e.finish()
@@ -970,6 +986,10 @@ impl Group0Command {
             kind::CONSUME_ENROLL_TOKEN => {
                 let (id, secret_hash) = decode_use(&mut d)?;
                 Group0Command::ConsumeEnrollToken { id, secret_hash }
+            }
+            kind::ENROLL_NODE => {
+                let (id, secret_hash) = decode_use(&mut d)?;
+                Group0Command::EnrollNode { id, secret_hash, key_hash: decode_key(&mut d)? }
             }
             kind::IDEMPOTENT => {
                 let req = RequestId { origin: NodeId(d.u64()?), id: d.u64()? };

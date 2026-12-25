@@ -14,12 +14,12 @@ mod write;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ops::Range;
+use std::ops::{Bound, Range};
 use std::rc::{Rc, Weak};
 
 use teseladb_hlc::Hlc;
 use teseladb_range::host::{RangeError, Reply, TxnOp};
-use teseladb_range::intents::{TxnId, TxnRecord, TxnStatus, record_key, succ};
+use teseladb_range::intents::{ABANDONED_AFTER_MS, TxnId, TxnRecord, TxnStatus, record_key, succ};
 use teseladb_range::push::{Known, RowView, TxnView};
 use teseladb_range::rows::record::RecordChange;
 use teseladb_range::rows::{RowEnd, RowOp, RowReply, Span, Undone};
@@ -29,6 +29,7 @@ use teseladb_rel_core::states;
 use teseladb_txn::record::{HEARTBEAT_EVERY_MS, Spans};
 
 use crate::port::{Ask, Cluster};
+use crate::size::Measurer;
 use crate::stall::Stall;
 use ids::{holder_id, txn_id};
 use orders::{Exhausted, Orders};
@@ -43,6 +44,8 @@ pub use write::{Name, Put, Wants, Written};
 const KEYS: usize = 1_000;
 /// How many times something that has to be tried again is, before the statement fails.
 const TRIES: usize = 10_000;
+/// For how long after its record heard of it nobody can have undone the transaction, whatever the clocks differ.
+const STANDS_MS: u64 = ABANDONED_AFTER_MS / 2;
 
 /// The transaction once it has a number.
 #[derive(Clone, Copy, Debug)]
@@ -80,6 +83,8 @@ pub struct Client {
     holder: Option<u32>,
     /// The number of the transaction it reads for, 0 if that one has none: it does nothing else.
     reads_for: Option<u64>,
+    /// When the record of that one had last heard of it.
+    heard: Hlc,
     /// The other one of the session, which has to go on while this one waits.
     partner: Weak<RefCell<Client>>,
     /// The wait in course.
@@ -162,6 +167,7 @@ impl Client {
             undone: BTreeMap::new(),
             holder: None,
             reads_for: None,
+            heard: Hlc { physical: 0, logical: 0 },
             partner: Weak::new(),
             stall: Stall::default(),
             trying: None,
@@ -196,10 +202,32 @@ impl Client {
         b.borrow_mut().partner = Rc::downgrade(a);
     }
 
+    /// A short transaction in the middle of another of the session, which goes on while this one waits.
+    pub fn within(outer: &Rc<RefCell<Client>>) -> Client {
+        let (cluster, schema) = {
+            let outer = outer.borrow();
+            (outer.cluster.clone(), outer.schema.clone())
+        };
+        Client { partner: Rc::downgrade(outer), schema, ..Client::new(cluster) }
+    }
+
+    /// Whether it wrote or locked a key, though it may have undone it.
+    pub fn has_touched(&self, key: &[u8]) -> bool {
+        self.keys.contains_key(key)
+    }
+
+    /// The transaction and what it undid, if it wrote or locked something in an interval.
+    pub(crate) fn whose_in(&self, (start, end): (&[u8], &[u8])) -> Option<Measurer> {
+        let of_span = (Bound::Included(start), Bound::Excluded(end));
+        let touched = start < end && self.keys.range::<[u8], _>(of_span).next().is_some();
+        let id = self.whose().filter(|_| touched)?;
+        Some((id, self.orders.undone().clone()))
+    }
+
     fn beat_partner(&self) -> SqlResult<()> {
         // One that is borrowed is doing something, which already says that it goes on.
         match self.partner.upgrade().as_ref().and_then(|p| p.try_borrow_mut().ok()) {
-            Some(mut partner) => partner.beat_own(),
+            Some(mut partner) => partner.beat(),
             None => Ok(()),
         }
     }
@@ -376,18 +404,50 @@ impl Client {
 
     fn beat_own(&mut self) -> SqlResult<()> {
         let now = self.cluster.now();
-        let Some(own) = &mut self.own else { return Ok(()) };
+        let Some(own) = self.own else { return Ok(()) };
         if now.physical < own.beat.physical.saturating_add(HEARTBEAT_EVERY_MS) {
             return Ok(());
         }
-        own.beat = now;
         if self.trying.is_some() {
-            return self.attempting();
+            self.attempting()?;
+        } else {
+            let (spans, undone) = (self.spans.intervals(), self.orders.undone().clone());
+            match self.record(RecordChange::Heartbeat { spans, undone })? {
+                Ok(r) if r.status == TxnStatus::Pending => {}
+                Ok(_) => return Err(lost()),
+                Err(e) => return Err(failed(&e)),
+            }
         }
-        let (spans, undone) = (self.spans.intervals(), self.orders.undone().clone());
-        match self.record(RecordChange::Heartbeat { spans, undone })? {
-            Ok(r) if r.status == TxnStatus::Pending => Ok(()),
-            Ok(_) => Err(lost()),
+        // Only once its record has it: one that was undone finds it out each time that it is asked.
+        self.own = Some(Own { beat: now, ..own });
+        Ok(())
+    }
+
+    /// Says that the transaction goes on after something it did in the ranges, and finds out whether it does: what a read
+    /// did not find may be what whoever undid the transaction took away.
+    ///
+    /// # Errors
+    ///
+    /// Another node undid it, so the answer does not count.
+    pub(super) fn go_on(&mut self) -> SqlResult<()> {
+        match self.reads_for.filter(|xid| *xid != 0) {
+            Some(xid) => self.stands(txn_id(xid)),
+            None => self.beat(),
+        }
+    }
+
+    /// Whether the transaction it reads for goes on, which is the one that says so to its record.
+    fn stands(&mut self, txn: TxnId) -> SqlResult<()> {
+        if self.cluster.now().physical < self.heard.physical.saturating_add(STANDS_MS) {
+            return Ok(());
+        }
+        match self.one(record_key(txn), TxnOp::ReadRecord { txn })? {
+            Ok(Reply::Record(r)) if r.status != TxnStatus::Aborted => {
+                self.heard = r.heartbeat_ts;
+                Ok(())
+            }
+            Ok(Reply::Record(_)) => Err(lost()),
+            Ok(other) => Err(unexpected(&other)),
             Err(e) => Err(failed(&e)),
         }
     }

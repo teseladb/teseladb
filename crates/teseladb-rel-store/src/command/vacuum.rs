@@ -426,6 +426,8 @@ fn lazy(s: &mut Session, rel: &Rc<Relation>, to: &Asked) -> SqlResult<()> {
         gather_indexes(s, rel)?;
     }
     count(s, rel)?;
+    // Who is told reads how many rows there are.
+    s.txn().command_counter_increment(s)?;
     report(s, rel.oid, Work::Vacuum);
     Ok(())
 }

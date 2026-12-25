@@ -6,12 +6,14 @@ use std::rc::Rc;
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::pipeline::{ParamTypes, Params, Pipeline};
 use teseladb_rel_nodes::{CURSOR_OPT_PARALLEL_OK, Node};
+use teseladb_rel_txn::xact::block;
 use teseladb_sqlwire::rel::message::Body;
 use teseladb_sqlwire::rel::out;
 
 use super::output::{self, ToClient};
 use super::{
-    State, check_block, ends_block, finish_command, only_command, params, start_command, utility,
+    State, check_block, ends_block, finish_command, logged, only_command, params, start_command,
+    utility,
 };
 use crate::channel::{self, Channel};
 use crate::encoding;
@@ -39,6 +41,7 @@ pub(super) fn parse(s: &mut Session, mut body: Body<'_>) -> SqlResult<()> {
     let query = text(s, &channel, query)?;
     let parse = s.slot::<Pipeline>().parse;
     let mut statements = parse(s, &query)?;
+    super::trees::raw(s, &statements);
     if statements.len() > 1 {
         let message = "cannot insert multiple commands into a prepared statement";
         return Err(SqlError::new(states::SYNTAX_ERROR, message));
@@ -55,8 +58,13 @@ pub(super) fn parse(s: &mut Session, mut body: Body<'_>) -> SqlResult<()> {
     } else {
         prepare::store(s, &name, source, false)?;
     }
-    s.txn().command_counter_increment(s)?;
-    channel.write(s, out::parse_complete)
+    // A block that failed has no commands to count: only what ends it, or nothing at all, comes this far.
+    if !block::is_aborted_transaction_block_state(s) {
+        s.txn().command_counter_increment(s)?;
+    }
+    channel.write(s, out::parse_complete)?;
+    logged::parse_ended(s, &name, &query);
+    Ok(())
 }
 
 fn source(s: &mut Session, name: &str) -> SqlResult<Rc<Source>> {
@@ -133,7 +141,9 @@ pub(super) fn bind(s: &mut Session, mut body: Body<'_>) -> SqlResult<()> {
     portal::start(s, &portal)
         .and_then(|()| portal::set_formats(&portal, &formats))
         .map_err(|e| params::with_params(s, e, &portal_name, &params))?;
-    channel.write(s, out::bind_complete)
+    channel.write(s, out::bind_complete)?;
+    logged::bind_ended(s, &portal_name, &portal);
+    Ok(())
 }
 
 fn values(
@@ -202,6 +212,8 @@ pub(super) fn execute(s: &mut Session, mut body: Body<'_>) -> SqlResult<()> {
     let of_transaction = matches!(command, Some(Node::TransactionStmt(_)));
     activity::running(s, &portal.text);
     start_command(s)?;
+    let is_fetch = !portal.is_at_start();
+    let was_logged = logged::portal(s, &name, &portal, is_fetch);
     check_block(s, ends)?;
     s.check()?;
     let count = if count <= 0 { portal::ALL } else { i64::from(count) };
@@ -219,9 +231,12 @@ pub(super) fn execute(s: &mut Session, mut body: Body<'_>) -> SqlResult<()> {
     };
     if !ended {
         s.slot::<State>().pipelining = true;
-        return channel.write(s, out::portal_suspended);
+        channel.write(s, out::portal_suspended)?;
+        logged::portal_ended(s, was_logged, &name, &portal, (is_fetch, false));
+        return Ok(());
     }
-    if of_transaction || s.slot::<State>().commit_at_once {
+    let commits = of_transaction || s.slot::<State>().commit_at_once;
+    if commits {
         finish_command(s)?;
     } else {
         s.txn().command_counter_increment(s)?;
@@ -230,7 +245,9 @@ pub(super) fn execute(s: &mut Session, mut body: Body<'_>) -> SqlResult<()> {
     }
     crate::stat::meter::completed(s, portal.tag);
     let text = done.unwrap_or_else(|| Completion::new(portal.tag, 0)).text();
-    channel.write(s, |out| out::command_complete(out, &text))
+    channel.write(s, |out| out::command_complete(out, &text))?;
+    logged::portal_ended(s, was_logged, &name, &portal, (is_fetch, commits));
+    Ok(())
 }
 
 /// `Describe`, of a statement or of a portal.
@@ -245,13 +262,11 @@ pub(super) fn describe(s: &mut Session, mut body: Body<'_>) -> SqlResult<()> {
             let source = source(s, &name)?;
             check_block(s, source.desc().is_none())?;
             let types: Vec<u32> = source.param_types.iter().map(|t| t.0).collect();
-            // The columns are worked out first: the client is told nothing by halves.
-            let origins = output::origins_of_source(s, &source)?;
             channel.write(s, |out| out::parameter_description(out, &types))?;
-            match source.desc() {
-                None => channel.write(s, out::no_data),
-                Some(desc) => output::describe_rows(s, &channel, &desc, &origins, &[]),
-            }
+            let Some(desc) = source.desc() else { return channel.write(s, out::no_data) };
+            // What it reads may be gone, which the client hears after its parameters.
+            let origins = output::origins_of_source(s, &source)?;
+            output::describe_rows(s, &channel, &desc, &origins, &[])
         }
         b'P' => {
             start_command(s)?;

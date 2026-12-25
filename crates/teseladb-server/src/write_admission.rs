@@ -25,9 +25,7 @@ pub const FOOTPRINT_FACTOR: u64 = 10;
 pub fn write_bytes(r: &RemoteReq) -> Option<u64> {
     let len = |b: &[u8]| b.len() as u64;
     match r {
-        RemoteReq::Write { keys, mutation, .. } => {
-            Some(keys.iter().map(|k| len(k)).sum::<u64>() + len(mutation))
-        }
+        RemoteReq::Erase { keys, .. } => Some(keys.iter().map(|k| len(k)).sum()),
         RemoteReq::Txn {
             op: TxnOp::PutIntents { writes, .. } | TxnOp::OnePhase { writes, .. },
             ..
@@ -87,7 +85,6 @@ pub fn core_room() -> Option<u64> {
 mod tests {
     use super::*;
     use teseladb_hlc::Hlc;
-    use teseladb_range::ack::{W, WriteConcern};
     use teseladb_range::intents::TxnId;
 
     const AT: Hlc = Hlc { physical: 1, logical: 0 };
@@ -130,16 +127,7 @@ mod tests {
         let soon = RemoteReq::TxnSoon { op: op.clone(), deadline: None };
         assert_eq!(write_bytes(&soon), Some(17));
         assert_eq!(write_bytes(&RemoteReq::Txn { op, deadline: None }), Some(17));
-        let w = RemoteReq::Write {
-            keys: vec![vec![0; 4], vec![0; 6]],
-            mutation: vec![0; 100],
-            dedup: None,
-            wc: WriteConcern { w: W::Majority, j: true },
-            deadline: None,
-            prepared: Default::default(),
-        };
-        assert_eq!(write_bytes(&w), Some(110));
-        assert_eq!(write_bytes(&RemoteReq::Live), None);
+        assert_eq!(write_bytes(&RemoteReq::RestoreHeld), None);
     }
 
     /// A write that would take more than the core's room is refused with what it needs and the
@@ -155,7 +143,7 @@ mod tests {
             Err(RangeError::ExceededMemory { needed, free: needed - 1 })
         );
         assert_eq!(admit(&r, None), Ok(()));
-        assert_eq!(admit(&RemoteReq::Live, Some(0)), Ok(()));
+        assert_eq!(admit(&RemoteReq::RestoreHeld, Some(0)), Ok(()));
     }
 
     /// A document of 15 MiB with five index entries as long as it fits a core of 2 GiB with half

@@ -18,19 +18,22 @@ use teseladb_raftlog::{CoreStore, Disk, MemDisk, StorageConfig};
 use teseladb_range::ack::{W, WriteConcern};
 use teseladb_range::changed::{ChangedPage, Since};
 use teseladb_range::host::{
-    ChangesReq, DeleteReq, RangeError, RangeHost, ReadSpec, Reply, ReqId, RowsScan, TxnReq,
+    ChangesReq, DeleteReq, RangeError, RangeHost, ReadSpec, Reply, ReqId, RowsScan, TxnOp, TxnReq,
     next_key,
 };
 use teseladb_range::push::TxnView;
 use teseladb_range::pushdown::{self, Program, Room};
 use teseladb_range::read::ReadConcern;
+use teseladb_range::rows::record::RecordChange;
+use teseladb_range::rows::{RowEnd, RowOp};
 use teseladb_range::sm::RangeSm;
+use teseladb_range::written::Written;
 use teseladb_rel_core::error::SqlResult;
 use teseladb_rel_txn::deadlock::{SessionView, Wait};
 use teseladb_rel_txn::locks::Object;
 use teseladb_rel_txn::locks::node::{Blocked, NodeAsk, NodeLocks, Owner};
 use teseladb_rel_txn::port::{Ask, Cluster, Held, History, Page, Part, Pieces, Read, Then};
-use teseladb_rel_txn::size;
+use teseladb_rel_txn::size::{self, Sizes, Writes};
 use teseladb_rel_txn::snapshot::Exported;
 use teseladb_rel_txn::xid::FIRST_GIVEN;
 use teseladb_rel_txn::xid::snapshot::PgSnapshot;
@@ -80,10 +83,38 @@ struct Node {
     later: Vec<(u64, Box<dyn FnOnce()>)>,
     /// What nobody waits for, while it is kept from getting there.
     kept: Option<Vec<Ask>>,
+    /// How many requests the ranges have been sent.
+    asked: usize,
+    /// The first key of each request they have been sent, but for the writes of others, since the last time it was looked at.
+    requests: Vec<Vec<u8>>,
+    /// What its replicas write.
+    written: Arc<Written>,
+    /// What each request was, with its key.
+    heard: Vec<(&'static str, Vec<u8>)>,
+    /// What happens before what a transaction undid is taken away from its keys, once.
+    at_undo: Option<Box<dyn FnOnce()>>,
+    /// Where the rows of each node start, as if each piece was a range that it leads.
+    leaders: Vec<(Vec<u8>, u64)>,
+    /// The node of each session that is not in the first one.
+    seats: Vec<(u64, u64)>,
+    /// The scans, with the session that asked for them, while they are noted.
+    scans: Option<Vec<(u64, Interval)>>,
+    /// Whether the files take one operation in each turn, and not all there are.
+    by_steps: bool,
 }
 
+/// The keys from one to another.
+pub type Interval = (Vec<u8>, Vec<u8>);
+
 /// The cluster from the seat of a session.
-pub struct TestCluster(Rc<RefCell<Node>>, u64);
+pub struct TestCluster(Rc<RefCell<Node>>, u64, Memory);
+
+/// What the sessions of a node know of the sizes, and whether it has the replicas.
+#[derive(Clone, Default)]
+struct Memory {
+    sizes: Rc<Sizes>,
+    is_far: bool,
+}
 
 fn place(name: &str) -> Option<usize> {
     name.strip_prefix("00000003-0000001B-")?.parse::<usize>().ok()?.checked_sub(1)
@@ -106,7 +137,15 @@ impl Node {
             let done = Disk::execute(&mut self.disk, op);
             self.core.on_io_done(done, now);
         }
-        self.host.lsm().borrow_mut().run_io(&mut self.disk, now);
+        let lsm = self.host.lsm().clone();
+        if self.by_steps {
+            let op = lsm.borrow_mut().poll_io(now);
+            if let Some(done) = op.map(|op| Disk::execute(&mut self.disk, op)) {
+                lsm.borrow_mut().on_io_done(done, now);
+            }
+        } else {
+            lsm.borrow_mut().run_io(&mut self.disk, now);
+        }
         for (op, r) in self.core.drain_actions().done {
             self.host.on_done(&mut self.core, op, r);
         }
@@ -123,6 +162,30 @@ impl Node {
             self.turn();
         }
         panic!("request {id} was never answered")
+    }
+}
+
+/// What a request does.
+fn kind_of(op: &TxnOp) -> &'static str {
+    let TxnOp::Rows(op) = op else {
+        return match op {
+            TxnOp::PushByRead { .. } | TxnOp::PushTxn { .. } => "push",
+            TxnOp::ReadRecord { .. } => "look",
+            _ => "other",
+        };
+    };
+    match &**op {
+        RowOp::Write { .. } => "write",
+        RowOp::Lock { .. } => "lock",
+        RowOp::Release { .. } => "release",
+        RowOp::Record { op: RecordChange::Begin { .. }, .. } => "begin",
+        RowOp::Record { op: RecordChange::Heartbeat { .. }, .. } => "beat",
+        RowOp::Record { op: RecordChange::Commit { .. }, .. } => "commit",
+        RowOp::Record { .. } => "record",
+        RowOp::Refresh { .. } => "refresh",
+        RowOp::Peek { .. } => "peek",
+        RowOp::Wait { .. } => "wait",
+        _ => "number",
     }
 }
 
@@ -147,11 +210,13 @@ impl TestCluster {
         };
         let lsm = Rc::new(RefCell::new(Lsm::recover(&lcfg, &mut disk).unwrap().0));
         let mut host = RangeHost::new(lsm.clone(), clock);
+        let written = Arc::new(Written::new(1));
         for (g, start, end) in GROUPS {
             let (start, end) = (start.to_vec(), end.to_vec());
             let mut sm =
                 RangeSm::open(g, start.clone(), end.clone(), lsm.clone(), &mut disk).unwrap();
             sm.set_core(0);
+            sm.count_in(written.clone());
             let desc = GroupDesc { group: g, voters: vec![NodeId(1)], learners: vec![] };
             core.create_group(desc, sm).unwrap();
             host.add_range(g, start, end);
@@ -175,9 +240,18 @@ impl TestCluster {
             sessions: vec![],
             later: vec![],
             kept: None,
+            asked: 0,
+            requests: vec![],
+            written,
+            heard: vec![],
+            at_undo: None,
+            leaders: GROUPS.iter().map(|(_, from, _)| (from.to_vec(), 1)).collect(),
+            seats: vec![],
+            scans: None,
+            by_steps: false,
         };
         (0..1_000).for_each(|_| n.turn());
-        TestCluster(Rc::new(RefCell::new(n)), 0).seat()
+        TestCluster(Rc::new(RefCell::new(n)), 0, Memory::default()).seat()
     }
 
     /// The same cluster for another session.
@@ -191,8 +265,60 @@ impl TestCluster {
             virtual_xid: (session as i32, 1),
             in_transaction: true,
             wait: None,
+            schema: Vec::new(),
         });
-        Rc::new(TestCluster(self.0.clone(), session))
+        Rc::new(TestCluster(self.0.clone(), session, self.2.clone()))
+    }
+
+    /// The same cluster from another node, which has no replica of its ranges.
+    pub fn afar(&self) -> Rc<TestCluster> {
+        let memory = Memory { is_far: true, ..Memory::default() };
+        Rc::new(TestCluster(self.0.clone(), self.1, memory))
+    }
+
+    /// The keys from each of these on, in order, are of a range that a node leads.
+    pub fn lead(&self, leaders: Vec<(Vec<u8>, u64)>) {
+        self.0.borrow_mut().leaders = leaders;
+    }
+
+    /// The node of this session.
+    pub fn sit(&self, node: u64) {
+        self.0.borrow_mut().seats.push((self.1, node));
+    }
+
+    fn node(&self) -> u64 {
+        self.node_of(self.1)
+    }
+
+    /// The node of a session.
+    pub fn node_of(&self, session: u64) -> u64 {
+        let n = self.0.borrow();
+        n.seats.iter().find(|(s, _)| *s == session).map_or(1, |(_, node)| *node)
+    }
+
+    /// Notes the scans from now on, and gives those noted before.
+    pub fn scans(&self) -> Vec<(u64, Interval)> {
+        self.0.borrow_mut().scans.replace(Vec::new()).unwrap_or_default()
+    }
+
+    /// The keys of an interval that a node leads, piece by piece.
+    pub fn led(&self, (start, end): (&[u8], &[u8])) -> Vec<(Interval, u64)> {
+        let leaders = self.0.borrow().leaders.clone();
+        let ends = leaders.iter().skip(1).map(|(from, _)| from.clone()).chain([END.to_vec()]);
+        let piece = |((from, leader), to): ((Vec<u8>, u64), Vec<u8>)| {
+            let (from, to) = (from.max(start.to_vec()), to.min(end.to_vec()));
+            (from < to).then_some(((from, to), leader))
+        };
+        leaders.clone().into_iter().zip(ends).filter_map(piece).collect()
+    }
+
+    /// The keys there are in an interval.
+    pub fn keys(&self, (start, end): (&[u8], &[u8])) -> Vec<Vec<u8>> {
+        let noted = self.0.borrow_mut().scans.take();
+        let read = Read { ts: self.now(), uncertain_to: None, view: TxnView::default() };
+        let (rows, _) = self.scan((start, end), &read, 100_000, false).unwrap().unwrap();
+        self.0.borrow_mut().scans = noted;
+        rows.into_iter().map(|(key, _)| key).collect()
     }
 
     /// What the others see of a session.
@@ -223,11 +349,28 @@ impl TestCluster {
         self.pass(100);
     }
 
+    /// Starts to send to the files what is in memory: each turn of the node does an operation of it.
+    pub fn start_flush(&self) {
+        let mut n = self.0.borrow_mut();
+        n.by_steps = true;
+        n.host.lsm().borrow_mut().flush();
+    }
+
+    /// Whether something of the memory is still on its way to a file.
+    pub fn is_flushing(&self) -> bool {
+        self.0.borrow().host.lsm().borrow().has_frozen()
+    }
+
     /// Leaves something for when some time has gone by, while a session waits.
     pub fn later(&self, ms: u64, run: impl FnOnce() + 'static) {
         let mut n = self.0.borrow_mut();
         let at = n.wall() + ms;
         n.later.push((at, Box::new(run)));
+    }
+
+    /// Leaves something for when the record of a transaction says that it undid something, which is still in its keys.
+    pub fn at_undo(&self, run: impl FnOnce() + 'static) {
+        self.0.borrow_mut().at_undo = Some(Box::new(run));
     }
 
     /// Every node starts again: the memory of the locks is gone.
@@ -263,6 +406,13 @@ impl TestCluster {
         (0..ms).for_each(|_| self.0.borrow_mut().turn());
     }
 
+    /// A long time goes by at once, in which nobody does anything.
+    pub fn leap(&self, ms: u64) {
+        let now = self.0.borrow().now;
+        self.0.borrow_mut().now = now + Nanos::from_millis(ms);
+        self.pass(1_000);
+    }
+
     fn ask(&self, asks: Vec<Ask>, wc: WriteConcern) -> Vec<Result<Reply, RangeError>> {
         let ids = self.submit(asks, wc);
         let mut n = self.0.borrow_mut();
@@ -272,6 +422,9 @@ impl TestCluster {
     /// Sends requests whose answers [`TestCluster::answered`] gives later.
     pub fn submit(&self, asks: Vec<Ask>, wc: WriteConcern) -> Vec<ReqId> {
         let mut n = self.0.borrow_mut();
+        n.asked += asks.len();
+        n.requests.extend(asks.iter().map(|a| a.at.clone()));
+        n.heard.extend(asks.iter().map(|a| (kind_of(&a.op), a.at.clone())));
         let submit = |a: Ask| {
             let (now, wall) = (n.now, n.wall());
             let Node { host, core, .. } = &mut *n;
@@ -292,6 +445,21 @@ impl TestCluster {
             Some(n.replies.remove(at).1)
         };
         ids.iter().map(&mut take).collect()
+    }
+
+    /// How many requests the ranges have been sent.
+    pub fn asked(&self) -> usize {
+        self.0.borrow().asked
+    }
+
+    /// The first key of each request the ranges have been sent since this was asked, reads and sizes too.
+    pub fn take_requests(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.0.borrow_mut().requests)
+    }
+
+    /// The requests the ranges were sent since the last time, reads too: what each one is and its key.
+    pub fn heard(&self) -> Vec<(&'static str, Vec<u8>)> {
+        std::mem::take(&mut self.0.borrow_mut().heard)
     }
 
     /// The wall clock.
@@ -323,6 +491,16 @@ impl TestCluster {
         how: Option<RowsScan>,
     ) -> Result<Reply, RangeError> {
         let mut n = self.0.borrow_mut();
+        if let (Some(scans), Some((end, _))) = (&mut n.scans, &scan) {
+            scans.push((self.1, (key.to_vec(), end.clone())));
+        }
+        n.requests.push(key.to_vec());
+        let kind = match (&how, &scan) {
+            (None, None) => "get",
+            (None, Some(_)) => "scan",
+            (Some(_), _) => "rows",
+        };
+        n.heard.push((kind, key.to_vec()));
         let spec = ReadSpec {
             g: group(key),
             key: key.to_vec(),
@@ -384,6 +562,16 @@ impl Cluster for TestCluster {
     fn forget_route(&self, _: &[u8]) {}
 
     fn send(&self, asks: Vec<Ask>) -> SqlResult<Vec<Result<Reply, RangeError>>> {
+        let undone = |a: &Ask| match &a.op {
+            TxnOp::Rows(op) => {
+                matches!(&**op, RowOp::Release { end: RowEnd::Undone(gone), .. } if !gone.is_empty())
+            }
+            _ => false,
+        };
+        let run = asks.iter().any(undone).then(|| self.0.borrow_mut().at_undo.take()).flatten();
+        if let Some(run) = run {
+            run();
+        }
         Ok(self.ask(asks, WriteConcern { w: W::Majority, j: true }))
     }
 
@@ -392,7 +580,7 @@ impl Cluster for TestCluster {
     }
 
     fn post_after(&self, ask: Ask, then: Then) {
-        let cluster = TestCluster(self.0.clone(), self.1);
+        let cluster = TestCluster(self.0.clone(), self.1, self.2.clone());
         self.later(100, move || {
             let answer = cluster.send(vec![ask]).unwrap().remove(0);
             cluster.post(then(answer));
@@ -522,30 +710,52 @@ impl Cluster for TestCluster {
         Ok(history.whole(from))
     }
 
+    fn sizes(&self) -> Option<Rc<Sizes>> {
+        Some(self.2.sizes.clone())
+    }
+
+    fn writes(&self, (start, end): (&[u8], &[u8])) -> SqlResult<Option<Writes>> {
+        let mut n = self.0.borrow_mut();
+        if !self.2.is_far {
+            return Ok(n.written.of(start).map(Writes::Here));
+        }
+        n.requests.push(start.to_vec());
+        let lsm = n.host.lsm().clone();
+        Ok(Some(Writes::There(lsm.borrow().interval_about(start, end))))
+    }
+
+    fn leaders(&self, span: (&[u8], &[u8])) -> SqlResult<(Vec<u64>, u64)> {
+        Ok((self.led(span).into_iter().map(|(_, leader)| leader).collect(), self.node()))
+    }
+
     fn held(&self, (start, end): (&[u8], &[u8]), view: &TxnView) -> SqlResult<Held> {
         let (looked, lsm) = (self.0.borrow().looked, self.0.borrow().host.lsm().clone());
-        let taken = |from: &[u8], to: &[u8]| Ok(lsm.borrow().interval_about(from, to));
+        let taken = |from: &[u8], to: &[u8]| {
+            self.0.borrow_mut().requests.push(from.to_vec());
+            Ok(lsm.borrow().interval_about(from, to))
+        };
         let mut held = Held::default();
+        // The rows it looks at are for the planner: no session reads them as those of its part.
+        let noted = self.0.borrow_mut().scans.take();
         for (_, first, last) in GROUPS {
             let (from, to) = (start.max(first), end.min(last));
             if from < to {
-                let (keys, bytes) = size::measure(self, (from, to), view, looked, taken)?;
-                held.leaders.push(1);
-                held.keys += keys;
-                held.bytes += bytes;
+                held.add(None, &size::measure(self, (from, to), view, looked, taken)?);
             }
         }
+        self.0.borrow_mut().scans = noted;
+        held.leaders = self.led((start, end)).into_iter().map(|(_, leader)| leader).collect();
+        held.here = self.node();
         Ok(held)
     }
 
     fn pieces(&self, (start, end): (&[u8], &[u8])) -> SqlResult<Vec<Part>> {
         let lsm = self.0.borrow().host.lsm().clone();
-        let part = |(_, from, to): &(GroupId, &[u8], &[u8])| {
-            let (start, end) = (start.max(*from).to_vec(), end.min(*to).to_vec());
+        let part = |((start, end), leader): (Interval, u64)| {
             let pieces = lsm.borrow().block_cuts(&start, &end).len() as u64 + 1;
-            (start < end).then_some(Part { start, end, leader: Some(1), pieces })
+            Part { start, end, leader: Some(leader), here: leader == self.node(), pieces }
         };
-        Ok(GROUPS.iter().filter_map(part).collect())
+        Ok(self.led((start, end)).into_iter().map(part).collect())
     }
 
     fn piece_spans(&self, part: &Part, places: &[u64]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -639,6 +849,10 @@ impl Cluster for TestCluster {
 
     fn sessions(&self) -> SqlResult<Vec<SessionView>> {
         Ok(self.0.borrow().sessions.clone())
+    }
+
+    fn running(&self, pids: &[i32]) -> Vec<(i32, String)> {
+        pids.iter().map(|pid| (*pid, format!("the statement of {pid}"))).collect()
     }
 
     fn sleep_ms(&self, ms: u64) -> SqlResult<()> {

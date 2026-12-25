@@ -448,14 +448,6 @@ fn evaluate_txn(
             let mut intents = Vec::with_capacity(writes.len());
             for ((key, op), v) in writes.iter().zip(versions) {
                 let latest = v.first().map(latest_of);
-                // Faulty variant (009 T028): an index entry held by another transaction's intent
-                // is taken as free. Only a unique index's entries are shared by documents, so two
-                // documents with one value both get its entry.
-                #[cfg(teseladb_bug = "unique_ignores_intents")]
-                let latest = latest.filter(|l| {
-                    let index_entry = key.len() > 12 && key[0] == 1 && key[9..13] != [0; 4];
-                    !(l.intent && index_entry)
-                });
                 let replaces =
                     check_put(key, latest.as_ref(), *txn, *read_ts).map_err(conflict_error)?;
                 intents.push(IntentPut { key: key.clone(), op: op.clone(), replaces });

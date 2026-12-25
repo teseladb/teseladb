@@ -1,6 +1,7 @@
 //! Translated from the parts of utils/cache/lsyscache.c of the reference (see NOTICE) that look for the families of an
 //! operator.
 
+use teseladb_rel_catalog::access_method::builtin_method;
 use teseladb_rel_core::ids::{CacheId, pg_am, pg_amop, pg_operator};
 use teseladb_rel_core::{Oid, Session, SqlResult};
 
@@ -21,6 +22,8 @@ pub const GREATER: i16 = 5;
 pub struct FamilyMember {
     pub family: Oid,
     pub method: Oid,
+    /// Whether the method orders, as the B-tree and those with its handler do.
+    pub ordered: bool,
     pub left: Oid,
     pub right: Oid,
     pub strategy: i16,
@@ -33,9 +36,11 @@ pub fn members_of(s: &mut Session, op: Oid) -> SqlResult<Vec<FamilyMember>> {
     let rows = s.catalog().list(s, CacheId::Amopopid, &[op.into()])?;
     rows.iter()
         .map(|row| {
+            let method = row.oid(pg_amop::AMOPMETHOD)?;
             Ok(FamilyMember {
                 family: row.oid(pg_amop::AMOPFAMILY)?,
-                method: row.oid(pg_amop::AMOPMETHOD)?,
+                method,
+                ordered: builtin_method(s, method)? == Some(pg_am::BTREE_AM_OID),
                 left: row.oid(pg_amop::AMOPLEFTTYPE)?,
                 right: row.oid(pg_amop::AMOPRIGHTTYPE)?,
                 strategy: row.need(pg_amop::AMOPSTRATEGY)?.as_i16()?,
@@ -66,21 +71,22 @@ pub fn op_in_family(s: &mut Session, op: Oid, family: Oid) -> SqlResult<bool> {
     Ok(place_in_family(s, op, family, false)?.is_some())
 }
 
-fn is_btree(member: &FamilyMember) -> bool {
-    member.method == pg_am::BTREE_AM_OID && !member.sort_family.is_valid()
+fn is_ordered(member: &FamilyMember) -> bool {
+    member.ordered && !member.sort_family.is_valid()
 }
 
 /// `get_mergejoin_opfamilies`: the families of the B-trees where an operator is `=`.
 pub fn merge_families(s: &mut Session, op: Oid) -> SqlResult<Vec<Oid>> {
     let members = members_of(s, op)?;
-    Ok(members.iter().filter(|m| is_btree(m) && m.strategy == EQUAL).map(|m| m.family).collect())
+    Ok(members.iter().filter(|m| is_ordered(m) && m.strategy == EQUAL).map(|m| m.family).collect())
 }
 
 /// `get_ordering_op_properties`: the family of the B-tree where an operator orders one type, that type and the strategy.
 pub fn ordering_op(s: &mut Session, op: Oid) -> SqlResult<Option<FamilyMember>> {
     let members = members_of(s, op)?;
-    let orders =
-        |m: &FamilyMember| is_btree(m) && matches!(m.strategy, LESS | GREATER) && m.left == m.right;
+    let orders = |m: &FamilyMember| {
+        is_ordered(m) && matches!(m.strategy, LESS | GREATER) && m.left == m.right
+    };
     Ok(members.into_iter().find(orders))
 }
 
@@ -91,7 +97,7 @@ pub fn are_compatible(s: &mut Session, a: Oid, b: Oid) -> SqlResult<bool> {
     }
     let of_a = members_of(s, a)?;
     let of_b = members_of(s, b)?;
-    Ok(of_a.iter().any(|x| is_btree(x) && of_b.iter().any(|y| y.family == x.family)))
+    Ok(of_a.iter().any(|x| is_ordered(x) && of_b.iter().any(|y| y.family == x.family)))
 }
 
 fn operator_field(s: &mut Session, op: Oid, field: i16) -> SqlResult<Oid> {

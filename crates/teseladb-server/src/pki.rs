@@ -35,12 +35,16 @@ pub const NODE_CERT_TMP: &str = "pki/node.pem.tmp";
 /// The node certificate of a renewal once written: from then on the renewal goes ahead, also
 /// after a crash.
 pub const NODE_CERT_NEW: &str = "pki/node.pem.new";
+/// The key of a node that enrolls, until its PKI is whole: an enrollment cut halfway goes on with it.
+pub const ENROLL_KEY: &str = "pki/enroll.key";
 /// The master key of the cluster (D-030).
 pub const MASTER_KEY: &str = "master.key";
 /// The initial `root` user and password, written once.
 pub const ROOT_CREDENTIALS: &str = "root-credentials.txt";
 /// The initial administrator.
 pub const ROOT_USER: &str = "root";
+/// The first role of the SQL sessions, whose password the credentials file has (036 FR-002).
+pub const FIRST_ROLE: &str = teseladb_names::rel::PRODUCT_LOWER;
 
 const SECRET_MODE: u32 = 0o600;
 const PUBLIC_MODE: u32 = 0o644;
@@ -150,7 +154,7 @@ impl Pki {
     pub fn summary(&self) -> String {
         if self.created {
             format!(
-                "PKI created in {}; the {ROOT_USER} credentials are in {}",
+                "PKI created in {}; the credentials of {FIRST_ROLE} are in {}",
                 self.dir.join(PKI_DIR).display(),
                 self.credentials_path.display()
             )
@@ -196,8 +200,9 @@ pub fn root_user(
     dir: &Path,
     random: &mut dyn FnMut(&mut [u8]) -> std::io::Result<()>,
 ) -> Result<Option<Vec<u8>>, PkiError> {
-    let Some((user, password)) = root_credentials(dir)? else { return Ok(None) };
-    let mut u = User::new(UserName::new(user.as_str(), ADMIN_DB));
+    let Some((_, password)) = root_credentials(dir)? else { return Ok(None) };
+    let user = ROOT_USER;
+    let mut u = User::new(UserName::new(user, ADMIN_DB));
     u.roles = vec![RoleName::new(ROOT_USER, ADMIN_DB)];
     let mut id = [0u8; 16];
     random(&mut id).map_err(io)?;
@@ -206,7 +211,7 @@ pub fn root_user(
     u.user_id = Some(id);
     for m in [Mechanism::ScramSha1, Mechanism::ScramSha256] {
         let prepared = m
-            .prepare_password(&user, &password, true)
+            .prepare_password(user, &password, true)
             .map_err(|_| PkiError::Invalid(ROOT_CREDENTIALS))?;
         let mut salt = vec![0u8; m.salt_len()];
         random(&mut salt).map_err(io)?;
@@ -402,7 +407,7 @@ fn create(
     write_new(
         dir,
         ROOT_CREDENTIALS,
-        format!("user={ROOT_USER}\npassword={password}\n").as_bytes(),
+        format!("user={FIRST_ROLE}\npassword={password}\n").as_bytes(),
         SECRET_MODE,
     )
 }
@@ -466,7 +471,43 @@ pub fn write_enrolled(
     node: &Certificate,
     random: &mut dyn FnMut(&mut [u8]) -> std::io::Result<()>,
 ) -> Result<(), PkiError> {
-    write_files(dir, &MasterKey(*master), ca, ca_key, node_key, node, random)
+    // What an earlier start left halfway.
+    if dir.join(ENROLL_KEY).exists() {
+        for file in PKI_FILES {
+            remove_if_present(dir, file)?;
+        }
+    }
+    write_files(dir, &MasterKey(*master), ca, ca_key, node_key, node, random)?;
+    sync_dir(dir)?;
+    remove_if_present(dir, ENROLL_KEY)
+}
+
+/// The key a node enrolls with: the one an earlier start left when its enrollment did not end, which its token may
+/// already be used by, or a new one, on disk before anybody is asked.
+pub fn enrolling_key(
+    dir: &Path,
+    random: &mut dyn FnMut(&mut [u8]) -> std::io::Result<()>,
+) -> Result<PrivateKey, PkiError> {
+    if let Ok(text) = read(dir, ENROLL_KEY)
+        && let Ok(key) = PrivateKey::from_pem(&text, None)
+    {
+        return Ok(key);
+    }
+    // One cut while it was written was never sent.
+    remove_if_present(dir, ENROLL_KEY)?;
+    let key = PrivateKey::generate_ec(NamedCurve::P256, &bytes::<KEY_RANDOM_LEN>(random)?)
+        .ok()
+        .ok_or(PkiError::Invalid(ENROLL_KEY))?;
+    DirBuilder::new().mode(DIR_MODE).recursive(true).create(dir.join(PKI_DIR)).map_err(io)?;
+    let pkcs8 = pem::encode(pem::label::PRIVATE_KEY, &key.to_pkcs8());
+    write_new(dir, ENROLL_KEY, pkcs8.as_bytes(), SECRET_MODE)?;
+    sync_dir(dir)?;
+    Ok(key)
+}
+
+/// Whether the node of `dir` has yet to enroll: it has no PKI, or an enrollment was cut while its PKI was written.
+pub fn unenrolled(dir: &Path) -> bool {
+    absent(dir) || (dir.join(ENROLL_KEY).exists() && load(dir).is_err())
 }
 
 /// Gives the node of `dir` a new key and a new certificate signed by the CA for host `names`,
@@ -518,9 +559,12 @@ fn finish_renewal(dir: &Path) -> Result<(), PkiError> {
     remove_if_present(dir, NODE_CERT_TMP)
 }
 
+/// The files of a node's PKI.
+const PKI_FILES: [&str; 5] = [MASTER_KEY, CA_CERT, CA_KEY, NODE_CERT, NODE_KEY];
+
 /// Whether `dir` has no PKI file yet.
 pub fn absent(dir: &Path) -> bool {
-    [MASTER_KEY, CA_CERT, CA_KEY, NODE_CERT, NODE_KEY].iter().all(|f| !dir.join(f).exists())
+    PKI_FILES.iter().all(|f| !dir.join(f).exists())
 }
 
 fn write_files(
@@ -582,17 +626,20 @@ pub fn peer_tls(pki: &Pki, fips: bool) -> teseladb_io::secure::PeerTls {
     teseladb_io::secure::PeerTls::new(server, client)
 }
 
-/// The names of the node certificate: `localhost`, the loopback addresses and each host of
-/// `--bind_ip` (an address as an IP name, anything else as a DNS name), the same for the first node
-/// and for one that enrolls (013 FR-004, FR-005).
-pub fn node_names(bind_ip: &str) -> Vec<teseladb_x509::ext::GeneralName> {
+/// The names of the node certificate: `localhost`, the loopback addresses and each host of `hosts`, comma separated (an
+/// address as an IP name, anything else as a DNS name), the same for the first node and for one that enrolls (013
+/// FR-004, FR-005). `0.0.0.0` and `::` say where to listen and name no node: they are left out.
+pub fn node_names(hosts: &str) -> Vec<teseladb_x509::ext::GeneralName> {
     use teseladb_x509::ext::GeneralName;
     let mut out = vec![
         GeneralName::Dns("localhost".to_owned()),
         GeneralName::Ip(vec![127, 0, 0, 1]),
         GeneralName::Ip(std::net::Ipv6Addr::LOCALHOST.octets().to_vec()),
     ];
-    for h in bind_ip.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+    for h in hosts.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+        if h.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_unspecified()) {
+            continue;
+        }
         let name = match h.parse::<std::net::IpAddr>() {
             Ok(std::net::IpAddr::V4(a)) => GeneralName::Ip(a.octets().to_vec()),
             Ok(std::net::IpAddr::V6(a)) => GeneralName::Ip(a.octets().to_vec()),

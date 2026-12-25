@@ -79,3 +79,49 @@ fn a_search_sees_its_snapshot_in_every_node() {
     c.send("begin; delete from notes where id = 7; rollback");
     assert_eq!(ids(&mut c, BEST), own);
 }
+
+#[test]
+fn a_search_goes_over_any_column_of_its_index() {
+    let mut c = notes();
+    c.send("create table posts (id int primary key, title text, body text, price int)");
+    c.send("insert into posts select id, 'post ' || id, body, price from notes");
+    c.send("create index posts_search on posts using tesela_search (title, body, price)");
+    c.send("analyze posts");
+    let text =
+        "select id from posts where body @@@ 'cat' order by tesela_score(posts) desc limit 3";
+    let plan = c.send(&format!("explain (costs off) {text}"));
+    assert!(plan.contains("Index Scan using posts_search on posts"), "{plan}");
+    assert_eq!(ids(&mut c, text), [1001, 1002, 1003]);
+    // Without a search the index gives nothing: the rows come from the table.
+    let plan = c.send("explain (costs off) select id from posts where price = 3");
+    assert!(!plan.contains("posts_search"), "{plan}");
+    assert_eq!(ids(&mut c, "select id from posts where price = 3 order by id"), [3, 1003]);
+}
+
+/// The policies of a table are met by what its searches give and count, and the search goes on using its index.
+#[test]
+fn a_search_gives_only_what_the_policies_let_see() {
+    let mut c = notes();
+    for text in [
+        "alter table notes add owner name default 'nobody'",
+        "create role search_reader",
+        "update notes set owner = 'search_reader' where id in (1002, 1004, 5)",
+        "create policy own on notes using (owner = current_user)",
+        "alter table notes enable row level security",
+        "grant select on notes to search_reader",
+        "set role search_reader",
+    ] {
+        let answer = c.send(text);
+        assert!(!answer.contains("ERROR"), "{text}: {answer}");
+    }
+    let plan = c.send(&format!("explain (costs off) {BEST}"));
+    assert!(plan.contains("Index Cond: (body @@@ 'cat'::text)"), "{plan}");
+    assert!(plan.contains("Filter: (owner = CURRENT_USER)"), "{plan}");
+    assert_eq!(ids(&mut c, BEST), [1002, 1004]);
+    let counted = c.send("select count(*) from notes where body @@@ 'dog'");
+    assert_eq!(counted, "count\n3\n[SELECT 1]\n");
+    let facets = "select tesela_facets(notes, '{\"prices\": {\"type\": \"number\", \"path\": \"price\", \
+                  \"boundaries\": [0, 3, 10]}}') from notes where body @@@ 'dog'";
+    let given = c.send(facets);
+    assert!(given.contains("\"count\": 1") && given.contains("\"count\": 2"), "{given}");
+}

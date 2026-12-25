@@ -3,6 +3,7 @@
 
 use teseladb_rel_core::{FnTable, SqlError, SqlResult, states};
 
+use crate::encoding::{names, verify};
 use crate::support::{MAX_ALLOC, bad_parameter, collated, f};
 use crate::text::{length, offset};
 
@@ -85,15 +86,39 @@ pub(crate) fn register(table: &mut FnTable) {
         ("bytealtrim", f!(|v: &[u8], set: &[u8]| trim_bytes(v, set, true, false))),
         ("byteartrim", f!(|v: &[u8], set: &[u8]| trim_bytes(v, set, false, true))),
         ("translate", f!(|v: &str, from: &str, to: &str| translate(v, from, to)?)),
-        ("ascii", f!(|v: &str| v.chars().next().map_or(0, |c| c as i32))),
+        ("ascii", f!(|v: &[u8]| first_code(v)?)),
         ("chr", f!(|code: i32| chr(code)?)),
         ("repeat", f!(|v: &str, count: i32| repeat(v, count)?)),
     ]);
 }
 
+/// The code of the first character, which is the only one that is looked at.
+fn first_code(bytes: &[u8]) -> SqlResult<i32> {
+    let Some(length) = verify::char_length(names::UTF8, bytes) else { return Ok(0) };
+    let first = bytes.get(..length).and_then(|first| std::str::from_utf8(first).ok());
+    let code = first.and_then(|first| first.chars().next()).map(|c| c as i32);
+    code.ok_or_else(|| {
+        let message = "invalid byte sequence for encoding \"UTF8\"";
+        SqlError::new(states::CHARACTER_NOT_IN_REPERTOIRE, message)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The values of the test `encoding` of the reference.
+    #[test]
+    fn the_code_of_a_damaged_character_is_an_error_without_its_bytes() {
+        for (text, code) in [(&b""[..], 0), (b"a\xff", 97), ("é\u{1f600}".as_bytes(), 0xe9)] {
+            assert_eq!(first_code(text).unwrap(), code);
+        }
+        let cut = [&b"\xc3"[..], b"\xe2", b"\xe2\x82", b"\xf0", b"\xf0\x9f", b"\xf0\x9f\x98"];
+        for text in cut.into_iter().chain([&b"\xc3\xff"[..], b"\x80"]) {
+            let refused = first_code(text).unwrap_err();
+            assert_eq!(refused.message, "invalid byte sequence for encoding \"UTF8\"");
+        }
+    }
 
     #[test]
     fn a_text_is_filled_and_trimmed_by_characters() {

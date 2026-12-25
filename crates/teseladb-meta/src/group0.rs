@@ -29,7 +29,10 @@ use crate::security::{Principal, Security, SecurityError};
 use crate::tenants::Tenants;
 
 /// Version of the snapshot format (20: when each range was last split or moved, 018 FR-017).
-pub const SNAPSHOT_VERSION: u8 = 29;
+pub const SNAPSHOT_VERSION: u8 = 30;
+/// The snapshot before the keys of the used enrollment tokens (25-12-2026, 013 FR-005), still read and written while some
+/// node runs it: a token serves one request, and kind 62 is refused.
+pub const SNAPSHOT_VERSION_WITHOUT_ENROLL_KEYS: u8 = 29;
 /// The snapshot before the catalog of embedding models of 026 (04-12-2026, FR-011), still read and written while
 /// some node runs it: the cluster has no model, and kinds 57 and 58 are refused.
 pub const SNAPSHOT_VERSION_WITHOUT_EMBEDDING_MODELS: u8 = 28;
@@ -267,6 +270,16 @@ pub enum Group0Error {
     EmbeddingModel(ModelError),
     /// The embedding providers refused the change (026 FR-062).
     EmbeddingProvider(crate::embedding_providers::ProviderError),
+}
+
+impl From<TokenError> for Group0Error {
+    fn from(e: TokenError) -> Group0Error {
+        match e {
+            TokenError::Unknown => Group0Error::EnrollTokenUnknown,
+            TokenError::Used => Group0Error::EnrollTokenUsed,
+            TokenError::Expired => Group0Error::EnrollTokenExpired,
+        }
+    }
 }
 
 /// Result of applying a Group 0 command.
@@ -969,7 +982,10 @@ impl Group0Sm {
             // The limits of the embeddings came with format 29 (026 FR-071).
             Group0Command::SetTenantLimits { limits, .. }
                 if limits.limits_embedding()
-                    && !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
+                    && !crate::node_versions::all_run(
+                        self,
+                        SNAPSHOT_VERSION_WITHOUT_ENROLL_KEYS,
+                    ) =>
             {
                 Err(Group0Error::NotEveryNodeRunsIt)
             }
@@ -1014,7 +1030,7 @@ impl Group0Sm {
             | Group0Command::SetEmbeddingModelState { .. }
             | Group0Command::SetNodeInference { .. }
             | Group0Command::SetEmbeddingProvider { .. }
-                if !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
+                if !crate::node_versions::all_run(self, SNAPSHOT_VERSION_WITHOUT_ENROLL_KEYS) =>
             {
                 Err(Group0Error::NotEveryNodeRunsIt)
             }
@@ -1083,7 +1099,10 @@ impl Group0Sm {
             // An index that pins a model goes only into a snapshot every node reads (026 FR-017).
             Group0Command::Indexes(c)
                 if !c.pinned_models().is_empty()
-                    && !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
+                    && !crate::node_versions::all_run(
+                        self,
+                        SNAPSHOT_VERSION_WITHOUT_ENROLL_KEYS,
+                    ) =>
             {
                 Err(Group0Error::NotEveryNodeRunsIt)
             }
@@ -1117,11 +1136,18 @@ impl Group0Sm {
                 .enroll_tokens
                 .consume(id, secret_hash, self.cluster_time_ms)
                 .map(|()| Group0Result::Ok)
-                .map_err(|e| match e {
-                    TokenError::Unknown => Group0Error::EnrollTokenUnknown,
-                    TokenError::Used => Group0Error::EnrollTokenUsed,
-                    TokenError::Expired => Group0Error::EnrollTokenExpired,
-                }),
+                .map_err(Group0Error::from),
+            // It changes the snapshot: a node of a format before it would not write the key.
+            Group0Command::EnrollNode { .. }
+                if !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
+            {
+                Err(Group0Error::NotEveryNodeRunsIt)
+            }
+            Group0Command::EnrollNode { id, secret_hash, key_hash } => self
+                .enroll_tokens
+                .enroll(id, secret_hash, key_hash, self.cluster_time_ms)
+                .map(|()| Group0Result::Ok)
+                .map_err(Group0Error::from),
             Group0Command::HandoffMeta2 { ranges } => self.handoff(ranges),
             Group0Command::Meta2Seeded { group } => self.seeded(*group),
             Group0Command::RestoreCatalog { catalog, indexes, security } => {
@@ -1394,6 +1420,9 @@ impl Group0Sm {
             // What the nodes reported of the builds last (FR-033).
             self.indexes.encode_builds(&mut e);
         }
+        if version > SNAPSHOT_VERSION_WITHOUT_ENROLL_KEYS {
+            self.enroll_tokens.encode_keys(&mut e);
+        }
         e.finish()
     }
 
@@ -1532,6 +1561,9 @@ impl Group0Sm {
             sm.embedding_providers =
                 Box::new(crate::embedding_providers::EmbeddingProviders::decode(&mut d)?);
             sm.indexes.decode_builds(&mut d)?;
+        }
+        if version > SNAPSHOT_VERSION_WITHOUT_ENROLL_KEYS {
+            sm.enroll_tokens.decode_keys(&mut d)?;
         }
         d.finish()?;
         Ok(sm)

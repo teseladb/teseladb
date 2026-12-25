@@ -1,9 +1,12 @@
 //! The rows of a table: where one is, how it is read and what came of changing it (FR-002, FR-007).
 
+mod holders;
+mod kept;
 mod numbers;
 mod read;
 #[cfg(test)]
 mod tests;
+mod together;
 mod write;
 
 use std::rc::Rc;
@@ -13,7 +16,8 @@ use teseladb_rel_core::{SqlError, SqlResult};
 
 use crate::kv::Version;
 
-pub use numbers::{Counter, changes, count_change, next_number};
+pub use kept::KeptRows;
+pub use numbers::{Counter, changes, count_changes, next_number};
 pub use read::{Reader, decode, forwarded};
 pub use write::{Writer, large_ops, put_entries};
 

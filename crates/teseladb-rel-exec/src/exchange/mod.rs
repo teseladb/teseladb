@@ -12,8 +12,9 @@ use std::rc::Rc;
 
 use teseladb_rel_core::bytes::ByteReader;
 use teseladb_rel_core::error::Severity;
+use teseladb_rel_core::session::SystemUser;
 use teseladb_rel_core::usage::Usage;
-use teseladb_rel_core::{Row, Session, SqlError, SqlResult, states};
+use teseladb_rel_core::{Row, Session, SqlError, SqlResult, record, states};
 use teseladb_rel_nodes::exchange::{Arrival, Carrier, Team};
 use teseladb_rel_nodes::instrument::{Facts, NodeReport, Report};
 use teseladb_rel_nodes::pipeline::Launches;
@@ -23,16 +24,17 @@ use crate::rows::decode;
 use crate::state::{EState, Slot};
 
 pub use mesh::SharedPort;
-pub(crate) use mesh::{HEAD, Mesh, head};
+pub(crate) use mesh::{Mesh, head, rows_frame};
 pub(crate) use part::{Flow, Part, Share};
-pub(crate) use wire::{END, ROWS};
-use wire::{ERROR, End, Fragment, NOTICE, Wire, whole};
+pub(crate) use wire::END;
+use wire::{ERROR, End, Fragment, NOTICE, ROWS, Wire, learn_records, whole};
 pub use worker::{notice_frame, run_fragment};
 
 /// The frames of a worker that were not read yet.
 #[derive(Default)]
 struct Stream {
-    frames: VecDeque<Vec<u8>>,
+    /// Each one with where its first row is.
+    frames: VecDeque<(Vec<u8>, usize)>,
     /// Where the next row starts in the first one.
     at: usize,
     ended: bool,
@@ -133,22 +135,23 @@ impl Workers {
             given.1.0.push(es.param(s, id as i32)?);
         }
         let Some(shared) = s.txn().share(s)? else { return Ok(true) };
-        let nodes = near::nodes(s, flow, wanted)?;
+        // The workers that send rows to each other do not see this session.
+        let leads = !order.single_copy
+            && !flow.apart.get()
+            && s.guc.on("parallel_leader_participation", true);
+        let nodes = near::nodes(s, flow, wanted, leads)?;
         let Some(mut team) = launch(s, &nodes)? else { return Ok(true) };
         let count = team.size().min(wanted);
         if count == 0 {
             return Ok(true);
         }
-        // The workers that send rows to each other do not see this session.
-        let leads = !order.single_copy
-            && !flow.apart.get()
-            && s.guc.on("parallel_leader_participation", true);
         let first = u32::from(leads);
         let of = if order.single_copy { 1 } else { count as u32 + first };
         let divisions =
             if of > 1 { near::divide(s, flow, &*team, count, leads)? } else { Vec::new() };
         flow.change(Part { at: 0, of }, divisions.clone());
         let (param_types, params) = es.params.iter().cloned().unzip();
+        let system_user = s.slot::<SystemUser>().0.clone();
         let settings = s.guc.iter().map(|(name, value)| (name.to_owned(), value.to_owned()));
         let mut fragment = Fragment {
             stmt: stmt.clone(),
@@ -157,15 +160,18 @@ impl Workers {
             given,
             shared,
             users: (s.user, s.session_user),
+            system_user,
             settings: settings.collect(),
             bound: order.bound,
             measure: es.measure,
             part: (0, of),
             divisions,
+            records: (0, record::known_after(s, 0).iter().map(|desc| (**desc).clone()).collect()),
         };
         let mut work = Vec::with_capacity(count);
         for at in 0..count as u32 {
             fragment.part.0 = if order.single_copy { 0 } else { at + first };
+            fragment.records.0 = record::reserve_numbers(s);
             let mut bytes = Vec::new();
             fragment.put(&mut bytes);
             work.push(bytes);
@@ -202,7 +208,12 @@ impl Workers {
         };
         let stream = self.streams.get_mut(from).ok_or_else(lost)?;
         match frame.split_first() {
-            Some((&ROWS, _)) => stream.frames.push_back(frame),
+            Some((&ROWS, rest)) => {
+                let mut r = ByteReader::new(rest);
+                learn_records(s, &mut r)?;
+                let first = 1 + r.position();
+                stream.frames.push_back((frame, first));
+            }
             Some((&END, rest)) => {
                 stream.ended = true;
                 let (nodes, usage) = whole::<End>(rest)?;
@@ -230,9 +241,8 @@ impl Workers {
     /// The next row of a worker, of those that came.
     fn row(&mut self, s: &mut Session, from: usize) -> SqlResult<Option<Slot>> {
         let stream = &mut self.streams[from];
-        let Some(frame) = stream.frames.front() else { return Ok(None) };
-        // Its first byte says what it is.
-        stream.at = stream.at.max(1);
+        let Some((frame, first)) = stream.frames.front() else { return Ok(None) };
+        stream.at = stream.at.max(*first);
         let mut r = ByteReader::new(&frame[stream.at..]);
         let row = decode(&mut r)?;
         stream.at += r.position();
@@ -312,7 +322,7 @@ impl Workers {
 }
 
 /// Adds the counts of a node in another session, or in another turn of the same worker (`InstrAggNode`).
-fn add(all: &mut NodeReport, one: NodeReport) {
+pub(crate) fn add(all: &mut NodeReport, one: NodeReport) {
     all.loops += one.loops;
     all.rows += one.rows;
     all.startup += one.startup;

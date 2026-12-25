@@ -4,19 +4,26 @@
 //! What the sessions of the node leave for the others is behind one lock, which a shard takes for an instant and never
 //! while it waits. Each shard has the services of its sessions ([`side::Side`]).
 
+pub(crate) mod audit;
 mod cluster;
 mod config;
 mod conn;
+mod crew;
 mod dial;
+mod first_password;
+pub mod identity;
 mod listener;
+mod models;
 mod network;
 mod outside;
 mod peers;
 mod ranges;
 pub mod requests;
 pub(crate) mod roles;
+mod schema;
 mod side;
 mod site;
+pub(crate) mod zones;
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -24,6 +31,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use teseladb_io::engine::wait;
+use teseladb_rel_core::services::SchemaSeen;
 use teseladb_rel_core::{SqlError, states};
 use teseladb_rel_session::channel::Stop;
 use teseladb_rel_session::node::leases::TABLE;
@@ -33,11 +41,12 @@ use teseladb_sqlwire::rel::hba::Rule;
 use teseladb_types::NodeId;
 
 pub use config::{Access, DEFAULT_PORT, RelPortConfig};
+pub(crate) use listener::names;
 pub use listener::{PORT_NAME, RelPort};
 
-use crate::backend::NodeHandle;
-use crate::client_listener::NodeState;
 use crate::logic::HttpForwards;
+use crate::node_handle::NodeHandle;
+use crate::node_presence::NodePresence;
 use crate::oidc_client::Oidc;
 use crate::published::Published;
 use crate::spill::TempStore;
@@ -53,7 +62,7 @@ fn now() -> i64 {
 }
 
 /// Random bytes good for keys. Nothing goes on without them.
-fn random<const N: usize>() -> [u8; N] {
+pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut bytes = [0; N];
     while teseladb_sys::fill_random(&mut bytes).is_err() {
         wait::sleep(Duration::from_millis(10));
@@ -67,17 +76,24 @@ pub(crate) fn metrics() -> Option<String> {
 }
 
 /// How the node reaches a session of one of its shards.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Handle {
     shard: u32,
     /// Its connection in the shard.
     conn: u64,
+    /// The versions of the schemas it works at.
+    schema: Arc<schema::SchemaAt>,
 }
 
 impl Handle {
-    fn with(self, act: impl FnOnce(&conn::Conn) + Send + 'static) {
+    fn new(shard: u32, conn: u64) -> Handle {
+        Handle { shard, conn, schema: Arc::default() }
+    }
+
+    fn with(&self, act: impl FnOnce(&conn::Conn) + Send + 'static) {
+        let conn = self.conn;
         let act = move || {
-            if let Some(conn) = side::here().and_then(|side| side.conn(self.conn)) {
+            if let Some(conn) = side::here().and_then(|side| side.conn(conn)) {
                 act(&conn);
             }
         };
@@ -98,12 +114,16 @@ impl Reach for Handle {
     fn look_again(&self) {
         self.with(conn::Conn::look_again);
     }
+
+    fn schema(&self) -> Option<Rc<dyn SchemaSeen>> {
+        Some(Rc::new(schema::Seen(self.schema.clone())))
+    }
 }
 
 /// What the shards of the node share.
 pub struct RelNode {
     handle: NodeHandle,
-    state: Arc<dyn NodeState>,
+    presence: Arc<NodePresence>,
     tls: Option<TlsPort>,
     access: Access,
     oidc: Option<Arc<Oidc>>,
@@ -120,13 +140,19 @@ pub struct RelNode {
     /// The settings of the cluster when the node started, and the last time they were read.
     started: OnceLock<Settings>,
     reloaded: Published<Settings>,
+    /// What the databases embedded.
+    tokens: Arc<models::Tokens>,
     /// The time zone the cluster was created with.
     zone: OnceLock<String>,
     rules: Published<Vec<Rule>>,
     /// Whether the cluster is made and the node takes connections.
     ready: AtomicBool,
+    /// Whether the databases may be made or read.
+    begins: AtomicBool,
     /// The cluster waits for a backup (039 FR-006).
     waits: AtomicBool,
+    /// The databases are left to a node that has the password of the first role.
+    leaves: AtomicBool,
     /// Whether the node has the locks that every node has, which it does only while it is there for the others.
     knows: AtomicBool,
     there_until: AtomicI64,
@@ -135,8 +161,11 @@ pub struct RelNode {
     stopping: AtomicBool,
     /// How many times a session that waited for others went on because the node heard that one of them ended.
     woken: AtomicU64,
+    crews: crew::Crews,
     /// How many workers of subscriptions it started.
     workers: AtomicU64,
+    /// How many sessions without a client it started.
+    sessions_started: AtomicU64,
     /// When it started, and when its settings were read.
     started_at: i64,
     loaded_at: AtomicI64,
@@ -152,8 +181,8 @@ impl std::fmt::Debug for RelNode {
 pub struct NodeParts {
     /// The cores of the node.
     pub handle: NodeHandle,
-    /// The state of the node in the cluster.
-    pub state: Arc<dyn NodeState>,
+    /// Whether the node still takes clients.
+    pub presence: Arc<NodePresence>,
     /// The connections open in the port of the drivers.
     pub open: Arc<AtomicUsize>,
     /// The most connections of the node.
@@ -177,14 +206,14 @@ impl RelNode {
     ) -> Result<RelNode, String> {
         access.read_password()?;
         let rules = access.rules()?;
-        let NodeParts { handle, state, open, max, oidc, temp } = parts;
+        let NodeParts { handle, presence, open, max, oidc, temp } = parts;
         // A number that grows from one start to the next.
         let first = crate::clock::wall_ms();
         Ok(RelNode {
             sessions: Mutex::new(Sessions::new(handle.node.0, first)),
             root: teseladb_keys::rel::TableSpace { database: 0, table: TABLE }.prefix(),
             handle,
-            state,
+            presence,
             tls,
             access,
             oidc,
@@ -194,16 +223,21 @@ impl RelNode {
             temp,
             started: OnceLock::new(),
             reloaded: Published::default(),
+            tokens: Arc::default(),
             zone: OnceLock::new(),
             rules: Published::new(rules),
             ready: AtomicBool::new(false),
+            begins: AtomicBool::new(false),
             waits: AtomicBool::new(false),
+            leaves: AtomicBool::new(false),
             knows: AtomicBool::new(false),
             there_until: AtomicI64::new(i64::MIN),
             reserving: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
             woken: AtomicU64::new(0),
+            crews: crew::Crews::new(first),
             workers: AtomicU64::new(0),
+            sessions_started: AtomicU64::new(0),
             started_at: now(),
             loaded_at: AtomicI64::new(now()),
         })
@@ -221,17 +255,40 @@ impl RelNode {
         self.woken.load(Ordering::Relaxed)
     }
 
+    /// What the node waits for before it takes sessions, for the log; `None` once it takes them.
+    #[must_use]
+    pub fn waits_for(&self) -> Option<&'static str> {
+        if self.ready.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(if self.waits.load(Ordering::Acquire) {
+            "a backup to be restored"
+        } else if self.leaves.load(Ordering::Acquire) {
+            "a node with the first password to make the databases: start the first node, or make the cluster again"
+        } else if self.begins.load(Ordering::Acquire) {
+            "the databases to be made or read"
+        } else {
+            "the range of the rows"
+        })
+    }
+
     fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
     }
 
     fn knows_locks(&self) -> bool {
-        self.knows.load(Ordering::Acquire) && now() < self.there_until.load(Ordering::Acquire)
+        // Its time is read first: when it is there again, what it knew was taken from it before.
+        self.is_there() && self.knows.load(Ordering::Acquire)
+    }
+
+    /// Whether the others wait for it when they tell something.
+    fn is_there(&self) -> bool {
+        now() < self.there_until.load(Ordering::Acquire)
     }
 
     /// Why the node takes no session now, if it does not.
     fn refusal(&self) -> Option<SqlError> {
-        if self.is_stopping() || self.state.closed() {
+        if self.is_stopping() || self.presence.closed() {
             let message = "the database system is shutting down";
             return Some(listener::fatal(states::CANNOT_CONNECT_NOW, message));
         }

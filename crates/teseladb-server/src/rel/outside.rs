@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use teseladb_io::engine::wait;
 use teseladb_rel_core::{Severity, SqlError, SqlResult};
+use teseladb_rel_parse::lexer::without_values;
 use teseladb_rel_session::channel::{Moment, Port};
 use teseladb_rel_session::node::shared;
 use teseladb_sqlwire::rel::frame::Message;
@@ -39,12 +40,23 @@ fn level(severity: Severity) -> Level {
 
 /// Writes a message to the log of the node.
 pub(super) fn log(message: &SqlError) {
+    log_with(message, None);
+}
+
+/// Writes a message to the log of the node, with the text of the statement that failed if it is wanted.
+pub(super) fn log_with(message: &SqlError, statement: Option<&str>) {
     let mut attr = String::from("{\"code\":");
     json_string(&mut attr, message.code.as_str());
     let fields = &message.fields;
     let context = Some(fields.context.join("\n")).filter(|c| !c.is_empty());
-    for (name, text) in [("detail", &fields.detail), ("hint", &fields.hint), ("context", &context)]
-    {
+    let detail = message.log_detail();
+    let all = [
+        ("detail", detail.as_deref()),
+        ("hint", fields.hint.as_deref()),
+        ("context", context.as_deref()),
+        ("statement", statement),
+    ];
+    for (name, text) in all {
         if let Some(text) = text {
             attr.push_str(",\"");
             attr.push_str(name);
@@ -128,4 +140,15 @@ impl Port for CorePort {
     fn alter_system(&self, name: Option<&str>, value: Option<&str>) -> SqlResult<()> {
         shared::alter_settings(&self.side.cluster(), &self.side.node.root, name, value)
     }
+}
+
+/// A message without the values of the client: a text of the log has its statement, and a detail may have some of a row.
+pub(super) fn hidden(message: &SqlError) -> SqlError {
+    let mut message = message.clone();
+    if message.severity == Severity::Log {
+        message.message = without_values(&message.message);
+    }
+    message.fields.detail = None;
+    message.fields.running.iter_mut().for_each(|(_, text)| *text = without_values(text));
+    message
 }

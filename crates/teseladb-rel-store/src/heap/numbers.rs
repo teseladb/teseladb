@@ -49,10 +49,15 @@ pub fn changes(kv: &KvHandle, space: TableSpace) -> SqlResult<u64> {
     kv.borrow_mut().reserve(&key(space, Counter::Changes), 0)
 }
 
-/// Counts a change of a row, also if its transaction is undone.
-pub fn count_change(s: &mut Session, kv: &KvHandle, space: TableSpace) -> SqlResult<()> {
+/// Counts changes of rows, also if their transaction is undone.
+pub fn count_changes(
+    s: &mut Session,
+    kv: &KvHandle,
+    space: TableSpace,
+    count: usize,
+) -> SqlResult<()> {
     let (pending, told) = s.slot::<Changed>().0.entry(space).or_default();
-    *pending += 1;
+    *pending += count as u64;
     if *pending < FIRST_BLOCK.max(*told / TOLD_FOR_ONE) {
         return Ok(());
     }

@@ -1,6 +1,7 @@
 //! The rows of the catalogs, read and written by their forms.
 
 use teseladb_rel_catalog::forms::{Form, PgAttribute, PgClass, PgConstraint, PgType};
+use teseladb_rel_core::ids::pg_class;
 use teseladb_rel_core::{CacheId, Datum, Oid, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::{Node, from_text};
 
@@ -48,6 +49,20 @@ pub(crate) fn add<F: Form>(s: &mut Session, form: &F) -> SqlResult<()> {
 pub(crate) fn save<F: Form>(s: &mut Session, form: &F) -> SqlResult<()> {
     let catalog = s.catalog();
     catalog.update(s, F::CATALOG, form.row())
+}
+
+/// Changes the row of a relation in place, as [`teseladb_rel_core::Catalog::update_in_place`] says, if it is not as it
+/// has to be.
+pub(crate) fn save_in_place(
+    s: &mut Session,
+    relation: Oid,
+    change: &dyn Fn(&PgClass) -> PgClass,
+) -> SqlResult<()> {
+    let catalog = s.catalog();
+    catalog.update_in_place(s, PgClass::CATALOG, &[(pg_class::OID, relation.into())], &|row| {
+        let new = change(&PgClass::of(row)?).row();
+        Ok((new != *row).then_some(new))
+    })
 }
 
 /// Takes out the rows of a catalog whose columns have these values.

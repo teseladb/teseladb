@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use teseladb_hlc::{Hlc, Next};
-use teseladb_range::ack::{W, WriteConcern};
 use teseladb_range::changed::{ChangedPage, Since};
 use teseladb_range::host::{RangeError, Reply, RowsScan, TxnOp, next_key};
 use teseladb_range::push::TxnView;
 use teseladb_range::pushdown::{self, Program, Room};
 use teseladb_range::read::ReadConcern;
+use teseladb_range::rows::RowOp;
 use teseladb_rel_core::{SqlError, SqlResult};
 use teseladb_rel_session::node::{Answer, Ask as NodeQuestion, Peers, leases};
 use teseladb_rel_store::index::derived::Derived;
@@ -18,21 +18,20 @@ use teseladb_rel_txn::deadlock::{SessionView, Wait};
 use teseladb_rel_txn::locks::Object;
 use teseladb_rel_txn::locks::node::{Blocked, NodeAsk, Owner};
 use teseladb_rel_txn::port::{Ask, Cluster, Held, History, Page, Part, Pieces, Read, Then};
-use teseladb_rel_txn::size;
+use teseladb_rel_txn::size::{self, Sizes, Writes};
 use teseladb_rel_txn::snapshot::Exported;
 use teseladb_rel_txn::xid::snapshot::PgSnapshot;
 use teseladb_rel_txn::xid::table::{BLOCK, join};
 use teseladb_router::table::RouteEntry;
 use teseladb_txn::uncertainty::UNCERTAINTY_MS;
-use teseladb_wire::commands::mutation::{Bound, DocMutation, Rules};
 
 use super::conn::Conn;
 use super::peers::NodePeers;
 use super::ranges::{DEADLINE, PAUSE};
 use super::side::Side;
-use crate::backend::across::reply_of;
 use crate::clock::wall_ms;
-use crate::data_wire::{Ahead, RemoteReply, RemoteReq};
+use crate::data_wire::{RemoteReply, RemoteReq};
+use crate::node_client::reply_of;
 use crate::rows_wire::ScanRows;
 use std::time::{Duration, Instant};
 use teseladb_io::engine::wait;
@@ -53,7 +52,7 @@ pub(super) struct NodeCluster {
 }
 
 /// The node that leads a range, or one that may.
-fn leader_of(range: &RouteEntry) -> Option<u64> {
+pub(super) fn leader_of(range: &RouteEntry) -> Option<u64> {
     range.leader_hint.or(range.voters.first().copied()).map(|node| node.0)
 }
 
@@ -117,6 +116,7 @@ impl NodeCluster {
     }
 
     fn ask_txn(&self, asks: Vec<Ask>, soon: bool) -> SqlResult<Vec<Result<Reply, RangeError>>> {
+        self.note_far(&asks);
         let deadline = Some(self.side.ranges.deadline(Instant::now() + DEADLINE));
         let request = |op: TxnOp| {
             if soon { RemoteReq::TxnSoon { op, deadline } } else { RemoteReq::Txn { op, deadline } }
@@ -169,17 +169,9 @@ impl NodeCluster {
     }
 
     fn remove(&self, keys: Vec<Vec<u8>>) -> SqlResult<()> {
-        let mutation = DocMutation::Erase { rules: Rules { unlogged: true, ..Rules::default() } };
         let at = keys[0].clone();
-        let bound = Bound { mutation, keys: keys.clone() }.encode();
-        let request = RemoteReq::Write {
-            mutation: bound.map_err(|e| failed("what nobody reads could not be removed", &e))?,
-            keys,
-            dedup: None,
-            wc: WriteConcern { w: W::Majority, j: true },
-            deadline: Some(self.side.ranges.deadline(Instant::now() + DEADLINE)),
-            prepared: Ahead::default(),
-        };
+        let deadline = Some(self.side.ranges.deadline(Instant::now() + DEADLINE));
+        let request = RemoteReq::Erase { keys, deadline };
         match self.ask(&[(at, request)])?.pop() {
             Some(Ok(_)) => Ok(()),
             other => Err(failed("what nobody reads could not be removed", &other)),
@@ -244,6 +236,11 @@ impl Cluster for NodeCluster {
     }
 
     fn reach(&self, at: Hlc) -> SqlResult<()> {
+        // Every mark of a cluster of one node is of its clock, which gives them in order.
+        if self.uncertain_ms() == 0 {
+            self.side.node.handle.clock.0.update(at);
+            return Ok(());
+        }
         loop {
             let wall = wall_ms();
             if wall > at.physical {
@@ -431,15 +428,37 @@ impl Cluster for NodeCluster {
         }
     }
 
+    fn sizes(&self) -> Option<Rc<Sizes>> {
+        Some(self.side.sizes.clone())
+    }
+
+    fn writes(&self, (start, end): (&[u8], &[u8])) -> SqlResult<Option<Writes>> {
+        let handle = &self.side.node.handle;
+        let parts = self.parts((start, end))?;
+        let follows = |(from, _): &(Vec<u8>, Vec<u8>)| {
+            handle.routes.lookup(from).is_some_and(|e| handle.routes.follows(handle.node, e.group))
+        };
+        if parts.iter().all(follows) {
+            return Ok(handle.routes.written().of(start).map(Writes::Here));
+        }
+        let taken = parts.iter().map(|(from, to)| self.taken(from, to));
+        Ok(Some(Writes::There(taken.sum::<SqlResult<u64>>()?)))
+    }
+
+    fn leaders(&self, span: (&[u8], &[u8])) -> SqlResult<(Vec<u64>, u64)> {
+        let handle = &self.side.node.handle;
+        let leader = |(from, _): &(Vec<u8>, Vec<u8>)| leader_of(&handle.routes.lookup(from)?);
+        let leaders = self.parts(span)?.iter().filter_map(leader).collect();
+        Ok((leaders, handle.node.0))
+    }
+
     fn held(&self, span: (&[u8], &[u8]), view: &TxnView) -> SqlResult<Held> {
-        let mut held = Held::default();
+        let mut held = Held { here: self.side.node.handle.node.0, ..Held::default() };
         for (from, to) in self.parts(span)? {
             let entry = self.side.node.handle.routes.lookup(&from);
-            held.leaders.extend(entry.as_ref().and_then(leader_of));
             let taken = |from: &[u8], to: &[u8]| self.taken(from, to);
-            let (keys, bytes) = size::measure(self, (&from, &to), view, size::LOOKED, taken)?;
-            held.keys += keys;
-            held.bytes += bytes;
+            let part = size::measure(self, (&from, &to), view, size::LOOKED, taken)?;
+            held.add(entry.as_ref().and_then(leader_of), &part);
         }
         Ok(held)
     }
@@ -450,7 +469,8 @@ impl Cluster for NodeCluster {
             let pieces = self.cuts(&start, &end)?.len() as u64 + 1;
             let entry = self.side.node.handle.routes.lookup(&start);
             let leader = entry.as_ref().and_then(leader_of);
-            parts.push(Part { start, end, leader, pieces });
+            let here = leader == Some(self.side.node.handle.node.0);
+            parts.push(Part { start, end, leader, here, pieces });
         }
         Ok(parts)
     }
@@ -578,6 +598,10 @@ impl Cluster for NodeCluster {
         Ok(views.flatten().collect())
     }
 
+    fn running(&self, pids: &[i32]) -> Vec<(i32, String)> {
+        teseladb_rel_session::node::activity::statements(&self.peers, pids)
+    }
+
     fn sleep_ms(&self, ms: u64) -> SqlResult<()> {
         let until = Instant::now() + Duration::from_millis(ms);
         loop {
@@ -600,6 +624,21 @@ impl Cluster for NodeCluster {
 
 impl NodeCluster {
     /// About what a part of a range takes in its store.
+    /// Counts what is written in ranges that other nodes lead: their replicas here apply it later, and who wrote it plans
+    /// with it at once.
+    fn note_far(&self, asks: &[Ask]) {
+        let handle = &self.side.node.handle;
+        for ask in asks {
+            let TxnOp::Rows(op) = &ask.op else { continue };
+            let RowOp::Write { writes, .. } = &**op else { continue };
+            let leader = handle.routes.lookup(&ask.at).as_ref().and_then(leader_of);
+            if leader != Some(handle.node.0) {
+                let written = writes.iter().map(|w| (w.key.as_slice(), &w.op));
+                handle.routes.written().note(self.side.shard as usize, written);
+            }
+        }
+    }
+
     fn taken(&self, start: &[u8], end: &[u8]) -> SqlResult<u64> {
         let request = RemoteReq::Taken { start: start.to_vec(), end: end.to_vec() };
         match self.ask(&[(start.to_vec(), request)])?.pop() {

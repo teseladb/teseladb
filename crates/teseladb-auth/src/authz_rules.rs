@@ -1,7 +1,6 @@
 //! What each command needs (013 FR-011): the table of `contracts/privileges.md`, measured on the
 //! reference server 9.0.4. A command missing from it needs `anyAction` on any resource, so that a
-//! command added without its row is refused rather than open; a test of `teseladb-wire` checks that
-//! every command the node runs has its row.
+//! command added without its row is refused rather than open.
 
 use teseladb_bson::{Document, Value};
 

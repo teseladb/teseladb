@@ -139,6 +139,23 @@ fn validate_internal(s: &mut Session, call: &mut FnCall<'_>) -> SqlResult<Option
     Ok(None)
 }
 
+/// The folder of the libraries of the server, in the name of a file.
+const LIBRARIES: &str = "$libdir";
+
+/// The name that the error of a file that is not there shows: one right inside of the folder of the libraries goes
+/// without the folder, and a path can start with no other macro.
+fn shown_file(file: &str) -> SqlResult<&str> {
+    let Some((folder, name)) = file.split_once('/') else { return Ok(file) };
+    if folder == LIBRARIES {
+        return Ok(if name.contains('/') { file } else { name });
+    }
+    if folder.starts_with('$') {
+        let message = format!("invalid macro name in path: {file}");
+        return Err(SqlError::new(states::INVALID_NAME, message));
+    }
+    Ok(file)
+}
+
 fn validate_c(s: &mut Session, call: &mut FnCall<'_>) -> SqlResult<Option<Datum>> {
     let function = check_access(s, call)?;
     let row = s.need(CacheId::Procoid, &[function.into()])?;
@@ -153,7 +170,7 @@ fn validate_c(s: &mut Session, call: &mut FnCall<'_>) -> SqlResult<Option<Datum>
         ),
         None => (
             states::UNDEFINED_FILE,
-            format!("could not access file \"{file}\": No such file or directory"),
+            format!("could not access file \"{}\": No such file or directory", shown_file(file)?),
         ),
     };
     Err(SqlError::new(state, message))

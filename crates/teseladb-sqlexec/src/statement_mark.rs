@@ -1,14 +1,5 @@
 //! The mark a statement reads at when its client gives none (025 FR-023, FR-081, T074b), as its coordinator chooses
-//! it. The node's coordinator (`sql_dist` of the server) and the simulator's model of it take the choice from here,
-//! so the faulty variants below reach both; the simulator's `sql` workload catches each one with `sql_equivalence`,
-//! comparing the rows with the documents the statement must see:
-//!
-//! - `sql_mark_below_answered_write`: the closed mark of the views is taken even below a write they answered or the
-//!   last commit of the session;
-//! - `sql_replica_mark_below_after`: a statement on replicas reads at the closed mark of the replicas below the
-//!   client's `afterClusterTime`;
-//! - `sql_linearizable_at_coordinator_clock`: a `linearizable` statement reads at the coordinator's clock, below a
-//!   write that a leader whose clock is ahead confirmed.
+//! it. The node's coordinator (`sql_dist` of the server) takes the choice from here.
 
 /// The mark of a statement under `local`, `majority` or `available` without a mark of its own: the lowest closed
 /// mark of the views of its ranges (`views.1`) when it is at or above every mark below which a view may lack an
@@ -17,9 +8,7 @@
 #[must_use]
 pub fn closed_statement_mark<M: Ord + Copy>(now: M, committed: M, views: Option<(M, M)>) -> M {
     let Some((floor, closed)) = views else { return now };
-    let covers =
-        closed >= floor.max(committed) || cfg!(teseladb_bug = "sql_mark_below_answered_write");
-    if covers { closed.min(now) } else { now }
+    if closed >= floor.max(committed) { closed.min(now) } else { now }
 }
 
 /// The mark a statement on replicas reads at (FR-023, T074b): the client's `atClusterTime` (`given`); else `closed`,
@@ -31,10 +20,8 @@ pub fn replica_statement_mark<M: Ord + Copy>(given: Option<M>, after: Option<M>,
         return given;
     }
     match after {
-        // The faulty variant's build reads at `closed` below the client's `afterClusterTime`.
-        #[cfg(not(teseladb_bug = "sql_replica_mark_below_after"))]
         Some(after) => after.max(closed),
-        _ => closed,
+        None => closed,
     }
 }
 
@@ -46,9 +33,6 @@ pub fn linearizable_statement_mark<M: Ord + Copy>(
     clock: M,
     leaders: impl IntoIterator<Item = M>,
 ) -> M {
-    if cfg!(teseladb_bug = "sql_linearizable_at_coordinator_clock") {
-        return clock;
-    }
     leaders.into_iter().fold(clock, Ord::max)
 }
 

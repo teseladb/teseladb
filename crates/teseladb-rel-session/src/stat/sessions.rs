@@ -202,6 +202,7 @@ fn activity_row(s: &mut Session, a: &Activity) -> SqlResult<Row> {
     for place in [25, 27, 28] {
         row[place] = Some(Datum::Bool(false));
     }
+    row[29] = (a.leader != 0).then_some(Datum::Int4(a.leader));
     row[30] = (a.query_id != 0).then_some(Datum::Int8(a.query_id));
     Ok(Row(row))
 }

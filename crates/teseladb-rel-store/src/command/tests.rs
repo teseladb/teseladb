@@ -203,6 +203,26 @@ fn who_keeps_the_statistics_of_use_is_told() {
     assert_eq!(std::mem::take(&mut db.kit.session.slot::<Done>().0), all);
 }
 
+/// The rows a table was said to have when who keeps the statistics was told.
+#[derive(Default)]
+struct Rows(Vec<f32>);
+
+#[test]
+fn they_are_told_once_the_rows_that_were_counted_can_be_read() {
+    let mut db = db();
+    let (t, _) = table(&mut db);
+    db.change(pg_class::RELATION_RELATION_ID, t, &[(pg_class::RELTUPLES, 0_f32.into())]);
+    *db.kit.session.slot::<Report>() = Report(Some(|s, table, _| {
+        let rel = s.relation(table).unwrap();
+        let rows = rel.row.need(pg_class::RELTUPLES).unwrap().as_f32().unwrap();
+        s.slot::<Rows>().0.push(rows);
+    }));
+    db.command("vacuum t").unwrap();
+    let counted = db.rel(t).row.need(pg_class::RELTUPLES).unwrap().as_f32().unwrap();
+    assert!(counted > 0.0);
+    assert_eq!(db.kit.session.slot::<Rows>().0, [counted]);
+}
+
 #[test]
 fn a_command_inside_another_is_refused() {
     let mut db = db();

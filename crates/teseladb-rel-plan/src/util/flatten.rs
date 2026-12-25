@@ -378,7 +378,7 @@ impl NotNull for FromCatalog<'_> {
             partitioned && column.generated == pg_attribute::ATTRIBUTE_GENERATED_VIRTUAL;
         Ok(column.not_null
             && !of_partition
-            && super::catalog::not_null_is_valid(s, entry.relid, attnum)?)
+            && !super::catalog::unproved_not_nulls(s, entry.relid)?.contains(&attnum))
     }
 }
 

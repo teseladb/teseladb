@@ -28,7 +28,7 @@ use super::core_loop::{CoreLogic, CoreSender};
 use super::disk::IoGroups;
 use super::disk_port::{CoreDisk, DiskWaker};
 use super::driver::Driver;
-use super::options::{EngineConfig, START_LIMIT};
+use super::options::{AioShare, EngineConfig, START_LIMIT};
 use super::peers::{self, AcceptCtx, Net};
 use super::post::{self, CoreIo, Gate, Inbox, ShardPost, Wake};
 use super::stats::EngineProbe;
@@ -209,8 +209,12 @@ pub fn lease_engine(start_client: bool) -> io::Result<EngineLease> {
             }
             p.running = true;
             drop(p);
-            let cfg =
-                EngineConfig { shards: 1, memory: Some(CLIENT_MEMORY), ..EngineConfig::default() };
+            let cfg = EngineConfig {
+                shards: 1,
+                memory: Some(CLIENT_MEMORY),
+                aio: AioShare::Command,
+                ..EngineConfig::default()
+            };
             // On failure the turn goes back with the dropped `Turn`.
             let engine = NodeEngine::start_with(&cfg, Turn, false)?;
             p = process();

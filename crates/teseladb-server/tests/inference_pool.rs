@@ -6,8 +6,8 @@
 //!   stay pending in their queue.
 //! - The threads serve the two queues by turns and, within each, the tenants by turns: an initial build leaves room to
 //!   the queries, and a tenant to the others.
-//! - With `--inference-threads 0` on every node the cluster refuses an index of level 2, and `embed()` with a model of
-//!   level 2 answers `EmbeddingInferenceUnavailable`; one node with threads is enough.
+//! - With `--inference-threads 0` on every node, a row of an index of level 2 and `tesela_embed` with its model are refused
+//!   with `57P03`; one node with threads is enough.
 //! - The CPU quota is kept: at 25 % a thread works a quarter of the time.
 //! - A job of the queue of queries takes up to `--inference-job-threads` of the threads free when it starts, a job of
 //!   indexing one; the threads of a job wait actively between two splits for a bounded time, and with the queues empty
@@ -15,6 +15,9 @@
 //! - The memory of each thread is back at rest after each job, and a job that does not fit in its thread's share of
 //!   `--inference-memory-bytes` fails without stopping the node and leaves its texts without vector, with that reason.
 
+#[cfg(target_os = "linux")]
+#[path = "common/admin.rs"]
+mod admin;
 #[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
 mod common;
@@ -29,6 +32,9 @@ mod onnx;
 #[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
+#[cfg(target_os = "linux")]
+#[path = "common/rel_client.rs"]
+mod rel_client;
 
 #[cfg(target_os = "linux")]
 use std::sync::mpsc;
@@ -38,23 +44,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use teseladb_bson::{Document, Value};
-#[cfg(target_os = "linux")]
 use teseladb_embed::encoder::input::{Role, TextTokenizer, WithSpecialTokens};
 #[cfg(target_os = "linux")]
 use teseladb_embed::encoder::job::{EmbedRequest, Embedding};
 #[cfg(target_os = "linux")]
 use teseladb_embed::tokenizer::stream::Scratch;
 #[cfg(target_os = "linux")]
-use teseladb_embed::weights::model_file::ModelFile;
-#[cfg(target_os = "linux")]
 use teseladb_infer::exec::{Budget, NoDeadline, NotCancelled};
+#[cfg(target_os = "linux")]
+use teseladb_server::embed_infer::{self, InferAsk, InferError};
 #[cfg(target_os = "linux")]
 use teseladb_server::embed_prepare::{self, ModelBytes};
 #[cfg(target_os = "linux")]
+use teseladb_server::error::EMBEDDING_INFERENCE_UNAVAILABLE;
+#[cfg(target_os = "linux")]
 use teseladb_server::inference_pool::{
     InferJob, InferencePool, JobFailure, PoolOpts, QueueKind, Refused, Submission, check_cpu_list,
-    refusal,
+    refusal, set_node_pool,
 };
 #[cfg(target_os = "linux")]
 use teseladb_server::node::NodeConfig;
@@ -62,15 +68,11 @@ use teseladb_server::node::NodeConfig;
 use teseladb_server::node_versions::inference;
 #[cfg(target_os = "linux")]
 use teseladb_server::procs::{NodeArgs, start_self};
-#[cfg(target_os = "linux")]
-use teseladb_wire::commands::embedding_models::{
-    LIST_EMBEDDING_MODELS, LOAD_EMBEDDING_MODEL, MODELS_DB,
-};
-#[cfg(target_os = "linux")]
-use teseladb_wire::error::EMBEDDING_INFERENCE_UNAVAILABLE;
 
 #[cfg(target_os = "linux")]
-use common::Client;
+use admin::{Admin, SETTLE, settle};
+#[cfg(target_os = "linux")]
+use rel_client::Client;
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -81,6 +83,10 @@ fn main() {
             (
                 "the_queues_and_the_tenants_are_served_by_turns",
                 the_queues_and_the_tenants_are_served_by_turns,
+            ),
+            (
+                "the_threads_embed_the_texts_and_a_full_queue_or_a_late_job_is_answered",
+                the_threads_embed_the_texts_and_a_full_queue_or_a_late_job_is_answered,
             ),
             ("the_cpu_quota_is_kept", the_cpu_quota_is_kept),
             (
@@ -117,12 +123,6 @@ const MEMORY: u64 = 64 * 1024 * 1024;
 /// The model of the node cases.
 #[cfg(target_os = "linux")]
 const MODEL: &str = "acme/graph";
-/// Bytes of each portion of a load.
-#[cfg(target_os = "linux")]
-const PORTION: usize = 1024;
-/// How long a node may take to settle.
-#[cfg(target_os = "linux")]
-const SETTLE: Duration = Duration::from_secs(60);
 /// The memory of the threads of the in-process pools.
 #[cfg(target_os = "linux")]
 const POOL_MEMORY: u64 = 64 << 20;
@@ -565,100 +565,124 @@ fn an_inference_cpu_list_on_the_reactors_is_refused() {
     assert_eq!(pinned, Some(first.to_string()));
 }
 
-/// Sends the model file by portions and waits until it is `READY`.
-#[cfg(target_os = "linux")]
-fn load(c: &mut Client, file: &[u8]) {
-    let parsed = ModelFile::parse(file).expect("a model file");
-    let memory = parsed
-        .descriptor()
-        .parameter(teseladb_embed::executor::PARAM_MEMORY_BYTES)
-        .and_then(teseladb_embed::weights::descriptor::ParamValue::as_uint)
-        .expect("declared");
-    let sha = file[file.len() - 32..].to_vec();
-    let mut at = 0;
-    while at < file.len() {
-        let end = (at + PORTION).min(file.len());
-        let portion = Document::new()
-            .with(LOAD_EMBEDDING_MODEL, MODEL)
-            .with("offset", Value::Int64(at as i64))
-            .with("totalBytes", Value::Int64(file.len() as i64))
-            .with("sha256", Value::Binary { subtype: 0, bytes: sha.clone() })
-            .with("memoryBytes", Value::Int64(memory as i64))
-            .with("data", Value::Binary { subtype: 0, bytes: file[at..end].to_vec() });
-        let r = c.run(MODELS_DB, portion);
-        assert!(common::ok(&r), "{r:?}");
-        at = end;
-    }
-    let end = Instant::now() + SETTLE;
-    loop {
-        let r = c.run(MODELS_DB, Document::new().with(LIST_EMBEDDING_MODELS, 1));
-        let ready = matches!(r.get("models"), Some(Value::Array(ms)) if ms.iter().any(|m| matches!(m,
-            Value::Document(d) if d.get("state") == Some(&Value::from("READY")))));
-        if ready {
-            return;
-        }
-        assert!(Instant::now() < end, "the model READY");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Creates an `autoEmbed` index of the level-2 model.
-#[cfg(target_os = "linux")]
-fn create(c: &mut Client) -> Document {
-    let field = Document::new()
-        .with("type", "autoEmbed")
-        .with("path", "t")
-        .with("model", MODEL)
-        .with("modality", "text");
-    let def = Document::new().with("fields", Value::Array(vec![Value::Document(field)]));
-    let spec =
-        Document::new().with("name", "ae").with("type", "vectorSearch").with("definition", def);
-    c.run(
-        "db",
-        Document::new()
-            .with("createSearchIndexes", "c")
-            .with("indexes", Value::Array(vec![Value::Document(spec)])),
-    )
-}
-
+/// A table with a search index of the model of level 2 takes rows only while some node has inference threads.
 #[cfg(target_os = "linux")]
 fn without_inference_threads_on_every_node_level_two_is_unavailable() {
     let one = start_self("none", &[], None, &[]);
     assert!(one.wait_ready(common::READY));
     let two = start_self("none", &[one.peer_addr().to_string()], None, &[]);
     assert!(two.wait_ready(common::READY));
-    let mut c = Client::new(&one);
-    load(&mut c, &graph_model::graph_file(MODEL));
-    let doc = Document::new().with("t", "gato negro");
-    let r = c.run(
-        "db",
-        Document::new()
-            .with("insert", "c")
-            .with("documents", Value::Array(vec![Value::Document(doc)])),
-    );
-    assert!(common::ok(&r), "{r:?}");
-    let r = create(&mut c);
-    assert!(!common::ok(&r), "an index of level 2 without inference threads: {r:?}");
-    assert!(
-        matches!(r.get("errmsg"), Some(Value::String(m)) if m.contains("inference threads")),
-        "{r:?}"
-    );
-    let sql = format!("SELECT embed('{MODEL}', 'gato negro') AS v");
-    let r = c.run("db", Document::new().with("sql", sql).with("maxTimeMS", 30_000));
-    assert_eq!(r.get("code"), Some(&Value::Int32(EMBEDDING_INFERENCE_UNAVAILABLE.code)), "{r:?}");
-    // One node with inference threads is enough for the cluster to take the index.
+    Admin::of(one.admin_addr()).load(MODEL, &graph_model::graph_file(MODEL));
+    let mut c = Client::new(one.rel_addrs()[0]);
+    c.values("create extension tesela_search");
+    c.values("create table c (id int primary key, t text)");
+    c.values(&format!("create index on c using tesela_search (t) with (model = '{MODEL}')"));
+    let insert = "insert into c values (1, 'gato negro')";
+    let embed = format!("select cardinality(tesela_embed('{MODEL}', 'gato negro'))");
+    for text in [insert, embed.as_str()] {
+        assert_eq!(c.failure(text), "57P03", "{text}");
+    }
+    assert_eq!(c.values("select count(*) from c"), ["0"], "a row without its vector is not kept");
+    // One node with inference threads is enough.
     let three = start_self("two", &[one.peer_addr().to_string()], None, &[]);
     assert!(three.wait_ready(common::READY));
-    let end = Instant::now() + SETTLE;
-    loop {
-        let r = create(&mut c);
-        if common::ok(&r) {
-            break;
-        }
-        assert!(Instant::now() < end, "the index of level 2 with a node of threads: {r:?}");
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    settle("a row of level 2 with a node of threads", || {
+        let answer = c.query(insert);
+        let state = rel_client::state(&answer);
+        assert!(matches!(state.as_deref(), None | Some("57P03")), "{answer:?}");
+        state.is_none()
+    });
+    assert_eq!(c.values(&embed), [graph_model::WIDTH.to_string()]);
     three.stop();
     two.stop();
     one.stop();
+}
+
+/// What a job of `queue` asks for `MODEL`'s file `sha256`, waiting `wait` at most.
+#[cfg(target_os = "linux")]
+fn ask(queue: QueueKind, sha256: [u8; 32], wait: Duration) -> InferAsk<'static> {
+    InferAsk {
+        queue,
+        tenant: 1,
+        model: MODEL,
+        sha256,
+        role: Role::Document,
+        dimensions: None,
+        deadline: Instant::now() + wait,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn the_threads_embed_the_texts_and_a_full_queue_or_a_late_job_is_answered() {
+    let file = graph_model::graph_file(MODEL);
+    let sha: [u8; 32] = file[file.len() - 32..].try_into().unwrap();
+    let cpu = teseladb_infer_ops::cpu::detected_cpu();
+    let _prepared = embed_prepare::prepare(ModelBytes::Heap(file), cpu).expect("prepared");
+    // Without threads the node cannot embed a model of level 2.
+    set_node_pool(None);
+    let none = embed_infer::embed(&ask(QueueKind::Query, sha, SETTLE), vec!["gato".into()]);
+    let Err(InferError::Unavailable(e)) = none else { panic!("no threads: {none:?}") };
+    assert_eq!(e.code, EMBEDDING_INFERENCE_UNAVAILABLE, "{e:?}");
+
+    let opts = PoolOpts { threads: 1, queue_jobs: 1, ..PoolOpts::default() };
+    let pool = InferencePool::start(&opts, None).expect("threads");
+    set_node_pool(Some(Arc::clone(&pool)));
+    let texts = vec!["gato negro".to_owned(), graph_model::BROKEN_WORD.to_owned(), "perro".into()];
+    let out = embed_infer::embed(&ask(QueueKind::Indexing, sha, SETTLE), texts).expect("embedded");
+    assert_eq!(out.len(), 3);
+    for i in [0, 2] {
+        let Ok(Embedding::Dense(v)) = &out[i].result else { panic!("text {i}: {:?}", out[i]) };
+        assert_eq!(v.len(), graph_model::WIDTH as usize);
+        assert!(v.iter().all(|x| x.is_finite()));
+    }
+    assert!(out[1].result.is_err(), "the encoder fails with the broken word: {:?}", out[1]);
+    assert_eq!(pool.jobs(MODEL, QueueKind::Indexing), 1, "one job on the threads");
+
+    // The thread busy and each queue full.
+    let (started, on) = mpsc::channel();
+    let (open, gate) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(gate));
+    let held = move |queue| {
+        let (started, gate) = (started.clone(), Arc::clone(&gate));
+        Submission {
+            queue,
+            tenant: 1,
+            model: MODEL.to_owned(),
+            job: Box::new(move |_| {
+                let _ = started.send(());
+                let _ = gate.lock().unwrap().recv();
+                Ok(())
+            }),
+        }
+    };
+    assert!(pool.submit(held(QueueKind::Indexing)).is_ok());
+    on.recv_timeout(SETTLE).expect("the thread is busy");
+    // The queue of queries has room: a job no thread takes before its deadline is answered at the deadline.
+    let began = Instant::now();
+    let late = embed_infer::embed(
+        &ask(QueueKind::Query, sha, Duration::from_millis(200)),
+        vec!["gato".into()],
+    );
+    let Err(InferError::Unavailable(e)) = late else { panic!("past its deadline: {late:?}") };
+    assert_eq!(e.code, EMBEDDING_INFERENCE_UNAVAILABLE, "{e:?}");
+    assert!(began.elapsed() < Duration::from_secs(5), "answered at its deadline");
+    assert!(pool.submit(held(QueueKind::Indexing)).is_ok(), "the queue of indexing full");
+    let full = embed_infer::embed(&ask(QueueKind::Indexing, sha, SETTLE), vec!["gato".into()]);
+    assert_eq!(full, Err(InferError::QueueFull), "the texts stay pending");
+    // The late job still holds the only place of the queue of queries: a query past the bound is answered at once.
+    assert_eq!(pool.queue_depth(QueueKind::Query), 1, "the queue of queries full");
+    let refused = embed_infer::embed(&ask(QueueKind::Query, sha, SETTLE), vec!["gato".into()]);
+    let Err(InferError::Unavailable(e)) = refused else { panic!("queries full: {refused:?}") };
+    assert_eq!(e.code, EMBEDDING_INFERENCE_UNAVAILABLE, "{e:?}");
+    for _ in 0..2 {
+        let _ = open.send(());
+    }
+    // The late job, abandoned, stops before it runs the model and wakes nobody.
+    let end = Instant::now() + SETTLE;
+    while pool.queue_depth(QueueKind::Query) > 0 || pool.busy_threads() > 0 {
+        assert!(Instant::now() < end, "the threads did not go quiet");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(pool.failed(MODEL, teseladb_server::inference_pool::JobFailure::Budget), 1);
+    set_node_pool(None);
 }

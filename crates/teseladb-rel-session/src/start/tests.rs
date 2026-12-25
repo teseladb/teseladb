@@ -1,5 +1,7 @@
 use teseladb_rel_catalog::acl::{Acl, acl_default};
+use teseladb_rel_core::session::SystemUser;
 use teseladb_sqlwire::rel::cancel::{BackendId, LONG_KEY};
+use teseladb_sqlwire::rel::client::{self, RANDOM};
 use teseladb_sqlwire::rel::password::build_secret;
 use teseladb_sqlwire::rel::{PROTOCOL_3_0, frame::Frames};
 
@@ -273,4 +275,95 @@ fn what_is_known_of_the_client_is_left_for_who_connects_in_its_name() {
     assert_eq!(served.user.as_deref(), Some("lane036_user"));
     assert_eq!((served.pid, served.started), (BackendId::new(1, 1).0, started));
     assert_eq!(served.scram, None);
+}
+
+#[test]
+fn the_log_tells_of_the_connections_when_it_is_asked_for() {
+    let mut c = with_secret(None);
+    let settings = [("log_connections", "all"), ("log_disconnections", "on")];
+    let settings = settings.map(|(n, v)| (n.to_owned(), v.to_owned())).to_vec();
+    c.port.started.replace(settings.clone());
+    c.port.reloaded.replace(settings);
+    let s = &mut c.kit.session;
+    let site = Node { rules: "# a line\nhost all all all password" };
+    let address = Some([127, 0, 0, 1].into());
+    let client = Client { address, port: 4_000, ..Client::default() };
+    let mut login = login(startup("user=keeper database=lane036 application_name=a\tb"));
+    assert_eq!(login.begin(s, &site, client).unwrap(), Progress::Wait);
+    c.port.now.set(NOW + 2_000);
+    assert_eq!(login.answer(s, &site, &password("open")).unwrap(), Progress::Ready);
+    assert_eq!(s.slot::<SystemUser>().0.as_deref(), Some("password:keeper"));
+    c.port.now.set(NOW + 3_723_004_000);
+    ended(s);
+    let logged: Vec<String> =
+        c.port.logged.borrow().iter().map(|e| e.message.to_string()).collect();
+    assert_eq!(
+        logged,
+        [
+            "connection received: host=127.0.0.1 port=4000",
+            "connection authenticated: identity=\"keeper\" method=password (pg_hba.conf:2)",
+            "connection authorized: user=keeper database=lane036 application_name=a\\x09b",
+            "connection ready: setup total=2.000 ms, fork=0.000 ms, authentication=2.000 ms",
+            "disconnection: session time: 1:02:03.004 user=keeper database=lane036 host=127.0.0.1 port=4000",
+        ]
+    );
+}
+
+/// Comes in as `keeper` with the client of another server, which proves that it has the password without telling it.
+fn prove(s: &mut Session, port: &TestPort, rules: &'static str) {
+    let given = [("host", "h"), ("user", "keeper"), ("dbname", "lane036"), ("sslmode", "disable")];
+    let given = given.map(|(n, v)| (n.to_owned(), v.to_owned()));
+    let options = std::rc::Rc::new(client::Options::parse(&given, "").expect("the options"));
+    let place = (options.places[0].clone(), Some("open".to_owned()));
+    let proves = client::Login::new(options, place, None, None, 0, [5; RANDOM]);
+    let mut proves = Box::new(proves.expect("a login"));
+    let mut frames = Frames::default();
+    frames.push(&proves.output());
+    let step = start::Start::new(false).receive(&mut frames, &mut Vec::new());
+    let Ok(start::Step::Started(asked)) = step else { panic!("{step:?}") };
+    let site = Node { rules };
+    let mut login = login(*asked);
+    frames.authenticating = true;
+    let mut progress = login.begin(s, &site, Client { nonce: "n".into(), ..Client::default() });
+    while progress.expect("it is the one") == Progress::Wait {
+        let (sent, step) = proves.receive(&port.sent.take());
+        let Ok(client::Step::More(more)) = step else { panic!("the client is not asked") };
+        proves = more;
+        frames.push(&sent);
+        let answer = frames.read().expect("an answer").expect("all of it");
+        progress = login.answer(s, &site, &answer);
+    }
+}
+
+#[test]
+fn the_system_user_is_who_the_client_proved_to_be_and_how() {
+    let mut c = with_secret(None);
+    prove(&mut c.kit.session, &c.port, "local all all scram-sha-256");
+    assert_eq!(c.kit.session.slot::<SystemUser>().0.as_deref(), Some("scram-sha-256:keeper"));
+    let mut c = with_secret(None);
+    try_password(&mut c, "open").expect("it is the one");
+    assert_eq!(c.kit.session.slot::<SystemUser>().0.as_deref(), Some("password:keeper"));
+    // A rule that asks for nothing proves nothing.
+    let mut c = with_secret(None);
+    let s = &mut c.kit.session;
+    let mut login = login(startup("user=keeper database=lane036"));
+    let site = Node { rules: "local all all trust" };
+    assert_eq!(login.begin(s, &site, Client::default()).unwrap(), Progress::Ready);
+    assert_eq!(s.slot::<SystemUser>().0, None);
+}
+
+#[test]
+fn the_identity_of_some_methods_is_not_the_role() {
+    let whole = "CN=ana,O=x";
+    for (rule, expected) in [
+        ("hostssl all all all cert", Some(whole)),
+        (
+            "host all all all ldap ldapserver=h ldapprefix=\"cn=\" ldapsuffix=\",dc=x\"",
+            Some("cn=ana,dc=x"),
+        ),
+        ("host all all all trust", None),
+    ] {
+        let rules = hba::parse(rule, "f").expect("a rule");
+        assert_eq!(logged::identity(&rules[0], "ana", Some(whole)).as_deref(), expected, "{rule}");
+    }
 }

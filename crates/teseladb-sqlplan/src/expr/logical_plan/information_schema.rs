@@ -2,9 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Schemas of the `information_schema` tables and of the `SHOW` statements' answers. The rows are the node's:
-//! `teseladb_sql::introspection` builds the catalogue tables (025 T178), so the original's row builders are not
-//! here.
+//! Schemas of the `information_schema` tables and of the `SHOW` statements' answers. The rows are the node's, so the
+//! original's row builders are not here.
 
 use teseladb_columns::datatypes::{DataType, Field, Schema};
 

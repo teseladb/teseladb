@@ -13,7 +13,7 @@ use teseladb_rel_nodes::{Bitmapset, Exchange, Node};
 use super::build::over;
 use super::hash_join::HashKeys;
 use super::{ExecNode, PlanNode, build};
-use crate::exchange::{END, HEAD, Mesh, ROWS, head};
+use crate::exchange::{END, Mesh, head, rows_frame};
 use crate::expr::Context;
 use crate::lookup::{hash_functions, is_strict};
 use crate::rows::encode;
@@ -37,6 +37,8 @@ pub(super) struct ExchangeNode {
     mesh: Option<Rc<Mesh>>,
     /// The rows on their way to each worker.
     pieces: Vec<Vec<u8>>,
+    /// How many types of `record` this node of each worker was told of. The frames of the other nodes may come before.
+    told: Vec<usize>,
     /// The frames there is no room for yet.
     waiting: VecDeque<(usize, Vec<u8>)>,
     /// Whether its own part of the plan has no more rows.
@@ -64,13 +66,14 @@ impl ExchangeNode {
         }
         let env = over(es, Some(&child));
         let keys = HashKeys::new(s, &env, &n.hashkeys, &functions, &n.hashcollations)?;
-        let pieces = vec![Vec::new(); mesh.as_ref().map_or(0, |mesh| mesh.of)];
+        let (known, of) = mesh.as_ref().map_or((0, 0), |mesh| (mesh.known, mesh.of));
         Ok(ExchangeNode {
             id: n.plan.plan_node_id,
             child,
             keys,
             mesh,
-            pieces,
+            pieces: vec![Vec::new(); of],
+            told: vec![known; of],
             waiting: VecDeque::new(),
             is_read: false,
             turn: 0,
@@ -100,7 +103,8 @@ impl ExchangeNode {
             for to in (0..mesh.of).filter(|to| *to != mesh.me) {
                 let piece = std::mem::take(&mut self.pieces[to]);
                 if !piece.is_empty() {
-                    self.waiting.push_back((to, piece));
+                    let frame = rows_frame(s, self.id, &mut self.told[to], &piece);
+                    self.waiting.push_back((to, frame));
                 }
                 self.waiting.push_back((to, head(END, self.id)));
             }
@@ -113,13 +117,10 @@ impl ExchangeNode {
             return Ok(Some(row));
         }
         let piece = &mut self.pieces[to];
-        if piece.is_empty() {
-            *piece = head(ROWS, self.id);
-            debug_assert_eq!(piece.len(), HEAD);
-        }
         encode(&row, piece);
         if piece.len() >= PIECE_BYTES {
-            self.waiting.push_back((to, std::mem::take(piece)));
+            let rows = std::mem::take(piece);
+            self.waiting.push_back((to, rows_frame(s, self.id, &mut self.told[to], &rows)));
         }
         Ok(None)
     }

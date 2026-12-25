@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use teseladb_rel_core::{Session, SqlResult, TupleDesc};
+use teseladb_rel_core::{Session, SqlResult, SqlState, TupleDesc, states};
 use teseladb_rel_nodes::PlannedStmt;
 use teseladb_rel_nodes::hooks::StatementContext;
 use teseladb_rel_nodes::pipeline::{Dest, Execution, Params, Pipeline, UtilityResult};
@@ -137,4 +137,22 @@ fn who_follows_the_statements_sees_their_text_and_each_end_once() {
     seen("begin");
     seen("declare c cursor for rows 5");
     assert_eq!(seen("rollback"), ["ROLLBACK: rollback"]);
+}
+
+/// A statement is in the audit once, when it ended, with its error.
+#[test]
+fn a_statement_that_ended_is_in_the_audit() {
+    let mut c = talker();
+    c.port.audits.set(true);
+    for line in ["Q rows 1", "Q fail", "P - rows 1", "B - -", "E - 0", "S", "P - fail", "S"] {
+        assert_eq!(handle(&mut c.kit.session, &message(line)), Flow::Next, "{line}");
+    }
+    let audited: Vec<_> = c.port.audited.borrow().clone();
+    let of = |text: &str, code: Option<SqlState>| (text.to_owned(), code);
+    let wrong = Some(states::UNDEFINED_COLUMN);
+    assert_eq!(
+        audited,
+        [of("rows 1", None), of("fail", wrong), of("rows 1", None), of("fail", wrong)]
+    );
+    assert_eq!(*c.port.statements.borrow(), ["fail", "fail"]);
 }

@@ -14,6 +14,9 @@ use crate::relation::{Relation, TypeInfo};
 use crate::row::{Row, TupleDesc};
 use crate::session::Session;
 
+/// What a row becomes, `None` if it stays.
+pub type RowChange<'a> = &'a dyn Fn(&Row) -> SqlResult<Option<Row>>;
+
 /// The catalogs (031).
 pub trait Catalog {
     /// The row of a cache with these keys. An error for a relation that does not exist is of the caller.
@@ -28,6 +31,20 @@ pub trait Catalog {
         catalog: Oid,
         filter: &[(i16, Datum)],
     ) -> SqlResult<Vec<Rc<Row>>>;
+    /// The same as the session keeps them until the schema changes, as [`Catalog::lookup`] does: for what every statement asks
+    /// of a relation.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Catalog::scan`].
+    fn known(
+        &self,
+        s: &mut Session,
+        catalog: Oid,
+        filter: &[(i16, Datum)],
+    ) -> SqlResult<Rc<[Rc<Row>]>> {
+        Ok(self.scan(s, catalog, filter)?.into())
+    }
     /// Notes that a statement of a client writes rows of a catalog by itself, before it does: what was kept of the
     /// catalogs is worth nothing, and the version of the schema changes with the transaction.
     fn touched(&self, _s: &mut Session, _catalog: Oid) -> SqlResult<()> {
@@ -37,6 +54,36 @@ pub trait Catalog {
     fn insert(&self, s: &mut Session, catalog: Oid, row: Row) -> SqlResult<()>;
     /// Changes a row, found by the primary key of the catalog, which does not change.
     fn update(&self, s: &mut Session, catalog: Oid, row: Row) -> SqlResult<()>;
+    /// Changes the first row with these values outside the transaction, which does not take it back: others see it at once
+    /// and nobody waits for the end of this transaction to change it too. It is for what is true whatever becomes of the
+    /// transaction. `change` gets the row as it is, once or more, and gives the new one, or `None` to leave it. A row that the
+    /// transaction itself wrote changes with it.
+    fn update_in_place(
+        &self,
+        s: &mut Session,
+        catalog: Oid,
+        filter: &[(i16, Datum)],
+        change: RowChange<'_>,
+    ) -> SqlResult<()> {
+        let row = self.scan(s, catalog, filter)?.into_iter().next();
+        let row = row.ok_or_else(|| {
+            SqlError::internal(format!("there is no such row in the catalog {catalog}"))
+        })?;
+        match change(&row)? {
+            Some(new) => self.update(s, catalog, new),
+            None => Ok(()),
+        }
+    }
+    /// The first row with these values as it is now, which nobody else changes until the transaction ends, not even in place:
+    /// for who changes some of its columns without a lock of the object.
+    fn locked(
+        &self,
+        s: &mut Session,
+        catalog: Oid,
+        filter: &[(i16, Datum)],
+    ) -> SqlResult<Option<Rc<Row>>> {
+        Ok(self.scan(s, catalog, filter)?.into_iter().next())
+    }
     /// Removes a row, found by the primary key of the catalog.
     fn delete(&self, s: &mut Session, catalog: Oid, row: &Row) -> SqlResult<()>;
     /// A relation, or `None` if there is none.
@@ -165,6 +212,9 @@ pub trait RowScan {
     fn next(&mut self, s: &mut Session, direction: Direction) -> SqlResult<Option<StoredRow>>;
     /// Starts again, with other conditions if they are given.
     fn rescan(&mut self, s: &mut Session, keys: Option<Vec<ScanKey>>) -> SqlResult<()>;
+    /// Whoever kept its rows gave them again instead of asking for them: as many times from the first one, and as many rows.
+    /// Only who counts the scans needs to know.
+    fn given_again(&mut self, _starts: i64, _rows: i64) {}
 }
 
 /// What came of writing a row.
@@ -223,14 +273,46 @@ pub struct SchemaInUse {
     pub versions: Rc<RefCell<Vec<(Oid, u64)>>>,
     /// Who counts the statements that work at each.
     pub free: Option<FreeVersions>,
+    /// Where the other sessions read them.
+    pub seen: Option<Rc<dyn SchemaSeen>>,
+}
+
+/// The versions of the schemas that a session works at, for the other sessions of its node: that of what the databases
+/// share and that of its database. Whoever reads it while it changes can see a version of before, so it only tells for whom
+/// a change waits, never whether it has to.
+pub trait SchemaSeen {
+    /// It works at a version of a database.
+    fn add(&self, database: Oid, version: u64);
+    /// It works at none.
+    fn clear(&self);
+    /// The versions, each of a database.
+    fn versions(&self) -> Vec<(Oid, u64)>;
 }
 
 impl SchemaInUse {
+    /// The statement works at a version of a database from now on.
+    pub fn add(&self, database: Oid, version: u64) {
+        self.versions.borrow_mut().push((database, version));
+        if let Some(seen) = &self.seen {
+            seen.add(database, version);
+        }
+    }
+
+    /// The statement no longer works at them: whoever calls counts it.
+    pub fn take(&self) -> Vec<(Oid, u64)> {
+        let versions = self.versions.take();
+        if let Some(seen) = self.seen.as_ref().filter(|_| !versions.is_empty()) {
+            seen.clear();
+        }
+        versions
+    }
+
     /// The statement no longer works at them, and takes the newest ones when it reads the catalogs again. Whoever waits for
-    /// another session does so before: that one may be about to change the schema. The locks of the tables of the
+    /// another session, for its client, for another server or for some time does so before: what it waits for may be about
+    /// to change the schema, or wait for who is. The locks of the tables of the
     /// statement keep them as it knows them.
     pub fn let_go(&self) {
-        let versions = self.versions.take();
+        let versions = self.take();
         if let Some(free) = self.free.as_ref().filter(|_| !versions.is_empty()) {
             free(versions);
         }
@@ -242,6 +324,8 @@ impl SchemaInUse {
 pub struct Placement {
     /// The node that leads each range, in the order of the keys.
     pub leaders: Vec<u64>,
+    /// The node of the session; 0 when it is not known.
+    pub here: u64,
     /// About how many rows it has.
     pub rows: f64,
     /// Its bytes.
@@ -263,6 +347,17 @@ pub trait TempFile {
     fn append(&mut self, s: &mut Session, bytes: &[u8]) -> SqlResult<u64>;
     /// Fills `into` with the bytes from a place.
     fn read(&mut self, s: &mut Session, from: u64, into: &mut [u8]) -> SqlResult<()>;
+}
+
+/// A change of a row that is made with others.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    /// A new row.
+    Insert(Row),
+    /// The row at a place has other values.
+    Update(RowId, Row),
+    /// The row at a place is taken away.
+    Delete(RowId),
 }
 
 /// The rows of the tables and their indexes (032).
@@ -296,6 +391,44 @@ pub trait Store {
         row: &Row,
         arbiters: Option<&[Oid]>,
     ) -> SqlResult<WriteOutcome>;
+    /// Adds rows with their index entries, together when it can: where each one is, in their order, or the place of the first
+    /// that could not be added with what came of it. Then others of them may be written: the statement has to end.
+    fn insert_all(
+        &self,
+        s: &mut Session,
+        rel: &Rc<Relation>,
+        rows: &[Row],
+    ) -> SqlResult<Result<Vec<RowId>, (usize, WriteOutcome)>> {
+        let mut ids = Vec::with_capacity(rows.len());
+        for (at, row) in rows.iter().enumerate() {
+            match self.insert(s, rel, row, None)? {
+                WriteOutcome::Done(id) => ids.push(id),
+                outcome => return Ok(Err((at, outcome))),
+            }
+        }
+        Ok(Ok(ids))
+    }
+    /// Makes several changes together or none of them: where each row is, in their order, or `None` when nothing is written and
+    /// each has to be made by itself, which says what is in its way.
+    fn change_all(
+        &self,
+        _: &mut Session,
+        _: &Rc<Relation>,
+        _: &[Change],
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        Ok(None)
+    }
+    /// The row that already has a key of each new row in the unique indexes `indexes`, as the statement sees them, or `None`
+    /// when only adding each row can tell.
+    fn holders(
+        &self,
+        _: &mut Session,
+        _: &Rc<Relation>,
+        _rows: &[Row],
+        _indexes: &[Oid],
+    ) -> SqlResult<Option<Vec<Option<RowId>>>> {
+        Ok(None)
+    }
     /// Changes the row at `id` and its index entries.
     fn update(
         &self,
@@ -305,6 +438,16 @@ pub trait Store {
         row: &Row,
         wait: WaitPolicy,
     ) -> SqlResult<WriteOutcome>;
+    /// Changes a row outside the transaction, as [`Catalog::update_in_place`] says.
+    fn update_in_place(
+        &self,
+        s: &mut Session,
+        rel: &Rc<Relation>,
+        id: &RowId,
+        row: &Row,
+    ) -> SqlResult<WriteOutcome> {
+        self.update(s, rel, id, row, WaitPolicy::Block)
+    }
     /// Removes the row at `id` and its index entries.
     fn delete(
         &self,
@@ -332,10 +475,36 @@ pub trait Store {
         lock: RowLock,
         wait: WaitPolicy,
     ) -> SqlResult<WriteOutcome>;
+    /// The same, and gives the row as it is once it is locked: the last version there is of it.
+    fn lock_row(
+        &self,
+        s: &mut Session,
+        rel: &Rc<Relation>,
+        id: &RowId,
+        lock: RowLock,
+        wait: WaitPolicy,
+    ) -> SqlResult<(WriteOutcome, Option<StoredRow>)> {
+        let outcome = self.lock(s, rel, id, lock, wait)?;
+        let row = match &outcome {
+            WriteOutcome::Done(at) => self.fetch_latest(s, rel, at)?,
+            _ => None,
+        };
+        Ok((outcome, row))
+    }
+    /// Keeps the last rows that the session reads of a table, for who is going to change them, as long as what it gives is
+    /// alive. Whoever does not call it reads each row again to change it. `None` when the store has no use for it.
+    fn keep_rows(&self, _: &mut Session, _: &Rc<Relation>) -> Option<Rc<dyn Any>> {
+        None
+    }
     /// Makes the space of a new relation.
     fn create(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<()>;
     /// Frees the space of a relation when the transaction commits.
     fn drop(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<()>;
+    /// Whether the innermost transaction open made the storage of a table, so that undoing it takes the table or what it
+    /// has now away.
+    fn is_new(&self, _: &mut Session, _: &Rc<Relation>) -> SqlResult<bool> {
+        Ok(false)
+    }
     /// Leaves a table and its indexes empty.
     fn truncate(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<()>;
     /// Fills an index from its table. `None` when it did not read the table, as it already had it all.
@@ -359,6 +528,15 @@ pub trait Store {
     }
     /// Where the relation is and how large.
     fn placement(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Placement>;
+    /// The same for a plan, which needs its pages and not each row: the size may be of a while ago, when nothing written since
+    /// changes the plan.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::placement`].
+    fn about(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Placement> {
+        self.placement(s, rel)
+    }
     /// The rows at `ids`, each in its place; `None` for those the active snapshot does not see. For the rows a bitmap of
     /// several indexes gives.
     fn fetch_many(
@@ -694,6 +872,11 @@ pub trait Env {
     fn statement_start(&self) -> i64;
     /// Random bits good for keys.
     fn random(&self) -> u64;
+    /// The number of the session in the cluster. Another one has it only on a node whose own number is a multiple of 1024
+    /// away.
+    fn backend(&self) -> i32 {
+        0
+    }
     /// Waits some microseconds.
     fn sleep(&self, micros: u64) -> SqlResult<()>;
     /// Gives the core to others if the turn is over, and fails if the statement was cancelled or is out of time.

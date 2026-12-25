@@ -392,6 +392,43 @@ pub struct EngineConfig {
     pub idle_poll_us: Option<u32>,
     /// The longest the node's start waits for the engine; `None`: [`START_LIMIT`].
     pub start_limit: Option<Duration>,
+    /// What the engine takes of the kernel's asynchronous requests, which every process of the machine shares.
+    pub aio: AioShare,
+}
+
+/// What an engine takes of the kernel's asynchronous requests (`fs.aio-max-nr`). The engine asks for 10 000 of each shard
+/// for its connections and, when there are fewer, takes all that remain: with the kernel's default of 65 536 a node of
+/// seven shards left none, and `teseladb admin` could not start beside it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AioShare {
+    /// The engine's defaults.
+    #[default]
+    Engine,
+    /// A node: it leaves [`AIO_LEFT_BY_NODE`] for the commands of its machine.
+    Node,
+    /// A command with a few connections: [`AIO_OF_COMMAND`] for them.
+    Command,
+}
+
+/// The asynchronous requests a node leaves to others: room for three commands at once, each with 1024 for its files, two
+/// for its timers and [`AIO_OF_COMMAND`].
+pub const AIO_LEFT_BY_NODE: u32 = 4_096;
+/// The asynchronous requests a command takes for its connections.
+pub const AIO_OF_COMMAND: u32 = 256;
+
+impl AioShare {
+    /// The engine's options.
+    fn args(self) -> Vec<String> {
+        match self {
+            AioShare::Engine => Vec::new(),
+            AioShare::Node => {
+                vec!["--reserve-io-control-blocks".to_owned(), AIO_LEFT_BY_NODE.to_string()]
+            }
+            AioShare::Command => {
+                vec!["--max-networking-io-control-blocks".to_owned(), AIO_OF_COMMAND.to_string()]
+            }
+        }
+    }
 }
 
 impl EngineConfig {
@@ -428,6 +465,7 @@ impl EngineConfig {
             .idle_poll_us
             .unwrap_or_else(|| idle_poll_us(std::env::var(IDLE_POLL_ENV).ok().as_deref()));
         a.extend(["--idle-poll-time-us".to_owned(), idle_poll.to_string()]);
+        a.extend(self.aio.args());
         let reports = std::env::var(STALL_REPORTS_ENV).ok();
         a.extend(stall_report_args(stall_reports_per_minute(reports.as_deref())));
         let huge_pages = std::env::var(HUGE_PAGES_ENV).ok();
@@ -660,6 +698,7 @@ mod tests {
             direct_io: DirectIo::Auto,
             idle_poll_us: None,
             start_limit: None,
+            aio: AioShare::Node,
         };
         let a = cfg.args();
         assert_eq!(a[0], "teseladb");
@@ -677,6 +716,19 @@ mod tests {
         // The engine picks its backend, and an idle shard sleeps: neither is set.
         assert!(!a.iter().any(|x| x == "--reactor-backend" || x == "--poll-mode"));
         assert_eq!(pair(&a, "--idle-poll-time-us").as_deref(), Some("0"));
+        assert_eq!(pair(&a, "--reserve-io-control-blocks").as_deref(), Some("4096"));
+    }
+
+    #[test]
+    fn a_node_leaves_asynchronous_requests_for_the_commands_beside_it() {
+        /// What an engine of one shard takes besides its connections: its files and its timers.
+        const OF_A_SHARD: u32 = 1_024 + 2;
+        const { assert!(AIO_LEFT_BY_NODE >= 3 * (OF_A_SHARD + AIO_OF_COMMAND)) };
+        let of = |aio| EngineConfig { shards: 1, aio, ..EngineConfig::default() }.args();
+        let command = of(AioShare::Command);
+        assert_eq!(pair(&command, "--max-networking-io-control-blocks").as_deref(), Some("256"));
+        assert!(pair(&command, "--reserve-io-control-blocks").is_none());
+        assert!(!of(AioShare::Engine).iter().any(|a| a.ends_with("io-control-blocks")));
     }
 
     #[test]
@@ -883,6 +935,7 @@ mod tests {
             direct_io: DirectIo::On,
             idle_poll_us: None,
             start_limit: None,
+            aio: AioShare::Node,
         };
         assert_eq!(
             cfg.describe("io_uring").to_string(),

@@ -40,7 +40,7 @@ fn start_defaults() {
     assert_eq!(o.memory_limit, None, "three quarters of the process's memory");
     assert_eq!(o.direct_io, DirectIo::Auto);
     assert_eq!(o.cpu_list, None, "the CPUs the process may use");
-    assert_eq!((o.bind_ip.as_str(), o.port), ("127.0.0.1", 27017));
+    assert_eq!((o.bind_ip.as_str(), o.sql_port), ("127.0.0.1", 5_432));
     assert_eq!(o.peer_listen.to_string(), "127.0.0.1:27100");
     assert_eq!(o.admin_listen.to_string(), "127.0.0.1:27200");
     assert!(o.join.is_empty());
@@ -52,14 +52,14 @@ fn start_defaults() {
 #[test]
 fn every_start_option_in_both_forms() {
     let o = start(
-        "start --insecure --dbpath /d --cores 4 --bind_ip localhost --port=27018 \
+        "start --insecure --dbpath /d --cores 4 --bind_ip localhost --sql-port=27018 \
          --peer-listen 127.0.0.1:7000 --admin-listen=127.0.0.1:7001 \
          --join 127.0.0.1:9,,127.0.0.1:10 --log-format json --config c.yaml \
          --logpath /l.log --logappend=yes --quiet",
     );
     assert_eq!(o.dbpath, PathBuf::from("/d"));
     assert_eq!(o.cores, Some(4));
-    assert_eq!((o.bind_ip.as_str(), o.port), ("localhost", 27018));
+    assert_eq!((o.bind_ip.as_str(), o.sql_port), ("localhost", 27018));
     assert_eq!(o.peer_listen.to_string(), "127.0.0.1:7000");
     assert_eq!(o.admin_listen.to_string(), "127.0.0.1:7001");
     assert_eq!(o.join, ["127.0.0.1:9", "127.0.0.1:10"]);
@@ -160,7 +160,7 @@ fn errors_name_what_is_wrong() {
         ("start --insecure --cores 0", "--cores: `0` (1 to 256)"),
         ("start --insecure --cores 257", "--cores"),
         ("start --insecure --cores x", "--cores"),
-        ("start --insecure --port 70000", "--port"),
+        ("start --insecure --sql-port 70000", "--sql-port"),
         ("start --insecure --peer-listen nowhere", "--peer-listen: expected <ip>:<port>"),
         ("start --insecure --admin-listen 1.2.3", "--admin-listen"),
         ("start --insecure --log-format xml", "--log-format: unknown log format `xml`"),
@@ -190,22 +190,18 @@ fn dev_version_and_help() {
         other => panic!("{other:?}"),
     }
     match parse(&args("dev --nodes 5 --cores=2")).unwrap() {
-        Command::Dev(d) => assert_eq!((d.nodes, d.cores, d.test_commands), (5, 2, false)),
+        Command::Dev(d) => assert_eq!((d.nodes, d.cores, d.port), (5, 2, 5_432)),
         other => panic!("{other:?}"),
     }
-    match parse(&args("dev --setParameter enableTestCommands=1")).unwrap() {
-        Command::Dev(d) => assert!(d.test_commands),
-        other => panic!("{other:?}"),
-    }
-    assert!(parse(&args("dev --setParameter other=1")).is_err());
+    assert!(parse(&args("dev --setParameter ocspEnabled=1")).is_err());
     // A node of the development cluster, as `teseladb dev` starts its child processes.
     let member = "dev-member --nodes 3 --cores 2 --port 0 --member 2 --join 127.0.0.1:7,127.0.0.1:8 \
-                  --seed 9 --setParameter enableTestCommands=1";
+                  --seed 9";
     match parse(&args(member)).unwrap() {
         Command::DevMember(m) => {
             assert_eq!((m.dev.nodes, m.dev.cores, m.dev.port, m.member), (3, 2, 0, 2));
             assert_eq!(m.join, ["127.0.0.1:7", "127.0.0.1:8"]);
-            assert_eq!((m.seed, m.dev.test_commands), (Some(9), true));
+            assert_eq!(m.seed, Some(9));
         }
         other => panic!("{other:?}"),
     }
@@ -247,85 +243,13 @@ fn the_binary_answers_with_the_contract_exit_codes() {
     assert!(err.contains("usage:"), "{err}");
 }
 
-/// The transactions' parameters at startup, with a reference replica set member 9.0.4's messages
-/// (008 FR-010, FR-020; measured on 31-10-2026).
-#[test]
-fn set_parameter_takes_the_transactions_limits() {
-    let o = start("start --insecure");
-    assert_eq!((o.transaction_lifetime_secs, o.max_concurrent_transactions), (60, 10_000));
-    let o = start(
-        "start --insecure --setParameter transactionLifetimeLimitSeconds=5 \
-         --setParameter maxConcurrentMultiDocumentTransactions=0",
-    );
-    assert_eq!((o.transaction_lifetime_secs, o.max_concurrent_transactions), (5, 0));
-    let name = "maxConcurrentMultiDocumentTransactions";
-    for v in ["a", "2.5"] {
-        assert_eq!(
-            bad(&format!("start --insecure --setParameter {name}={v}")),
-            format!("Bad value for parameter \"{name}\": Did not consume whole string.")
-        );
-    }
-    assert_eq!(
-        bad(&format!("start --insecure --setParameter {name}=-1")),
-        format!(
-            "Bad value for parameter \"{name}\": Invalid value for parameter {name}: -1 is not \
-             greater than or equal to 0"
-        )
-    );
-    let name = "transactionLifetimeLimitSeconds";
-    assert_eq!(
-        bad(&format!("start --insecure --setParameter {name}=0")),
-        format!(
-            "Bad value for parameter \"{name}\": Invalid value for parameter {name}: 0 is not \
-             greater than or equal to 1"
-        )
-    );
-}
-
-#[test]
-fn set_parameter_turns_the_test_commands_on() {
-    assert!(!start("start --insecure").test_commands);
-    assert!(start("start --insecure --setParameter enableTestCommands=1").test_commands);
-    assert!(start("start --insecure --setParameter=enableTestCommands=true").test_commands);
-    // The last one wins, as each repetition adds to the list.
-    let o = start(
-        "start --insecure --setParameter enableTestCommands=1 --setParameter enableTestCommands=0",
-    );
-    assert!(!o.test_commands);
-    assert_eq!(
-        bad("start --insecure --setParameter nope=1"),
-        "Illegal --setParameter parameter: \"nope\""
-    );
-    // useInternalAuthzForX509 takes the four spellings the reference server 9.0.4 takes (013
-    // FR-033).
-    assert!(!start("start --insecure").use_internal_authz_for_x509);
-    for (v, on) in [("true", true), ("1", true), ("false", false), ("0", false)] {
-        let o = start(&format!("start --insecure --setParameter useInternalAuthzForX509={v}"));
-        assert_eq!(o.use_internal_authz_for_x509, on, "{v}");
-    }
-    for v in ["yes", "FALSE"] {
-        assert_eq!(
-            bad(&format!("start --insecure --setParameter useInternalAuthzForX509={v}")),
-            "Bad value for parameter \"useInternalAuthzForX509\": Value is not a valid boolean"
-        );
-    }
-    // A parameter that exists but cannot be set at startup (measured on the reference server
-    // 9.0.4).
-    assert_eq!(
-        bad("start --insecure --setParameter authSchemaVersion=5"),
-        "Cannot use --setParameter to set \"authSchemaVersion\" at startup"
-    );
-    assert!(bad("start --insecure --setParameter enableTestCommands=2").contains("boolean"));
-    assert!(bad("start --insecure --setParameter enableTestCommands").contains("<name>=<value>"));
-}
-
 /// A `--cpu-list` CPU the process may not run on stops the start (012 FR-006).
 #[test]
 fn a_cpu_the_process_may_not_use_stops_the_start() {
     let dir = std::env::temp_dir().join(format!("teseladb-cli-cpu-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let out = Process::new(env!("CARGO_BIN_EXE_teseladb"))
-        .args(["start", "--insecure", "--cores", "1", "--port", "0", "--peer-listen"])
+        .args(["start", "--insecure", "--cores", "1", "--sql-port", "0", "--peer-listen"])
         .args(["127.0.0.1:0", "--admin-listen", "127.0.0.1:0", "--cpu-list", "1023", "--dbpath"])
         .arg(dir.join("data"))
         .output()
@@ -342,7 +266,7 @@ fn gssapi_stops_the_start_without_a_keytab() {
     let _ = std::fs::remove_dir_all(&dir);
     let keytab = dir.join("missing.keytab");
     let out = Process::new(env!("CARGO_BIN_EXE_teseladb"))
-        .args(["start", "--cores", "1", "--port", "0", "--peer-listen", "127.0.0.1:0"])
+        .args(["start", "--cores", "1", "--sql-port", "0", "--peer-listen", "127.0.0.1:0"])
         .args(["--admin-listen", "127.0.0.1:0", "--dbpath"])
         .arg(dir.join("data"))
         .args(["--setParameter", "authenticationMechanisms=GSSAPI,SCRAM-SHA-256"])
@@ -404,23 +328,18 @@ fn the_http_port_and_its_addresses() {
     }
 }
 
-/// 036 FR-012, 025 FR-070, FR-076, FR-094, T173: the port of the SQL sessions on 5432, that of the BI tools on 27300 and
-/// that of Flight SQL on 27310, on the addresses of `--sql-bind` (those of `--bind_ip` without it); 0 closes each; with `--insecure` their addresses are
-/// loopback; the configuration file names them `teseladb.sql.port`, `teseladb.bi.port`, `teseladb.sql.bind` and
-/// `teseladb.flight.port`.
+/// 036 FR-012: the port of the SQL sessions on 5432, on the addresses of `--sql-bind` (those of `--bind_ip` without it);
+/// 0 closes it; with `--insecure` its addresses are loopback; the configuration file names them `teseladb.sql.port` and
+/// `teseladb.sql.bind`. The ports of the BI tools and of Flight SQL are gone with the documents (039 T005): their
+/// options are unknown ones.
 #[test]
-fn the_ports_of_the_sql_and_their_addresses() {
+fn the_port_of_the_sql_and_its_addresses() {
     let o = start("start --insecure --bind_ip 127.0.0.1,localhost");
-    assert_eq!(
-        (o.sql_port, o.bi_port, o.flight_port, o.sql_bind.as_str()),
-        (5_432, 27_300, 27_310, "127.0.0.1,localhost")
-    );
-    let o = start("start --insecure --sql-port 0 --bi-port 0 --flight-port 0 --sql-bind ::1");
+    assert_eq!((o.sql_port, o.sql_bind.as_str()), (5_432, "127.0.0.1,localhost"));
+    let o = start("start --insecure --sql-port 0 --sql-bind ::1");
     assert!(teseladb_server::rel_config(&o).is_none());
-    assert!(teseladb_server::sql_config(&o).is_none());
-    assert!(teseladb_server::flight_config(&o).is_none());
     let o = start(
-        "start --insecure --sql-port 28432 --bi-port=28300 --flight-port 28310 --sql-bind 127.0.0.1 \
+        "start --insecure --sql-port 28432 --sql-bind 127.0.0.1 \
          --sql-hba-file rules.conf --sql-password-file first.txt",
     );
     let rel = teseladb_server::rel_config(&o).expect("the port");
@@ -428,13 +347,8 @@ fn the_ports_of_the_sql_and_their_addresses() {
     assert!(rel.access.insecure && rel.tls.is_none());
     assert_eq!(rel.access.rules_file, Some("rules.conf".into()));
     assert_eq!(rel.access.password_file, Some("first.txt".into()));
-    let sql = teseladb_server::sql_config(&o).expect("the port");
-    assert_eq!(sql.addrs, ["127.0.0.1:28300".parse().unwrap()]);
-    assert!(sql.tls.is_none(), "--insecure gives no TLS");
-    let flight = teseladb_server::flight_config(&o).expect("the port");
-    assert_eq!(flight.addrs, ["127.0.0.1:28310".parse().unwrap()]);
     let cfg = teseladb_server::node_config(&o);
-    assert!(cfg.rel.is_some() && cfg.sql.is_some() && cfg.flight.is_some());
+    assert!(cfg.rel.is_some());
     // The stack of a message of a SQL session (027 FR-015).
     assert_eq!(o.sql_stack_size, 512 << 10);
     assert_eq!(start("start --insecure --sql-stack-size 1M").sql_stack_size, 1 << 20);
@@ -442,17 +356,16 @@ fn the_ports_of_the_sql_and_their_addresses() {
     assert!(e.contains("--sql-stack-size: `1K` (128K to 64M)"), "{e}");
     let e = bad("start --insecure --sql-bind 10.0.0.1");
     assert!(e.contains("--sql-bind 10.0.0.1: with --insecure only loopback"), "{e}");
-    assert!(bad("start --insecure --flight-port 70000").contains("flight-port"));
+    assert!(bad("start --insecure --sql-port 70000").contains("sql-port"));
+    assert!(bad("start --insecure --bi-port 0").contains("unknown option --bi-port"));
+    assert!(bad("start --insecure --flight-port 0").contains("unknown option --flight-port"));
     let file = |_: &std::path::Path| {
-        Ok(b"teseladb:\n  insecure: true\n  sql:\n    port: 29432\n    bind: 127.0.0.2\n    hbaFile: rules.conf\n    passwordFile: first.txt\n  bi:\n    port: 29300\n  flight:\n    port: 29310\n"
+        Ok(b"teseladb:\n  insecure: true\n  sql:\n    port: 29432\n    bind: 127.0.0.2\n    hbaFile: rules.conf\n    passwordFile: first.txt\n"
             .to_vec())
     };
     match parse_with(&args("start --config c.yaml"), &file) {
         Ok(Command::Start(o)) => {
-            assert_eq!(
-                (o.sql_port, o.bi_port, o.flight_port, o.sql_bind.as_str()),
-                (29_432, 29_300, 29_310, "127.0.0.2")
-            );
+            assert_eq!((o.sql_port, o.sql_bind.as_str()), (29_432, "127.0.0.2"));
             assert_eq!(o.sql_hba_file, Some("rules.conf".into()));
             assert_eq!(o.sql_password_file, Some("first.txt".into()));
         }
@@ -460,30 +373,41 @@ fn the_ports_of_the_sql_and_their_addresses() {
     }
 }
 
-/// 025 FR-063, FR-080 (`contracts/options-metrics.md`): `--archive-url` is empty and `--non-voting` off by default;
-/// both are given on the command line and in the configuration file as `teseladb.archive.url` and
-/// `teseladb.nonVoting`, and the file's old spelling `teseladb.archiveUrl` is an unknown key.
+/// 013 FR-004, FR-005: the certificate of a node names the host of `--advertise` and those its ports listen on, once each,
+/// and not the addresses that only say to listen everywhere, so that a client that checks the name reaches it from another
+/// machine.
 #[test]
-fn the_archive_store_and_the_non_voting_node_on_the_line_and_in_the_file() {
-    let o = start("start --insecure");
-    assert_eq!((o.archive_url.as_deref(), o.non_voting), (None, false));
-    let o = start("start --insecure --archive-url file:///cold --non-voting");
-    assert_eq!((o.archive_url.as_deref(), o.non_voting), (Some("file:///cold"), true));
-    assert!(bad("start --insecure --archive-url ftp://x").contains("file:///"));
-    let file = |_: &std::path::Path| {
-        Ok(b"teseladb:\n  insecure: true\n  nonVoting: true\n  archive:\n    url: file:///var/cold\n".to_vec())
-    };
+fn the_certificate_of_a_node_names_the_host_it_is_reached_by() {
+    use teseladb_x509::ext::GeneralName;
+    let o = start(
+        "start --bind_ip 0.0.0.0,::,10.0.0.7 --sql-bind 10.0.0.7,sql.example.com --http-bind 0.0.0.0 \
+         --advertise node-01.example.com --peer-listen 0.0.0.0:27100",
+    );
+    let local = teseladb_server::pki::node_names("");
+    let names = teseladb_server::pki::node_names(&teseladb_server::node_hosts(&o));
+    assert_eq!(names[..local.len()], local[..]);
+    assert_eq!(
+        names[local.len()..],
+        [
+            GeneralName::Dns("node-01.example.com".to_owned()),
+            GeneralName::Ip(vec![10, 0, 0, 7]),
+            GeneralName::Dns("sql.example.com".to_owned()),
+        ]
+    );
+}
+
+/// 025 FR-080: `--non-voting` is off by default, and is given on the command line and in the configuration file as
+/// `teseladb.nonVoting`.
+#[test]
+fn a_non_voting_node_on_the_line_and_in_the_file() {
+    assert!(!start("start --insecure").non_voting);
+    assert!(start("start --insecure --non-voting").non_voting);
+    let file =
+        |_: &std::path::Path| Ok(b"teseladb:\n  insecure: true\n  nonVoting: true\n".to_vec());
     match parse_with(&args("start --config c.yaml"), &file) {
-        Ok(Command::Start(o)) => {
-            assert_eq!((o.archive_url.as_deref(), o.non_voting), (Some("file:///var/cold"), true));
-        }
+        Ok(Command::Start(o)) => assert!(o.non_voting),
         other => panic!("{other:?}"),
     }
-    let old = teseladb_server::config::yaml_args(b"teseladb:\n  archiveUrl: file:///var/cold\n");
-    assert!(
-        old.is_err_and(|e| e.contains("teseladb.archiveUrl")),
-        "the contract's key is teseladb.archive.url"
-    );
 }
 
 /// 013 FR-031 and FR-025: `ocspEnabled` takes `1`/`0` as well as `true`/`false`, the last one
@@ -496,51 +420,9 @@ fn set_parameter_ocsp_and_the_mechanisms_in_fips_mode() {
     assert!(start("start --setParameter ocspEnabled=0").tls.ocsp_disabled);
     let on = "start --setParameter ocspEnabled=false --setParameter ocspEnabled=1";
     assert!(!start(on).tls.ocsp_disabled);
-    let o = start("start --setParameter enableTestCommands=1");
-    assert!(!o.tls.ocsp_disabled);
-    assert_eq!(o.transaction_lifetime_secs, 60);
+    assert!(!start("start --setParameter awsSTSUrl=https://sts.example.com").tls.ocsp_disabled);
     let fips = "start --tlsFIPSMode --setParameter authenticationMechanisms=SCRAM-SHA-256";
     assert_eq!(start(fips).mechanisms, vec![SaslMechanism::ScramSha256]);
-}
-
-/// Every parameter `getParameter` marks as settable at startup takes `--setParameter`, with the
-/// checks of `setParameter` and the startup messages of a reference replica set member 9.0.4 (006
-/// FR-037, T067; measured on 05-11-2026); the node starts with them.
-#[test]
-fn set_parameter_takes_every_parameter_settable_at_startup() {
-    use teseladb_wire::commands::server_params::{
-        CURSOR_TIMEOUT_MILLIS, HASH_INTERSECTION, MAX_OPERATION_MEMORY, QUERY_STATS_SAMPLE_RATE,
-    };
-    use teseladb_wire::ingress::ENABLED;
-    let o = start(&format!(
-        "start --insecure --setParameter {CURSOR_TIMEOUT_MILLIS}=1000 \
-         --setParameter {HASH_INTERSECTION}=true --setParameter {QUERY_STATS_SAMPLE_RATE}=0.5 \
-         --setParameter {ENABLED}=true"
-    ));
-    let s = teseladb_server::client_config(&o).sessions();
-    assert_eq!(s.params.cursor_timeout_ms, 1000);
-    assert!(s.hot.hash_intersection.load(std::sync::atomic::Ordering::Relaxed));
-    assert!((s.params.query_stats_sample_rate() - 0.5).abs() < f64::EPSILON);
-    assert_eq!(s.ingress.value(ENABLED), teseladb_bson::Value::Boolean(true));
-    let bad_value = |name: &str, v: &str, why: &str| {
-        assert_eq!(
-            bad(&format!("start --insecure --setParameter {name}={v}")),
-            format!("Bad value for parameter \"{name}\": {why}"),
-            "{name}={v}"
-        );
-    };
-    bad_value(CURSOR_TIMEOUT_MILLIS, "abc", "Did not consume whole string.");
-    bad_value(HASH_INTERSECTION, "yes", "Value is not a valid boolean");
-    bad_value(QUERY_STATS_SAMPLE_RATE, "x", "Invalid number");
-    bad_value(
-        MAX_OPERATION_MEMORY,
-        "0",
-        &format!("Invalid value for parameter {MAX_OPERATION_MEMORY}: 0 is not greater than 0"),
-    );
-    assert_eq!(
-        bad("start --insecure --setParameter clusterAuthMode=x509"),
-        "Cannot use --setParameter to set \"clusterAuthMode\" at startup"
-    );
 }
 
 /// `teseladb admin --node <at> <args>` in this process: exit code, output and errors.
@@ -557,104 +439,6 @@ fn admin_ok(at: &str, args: &[&str]) -> String {
     let (code, out, err) = admin(at, args);
     assert_eq!(code, 0, "{args:?}: {err}");
     out
-}
-
-/// 007 T058 (FR-030, FR-033 to FR-036): `teseladb admin tenant` with each option of `limits`,
-/// `access`, `usage`, `suspend` and `resume`, as text and with `--format json`, and `tenant list`
-/// with the limits, the list and the state (contract `admin-cli.md`).
-#[test]
-fn the_tenant_subcommands_take_every_option_as_text_and_json() {
-    use std::net::SocketAddr;
-    use teseladb_server::node::{Node, NodeConfig};
-    let cfg = NodeConfig {
-        cores: Some(1),
-        admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
-        ..NodeConfig::default()
-    };
-    let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
-    assert!(node.wait_ready(std::time::Duration::from_secs(30)));
-    let at = node.admin_addr().unwrap().to_string();
-    assert!(admin_ok(&at, &["tenant", "create", "acme"]).starts_with("tenant acme: "));
-    // Every limit, each switch and the service user in one call: the answer has them all.
-    let set = [
-        ("--storage-bytes", "1048576", "storageBytes\t1048576"),
-        ("--max-connections", "20", "maxConnections\t20"),
-        ("--ops-per-second", "100", "opsPerSecond\t100"),
-        ("--max-api-keys", "3", "maxApiKeys\t3"),
-        ("--max-time-ms", "30000", "maxTimeMS\t30000"),
-        ("--max-concurrent-ops", "4", "maxConcurrentOps\t4"),
-        ("--max-write-bytes-per-second", "65536", "maxWriteBytesPerSecond\t65536"),
-        ("--max-databases", "5", "maxDatabases\t5"),
-        ("--max-collections", "50", "maxCollections\t50"),
-        ("--max-search-indexes", "2", "maxSearchIndexes\t2"),
-        ("--http", "off", "httpEnabled\tfalse"),
-        ("--mcp", "off", "mcpEnabled\tfalse"),
-    ];
-    let mut argv = vec!["tenant", "limits", "acme"];
-    for (opt, value, _) in &set {
-        argv.extend([*opt, *value]);
-    }
-    argv.extend(["--service-user", "svc"]);
-    let out = admin_ok(&at, &argv);
-    for (_, _, line) in &set {
-        assert!(out.lines().any(|l| l == *line), "{line} in {out}");
-    }
-    assert!(out.contains("serviceUser\t") && out.contains("svc"), "{out}");
-    // Without options it shows them; as JSON, one document.
-    assert_eq!(admin_ok(&at, &["tenant", "limits", "acme"]), out);
-    let json = admin_ok(&at, &["tenant", "limits", "acme", "--format", "json"]);
-    let doc = teseladb_bson::extjson::parse(json.trim()).unwrap();
-    assert_eq!(doc.get("httpEnabled"), Some(&teseladb_bson::Value::Boolean(false)), "{json}");
-    // A bad value and an option of another subcommand are refused with the usage code.
-    let (code, _, err) = admin(&at, &["tenant", "limits", "acme", "--http", "maybe"]);
-    assert_eq!(code, 2, "{err}");
-    assert!(err.contains("on or off"), "{err}");
-    let (code, _, err) = admin(&at, &["tenant", "limits", "acme", "--allow", "10.0.0.0/8"]);
-    assert_eq!(code, 2, "{err}");
-    assert!(err.contains("does not go with this subcommand"), "{err}");
-    let (code, _, err) = admin(&at, &["tenant", "limits", "acme", "--max-databases", "x"]);
-    assert_eq!(code, 2, "{err}");
-    assert!(err.contains("not a whole number"), "{err}");
-    // The access list: replaced, shown, cleared.
-    let allow = ["tenant", "access", "acme", "--allow", "10.0.0.0/8", "--allow", "192.168.1.7"];
-    assert_eq!(admin_ok(&at, &allow), "10.0.0.0/8\n192.168.1.7\n");
-    assert_eq!(admin_ok(&at, &["tenant", "access", "acme"]), "10.0.0.0/8\n192.168.1.7\n");
-    let json = admin_ok(&at, &["tenant", "access", "acme", "--format", "json"]);
-    assert!(json.contains("allowedSources") && json.contains("192.168.1.7"), "{json}");
-    // `tenant list` names each limit set, each switch off, the list and the state.
-    assert_eq!(admin_ok(&at, &["tenant", "suspend", "acme"]), "tenant acme suspended\n");
-    let list = admin_ok(&at, &["tenant", "list"]);
-    let line = list.lines().find(|l| l.contains("acme")).unwrap_or_else(|| panic!("{list}"));
-    for word in [
-        "opsPerSecond=100",
-        "httpEnabled=off",
-        "mcpEnabled=off",
-        "serviceUser=svc",
-        "allowedSources=10.0.0.0/8,192.168.1.7",
-        "suspended",
-    ] {
-        assert!(line.split('\t').any(|w| w == word), "{word} in {line}");
-    }
-    let json = admin_ok(&at, &["tenant", "list", "--format", "json"]);
-    assert!(json.contains("\"suspended\":true") || json.contains("\"suspended\" : true"), "{json}");
-    assert_eq!(admin_ok(&at, &["tenant", "resume", "acme"]), "tenant acme resumed\n");
-    assert!(!admin_ok(&at, &["tenant", "list"]).contains("\tsuspended"));
-    assert_eq!(admin_ok(&at, &["tenant", "access", "acme", "--clear"]), "any source\n");
-    // The usage: the five fields of the contract, as text and as JSON.
-    let usage = admin_ok(&at, &["tenant", "usage", "acme"]);
-    for field in ["storageBytes", "connections", "opsTotal", "throttledSeconds", "lastAuth"] {
-        assert!(usage.lines().any(|l| l.starts_with(&format!("{field}\t"))), "{field}: {usage}");
-    }
-    let json = admin_ok(&at, &["tenant", "usage", "acme", "--format", "json"]);
-    assert!(
-        teseladb_bson::extjson::parse(json.trim()).unwrap().get("opsTotal").is_some(),
-        "{json}"
-    );
-    // A tenant that does not exist: an error with its name.
-    let (code, _, err) = admin(&at, &["tenant", "limits", "nobody"]);
-    assert_eq!(code, 1);
-    assert!(err.contains("nobody"), "{err}");
-    node.stop();
 }
 
 /// A static model file of `rows` rows named `name`, of a few portions of the administration port.
@@ -973,14 +757,12 @@ fn a_load_of_a_level_two_model_reads_its_pinned_graph_from_the_folder() {
 }
 
 /// 026 T181 (FR-063, FR-101): `teseladb admin embedding provider set|show|clear` by the routes
-/// `/admin/embedding/providers…` of `admin-cli.md`, on the default tenant and with `--tenant`, which reaches the node
-/// as `$tenant`. The keys come from files (or the standard input) and never from the command line, and no answer shows
+/// `/admin/embedding/providers…` of `admin-cli.md`. The keys come from files (or the standard input) and never from the command line, and no answer shows
 /// them.
 #[test]
 fn the_provider_subcommands_set_show_and_clear_without_keys_on_the_line() {
     use std::net::SocketAddr;
     use teseladb_crypto::at_rest::CipherMode;
-    use teseladb_server::client_listener::ClientConfig;
     use teseladb_server::embed_providers::ProviderRings;
     use teseladb_server::node::{Node, NodeConfig};
     let rings = ProviderRings {
@@ -991,17 +773,15 @@ fn the_provider_subcommands_set_show_and_clear_without_keys_on_the_line() {
     let cfg = NodeConfig {
         cores: Some(1),
         admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
-        client: Some(ClientConfig {
-            addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
+        service: teseladb_server::service_config::ServiceConfig {
             provider_keys: Some(rings),
-            ..ClientConfig::new(Vec::new())
-        }),
+            ..Default::default()
+        },
         ..NodeConfig::default()
     };
     let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(std::time::Duration::from_secs(30)));
     let at = node.admin_addr().unwrap().to_string();
-    assert!(admin_ok(&at, &["tenant", "create", "acme"]).starts_with("tenant acme: "));
     // Keys made in the test, in files of their own.
     let dir = std::env::temp_dir().join(format!("teseladb-cli-provider-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1017,8 +797,6 @@ fn the_provider_subcommands_set_show_and_clear_without_keys_on_the_line() {
         "embedding",
         "provider",
         "set",
-        "--tenant",
-        "acme",
         "--name",
         "remote",
         "--api",
@@ -1037,29 +815,15 @@ fn the_provider_subcommands_set_show_and_clear_without_keys_on_the_line() {
         fq.to_str().unwrap(),
     ];
     assert_eq!(admin_ok(&at, &set), "embedding provider remote set\n");
-    let shown = admin_ok(&at, &["embedding", "provider", "show", "--tenant", "acme"]);
+    let shown = admin_ok(&at, &["embedding", "provider", "show"]);
     assert!(shown.starts_with("remote\t") && shown.contains("models=embed-a,embed-b"), "{shown}");
     assert!(shown.contains("indexingKeySet=true") && shown.contains("queryKeySet=true"), "{shown}");
-    let json = admin_ok(
-        &at,
-        &[
-            "embedding",
-            "provider",
-            "show",
-            "--tenant",
-            "acme",
-            "--name",
-            "remote",
-            "--format",
-            "json",
-        ],
-    );
+    let json =
+        admin_ok(&at, &["embedding", "provider", "show", "--name", "remote", "--format", "json"]);
     for text in [&shown, &json] {
         assert!(!text.contains(&indexing) && !text.contains(&query), "a key shown: {text}");
     }
     assert!(json.contains("\"rerankModels\""), "{json}");
-    // The default tenant has none of the tenant's.
-    assert_eq!(admin_ok(&at, &["embedding", "provider", "show"]), "");
     // A key on the command line is no option.
     let (code, _, err) =
         admin(&at, &["embedding", "provider", "set", "--name", "r", "--indexing-key", "x"]);
@@ -1084,15 +848,12 @@ fn the_provider_subcommands_set_show_and_clear_without_keys_on_the_line() {
     let (code, _, err) = admin(&at, &bad);
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("https") && !err.contains(&indexing), "{err}");
-    let clear = ["embedding", "provider", "clear", "--tenant", "acme", "--name", "remote"];
+    let clear = ["embedding", "provider", "clear", "--name", "remote"];
     assert_eq!(admin_ok(&at, &clear), "embedding provider remote cleared\n");
-    assert_eq!(admin_ok(&at, &["embedding", "provider", "show", "--tenant", "acme"]), "");
+    assert_eq!(admin_ok(&at, &["embedding", "provider", "show"]), "");
     let (code, _, err) = admin(&at, &clear);
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("no embedding provider remote"), "{err}");
-    let (code, _, err) = admin(&at, &["embedding", "provider", "show", "--tenant", "nobody"]);
-    assert_eq!(code, 1, "{err}");
-    assert!(err.contains("nobody"), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
     node.stop();
 }

@@ -52,6 +52,8 @@ struct Open {
     version: u64,
     settings: u64,
     tables: HashMap<Oid, Rc<Table>>,
+    /// How the rows of some tables are laid out, those that are not open yet too.
+    layouts: HashMap<Oid, (TableSpace, Layout)>,
     /// The catalogs, which never change.
     system: HashMap<Oid, Rc<Table>>,
 }
@@ -85,7 +87,53 @@ fn storage_in(row: &Row, oid: Oid) -> SqlResult<Oid> {
 
 /// Forgets the tables open, after changing how one is laid out.
 pub fn forget(s: &mut Session) {
-    s.slot::<Open>().tables.clear();
+    let open = s.slot::<Open>();
+    open.tables.clear();
+    open.layouts.clear();
+}
+
+/// The tables a session has open in the database it is in now. Its catalogs are others than those of another one.
+fn open_here(s: &mut Session) -> &mut Open {
+    let database = s.database;
+    let open = s.slot::<Open>();
+    if open.database != database {
+        *open = Open { database, ..Open::default() };
+    }
+    open
+}
+
+/// The same at the version of the schema it works at now, which is given too.
+fn open_now(s: &mut Session) -> (u64, &mut Open) {
+    let (version, settings) = (s.catalog().version(s), s.guc.version());
+    let open = open_here(s);
+    if (open.version, open.settings) != (version, settings) {
+        open.tables.clear();
+        open.layouts.clear();
+        (open.version, open.settings) = (version, settings);
+    }
+    (version, open)
+}
+
+/// How a table that is not a catalog is laid out now, read once for each version of the schema.
+pub fn layout(
+    s: &mut Session,
+    (rel, space): (&Relation, TableSpace),
+    kv: &KvHandle,
+    at: ReadAt,
+) -> SqlResult<Layout> {
+    if is_system(rel) {
+        return Layout::read(s, space, kv, at);
+    }
+    let (version, open) = open_now(s);
+    if let Some((_, layout)) = open.layouts.get(&rel.oid).filter(|(of, _)| *of == space) {
+        return Ok(layout.clone());
+    }
+    let layout = Layout::read(s, space, kv, at)?;
+    let open = s.slot::<Open>();
+    if open.version == version {
+        open.layouts.insert(rel.oid, (space, layout.clone()));
+    }
+    Ok(layout)
 }
 
 impl Table {
@@ -96,33 +144,22 @@ impl Table {
         kv: &KvHandle,
         at: ReadAt,
     ) -> SqlResult<Rc<Table>> {
-        let database = s.database;
-        let open = s.slot::<Open>();
-        if open.database != database {
-            *open = Open { database, ..Open::default() };
-        }
         if is_system(rel) {
-            if let Some(table) = s.slot::<Open>().system.get(&rel.oid) {
+            if let Some(table) = open_here(s).system.get(&rel.oid) {
                 return Ok(table.clone());
             }
             let table = Rc::new(Table::system(s, rel)?);
             s.slot::<Open>().system.insert(rel.oid, table.clone());
             return Ok(table);
         }
-        let catalog = s.catalog();
-        let (version, settings) = (catalog.version(s), s.guc.version());
-        let open = s.slot::<Open>();
-        if (open.version, open.settings) != (version, settings) {
-            open.tables.clear();
-            (open.version, open.settings) = (version, settings);
-        }
+        let (version, open) = open_now(s);
         if let Some(table) = open.tables.get(&rel.oid) {
             return Ok(table.clone());
         }
         // The description of the caller can be older than a change of this same transaction.
-        let rel = catalog.relation(s, rel.oid)?.unwrap_or_else(|| rel.clone());
+        let rel = s.catalog().relation(s, rel.oid)?.unwrap_or_else(|| rel.clone());
         let space = space_of(s, &rel)?;
-        let layout = Layout::read(s, space, kv, at)?;
+        let layout = layout(s, (&rel, space), kv, at)?;
         let mut indexes = Vec::new();
         for oid in rel.indexes.iter().filter(|i| **i != layout.owner) {
             let index = s.relation(*oid)?;

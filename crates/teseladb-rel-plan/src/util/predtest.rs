@@ -19,7 +19,6 @@ use super::const_fold::evaluate_expr;
 use super::make::{args_of, constant};
 use super::opfamily::{EQUAL, members_of};
 use super::typcache::opfamily_member;
-use crate::info::rel::AmRoutine;
 
 /// `MAX_SAOP_ARRAY_SIZE`: a longer list is not looked at one by one.
 const MAX_ARRAY: usize = 100;
@@ -489,7 +488,7 @@ pub struct Meaning {
 pub fn meanings(s: &mut Session, op: Oid) -> SqlResult<Vec<Meaning>> {
     let of = |s: &mut Session, op: Oid| -> SqlResult<Vec<Meaning>> {
         let members = members_of(s, op)?.into_iter();
-        let ordered = members.filter(|m| AmRoutine::of(m.method).is_some_and(|am| am.can_order));
+        let ordered = members.filter(|m| m.ordered);
         Ok(ordered
             .map(|m| Meaning {
                 family: m.family,

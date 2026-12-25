@@ -262,21 +262,14 @@ fn a_core_thread_that_dies_while_it_starts_stops_the_start() {
 }
 
 #[test]
-fn an_administration_port_already_taken_stops_the_start_and_closes_the_client_port() {
+fn an_administration_port_already_taken_stops_the_start() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let at = taken.local_addr().unwrap();
-    let client = teseladb_server::client_listener::ClientConfig {
-        addrs: vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
-        ..teseladb_server::client_listener::ClientConfig::new(Vec::new())
+    let cfg = NodeConfig { cores: Some(1), admin_listen: Some(at), ..NodeConfig::default() };
+    let Err(e) = Node::start(cfg, DiskPlace::Memory, None) else {
+        panic!("started on a port already taken");
     };
-    for client in [None, Some(client)] {
-        let cfg =
-            NodeConfig { cores: Some(1), admin_listen: Some(at), client, ..NodeConfig::default() };
-        let Err(e) = Node::start(cfg, DiskPlace::Memory, None) else {
-            panic!("started on a port already taken");
-        };
-        assert!(matches!(e, NodeError::Io(_)), "{e}");
-    }
+    assert!(matches!(e, NodeError::Io(_)), "{e}");
 }
 
 #[test]

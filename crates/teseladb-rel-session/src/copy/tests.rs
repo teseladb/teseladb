@@ -16,6 +16,8 @@ use crate::testing::{Client, talker_with_types};
 
 const INT4: Oid = pg_type::INT4OID;
 const TEXT: Oid = pg_type::TEXTOID;
+/// `int4 = int4`.
+const INT4_EQ: Oid = Oid(96);
 const LIST: u8 = b'l';
 const XMIN: i16 = -2;
 const TABLEOID: i16 = -6;
@@ -27,10 +29,6 @@ impl RowSink for Plain {
     fn row(&mut self, s: &mut Session, row: &Row) -> SqlResult<bool> {
         s.store().insert(s, &self.0, row, None)?;
         Ok(true)
-    }
-
-    fn is_one_by_one(&self) -> bool {
-        true
     }
 
     fn finish(&mut self, _: &mut Session) -> SqlResult<()> {
@@ -59,7 +57,7 @@ fn expression(s: &mut Session, node: &Node, scope: &ExprScope) -> SqlResult<Node
     let Node::Integer(n) = n.val else { return Err(bad()) };
     let var = Var { varno: 1, varattno, vartype: INT4, ..Var::default() };
     let args = vec![var.into(), constant(INT4, Datum::Int4(n))];
-    Ok(OpExpr { args, ..OpExpr::default() }.into())
+    Ok(OpExpr { opno: INT4_EQ, args, ..OpExpr::default() }.into())
 }
 
 fn evaluate(_: &mut Session, node: &Node, row: &Row) -> SqlResult<Option<Datum>> {
@@ -318,4 +316,43 @@ fn the_policies_of_a_table_are_kept() {
     c.kit.session.slot::<Links>().row_security = |_, _| Ok(true);
     let told = "E ERROR 0A000 COPY FROM not supported with row-level security | Use INSERT statements instead.";
     assert_eq!(ask(&mut c, "copy t from stdin"), [told, "Z I"]);
+}
+
+/// A table whose rows wait for the end, and where the one with 7 cannot be written.
+#[derive(Default)]
+struct Late(Vec<Row>, Option<u64>);
+
+impl RowSink for Late {
+    fn row(&mut self, _: &mut Session, row: &Row) -> SqlResult<bool> {
+        self.0.push(row.clone());
+        Ok(true)
+    }
+
+    fn behind(&self) -> Option<u64> {
+        self.1
+    }
+
+    fn write_waiting(&mut self, _: &mut Session) -> SqlResult<()> {
+        let is_wrong = |row: &Row| row.0[0] == Some(Datum::Int4(7));
+        let Some(at) = self.0.iter().position(is_wrong) else { return Ok(()) };
+        self.1 = Some((self.0.len() - at - 1) as u64);
+        Err(SqlError::new(states::UNIQUE_VIOLATION, "it was there"))
+    }
+
+    fn finish(&mut self, _: &mut Session) -> SqlResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn the_error_of_a_row_that_waited_says_its_line() {
+    let mut c = client();
+    c.kit.session.slot::<Pipeline>().insert = |_, _| Ok(Box::new(Late::default()));
+    // The header and a value of two lines make the number of a row and that of its line differ.
+    let lines = b"a,b\n1,a\n2,\"b\nb\"\n7,c\n8,d\n9,e\n";
+    *c.kit.session.slot::<ServerFiles>() = ServerFiles(|_, _, _| Ok(Box::new(OnDisk(0))));
+    c.kit.session.slot::<Rc<Disk>>().0.borrow_mut().extend_from_slice(lines);
+    let told = "E ERROR 23505 it was there @ COPY t, line 5";
+    let command = "copy t (a, b) from '/f' (format csv, header)";
+    assert_eq!(ask(&mut c, command), [told, "Z I"]);
 }

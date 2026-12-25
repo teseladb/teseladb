@@ -13,7 +13,7 @@ use teseladb_rel_core::bytes::ByteReader;
 use teseladb_rel_core::{HashMap, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::exchange::{PeerArrival, Port, WINDOW};
 
-use super::wire::{END, ROWS};
+use super::wire::{END, ROWS, learn_records, put_records};
 use crate::rows::{RowStore, decode};
 use crate::state::Slot;
 
@@ -21,13 +21,19 @@ use crate::state::Slot;
 pub type SharedPort = Rc<RefCell<dyn Port>>;
 
 /// The bytes at the start of a frame: what it is and the number of its node.
-pub(crate) const HEAD: usize = 5;
+const HEAD: usize = 5;
+
+/// A frame and where its first row is.
+struct Frame {
+    bytes: Vec<u8>,
+    first: usize,
+}
 
 /// What came for a node.
 #[derive(Default)]
 struct Inbox {
     /// Each frame with who sent it.
-    frames: VecDeque<(usize, Vec<u8>)>,
+    frames: VecDeque<(usize, Frame)>,
     /// Where the next row of the first one starts.
     at: usize,
     /// The rows of the frames that were taken out of the way.
@@ -44,6 +50,8 @@ pub(crate) struct Mesh {
     pub of: usize,
     /// The bytes that may still be sent to each one.
     room: RefCell<Vec<i64>>,
+    /// How many `record` types all of them knew of when they began.
+    pub known: usize,
     inboxes: RefCell<HashMap<i32, Inbox>>,
     /// The nodes that are reading their plan, the last one below the others.
     active: RefCell<Vec<i32>>,
@@ -62,13 +70,23 @@ pub(crate) fn head(kind: u8, node: i32) -> Vec<u8> {
     frame
 }
 
+/// The frame with some rows for a node of another worker, which was told of the first `told` types of `record`.
+pub(crate) fn rows_frame(s: &mut Session, node: i32, told: &mut usize, rows: &[u8]) -> Vec<u8> {
+    let mut frame = head(ROWS, node);
+    put_records(s, told, &mut frame);
+    frame.extend_from_slice(rows);
+    frame
+}
+
 impl Mesh {
-    pub fn new(port: SharedPort, me: usize, of: usize) -> Mesh {
+    /// The one at a place of so many, which begin with `known` types of `record`.
+    pub fn new(port: SharedPort, (me, of): (usize, usize), known: usize) -> Mesh {
         Mesh {
             port,
             me,
             of,
             room: RefCell::new(vec![WINDOW as i64; of]),
+            known,
             inboxes: RefCell::default(),
             active: RefCell::default(),
             stopped: Cell::new(false),
@@ -116,7 +134,7 @@ impl Mesh {
         while !self.stopped.get() {
             let arrival = self.port.borrow_mut().receive(s, wait)?;
             match arrival {
-                PeerArrival::Frame(from, frame) => self.file(from, frame)?,
+                PeerArrival::Frame(from, frame) => self.file(s, from, frame)?,
                 PeerArrival::Granted(from, bytes) => {
                     let mut room = self.room.borrow_mut();
                     let room = room.get_mut(from).ok_or_else(broken)?;
@@ -134,16 +152,22 @@ impl Mesh {
         Ok(())
     }
 
-    fn file(&self, from: usize, frame: Vec<u8>) -> SqlResult<()> {
-        let (kind, rest) = frame.split_first().ok_or_else(broken)?;
+    fn file(&self, s: &mut Session, from: usize, bytes: Vec<u8>) -> SqlResult<()> {
+        let (kind, rest) = bytes.split_first().ok_or_else(broken)?;
         let node = i32::from_le_bytes(*rest.first_chunk().ok_or_else(broken)?);
         let mut inboxes = self.inboxes.borrow_mut();
         let inbox = inboxes.entry(node).or_default();
-        match *kind {
+        let first = match *kind {
             // Its few bytes are given back when it is read, with those of the rows.
-            END | ROWS => inbox.frames.push_back((from, frame)),
+            END => HEAD,
+            ROWS => {
+                let mut r = ByteReader::new(&bytes[HEAD..]);
+                learn_records(s, &mut r)?;
+                HEAD + r.position()
+            }
             _ => return Err(broken()),
-        }
+        };
+        inbox.frames.push_back((from, Frame { bytes, first }));
         Ok(())
     }
 
@@ -153,17 +177,17 @@ impl Mesh {
         let above = active.split_last().map_or(&[][..], |(_, above)| above);
         for node in above {
             let Some(mut inbox) = self.inboxes.borrow_mut().remove(node) else { continue };
-            let first = std::mem::take(&mut inbox.at).max(HEAD);
-            for (i, (from, frame)) in std::mem::take(&mut inbox.frames).into_iter().enumerate() {
-                if frame[0] == END {
+            let mut at = std::mem::take(&mut inbox.at);
+            for (from, Frame { bytes, first }) in std::mem::take(&mut inbox.frames) {
+                if bytes[0] == END {
                     inbox.ended += 1;
                 } else {
-                    let mut r = ByteReader::new(&frame[if i == 0 { first } else { HEAD }..]);
+                    let mut r = ByteReader::new(&bytes[std::mem::take(&mut at).max(first)..]);
                     while !r.rest().is_empty() {
                         inbox.kept.push(s, decode(&mut r)?)?;
                     }
                 }
-                self.give_back(s, from, frame.len())?;
+                self.give_back(s, from, bytes.len())?;
             }
             self.inboxes.borrow_mut().insert(*node, inbox);
         }
@@ -185,21 +209,23 @@ impl Mesh {
                     }
                     return row;
                 }
-                let Some((from, frame)) = inbox.frames.front() else { return Ok(None) };
-                if frame[0] == END {
+                let Some((from, Frame { bytes, first })) = inbox.frames.front() else {
+                    return Ok(None);
+                };
+                if bytes[0] == END {
                     inbox.ended += 1;
-                    let done = (*from, frame.len());
+                    let done = (*from, bytes.len());
                     inbox.frames.pop_front();
                     (None, done)
                 } else {
-                    let at = inbox.at.max(HEAD);
-                    let mut r = ByteReader::new(&frame[at..]);
+                    let at = inbox.at.max(*first);
+                    let mut r = ByteReader::new(&bytes[at..]);
                     let row = decode(&mut r)?;
                     inbox.at = at + r.position();
-                    if inbox.at < frame.len() {
+                    if inbox.at < bytes.len() {
                         return Ok(Some(row));
                     }
-                    let done = (*from, frame.len());
+                    let done = (*from, bytes.len());
                     inbox.frames.pop_front();
                     inbox.at = 0;
                     (Some(row), done)

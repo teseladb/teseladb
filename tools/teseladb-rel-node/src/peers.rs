@@ -1,9 +1,12 @@
 //! What the sessions of the node leave for the others, behind one lock, as the server keeps it.
 
 use std::net::IpAddr;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use teseladb_rel_catalog::lease::Notices;
+use teseladb_rel_core::services::SchemaSeen;
 use teseladb_rel_core::{Oid, SqlResult};
 use teseladb_rel_session::channel::Stop;
 use teseladb_rel_session::node::{Activity, Answer, Ask, Peers, Reach, Sessions};
@@ -23,6 +26,8 @@ pub struct Bell {
     pub stop: Mutex<Stop>,
     /// Whether there are notifications for it.
     pub called: Mutex<bool>,
+    /// The versions of the schemas it works at.
+    schema: Mutex<Vec<(Oid, u64)>>,
 }
 
 /// How a session is reached from another.
@@ -34,10 +39,28 @@ impl Reach for Rope {
         let mut stop = lock(&self.0.stop);
         *stop = (*stop).max(why);
     }
+
+    fn schema(&self) -> Option<Rc<dyn SchemaSeen>> {
+        Some(Rc::new(self.clone()))
+    }
 }
 
-/// The databases whose schema is about to change, for a core that has not looked yet.
-pub type Told = Arc<Mutex<Vec<Oid>>>;
+impl SchemaSeen for Rope {
+    fn add(&self, database: Oid, version: u64) {
+        lock(&self.0.schema).push((database, version));
+    }
+
+    fn clear(&self) {
+        lock(&self.0.schema).clear();
+    }
+
+    fn versions(&self) -> Vec<(Oid, u64)> {
+        lock(&self.0.schema).clone()
+    }
+}
+
+/// The databases whose schema is about to change and the version it makes, for a core that has not looked yet.
+pub type Told = Arc<Mutex<Vec<(Oid, u64)>>>;
 
 /// The only node.
 #[derive(Clone)]
@@ -58,8 +81,9 @@ impl Crew {
         let mut sessions = lock(&self.sessions);
         let answer = sessions.answer(ask, 0);
         match ask {
-            Ask::Changing(database) => {
-                lock(&self.cores).iter().for_each(|told| lock(told).push(*database));
+            Ask::Changing(database, version) => {
+                let change = (*database, *version);
+                lock(&self.cores).iter().for_each(|told| lock(told).push(change));
             }
             Ask::Notified(database, _) => {
                 let listeners: Vec<i32> = sessions.listeners(*database).collect();
@@ -80,7 +104,7 @@ impl Peers for Crew {
     fn tell(&self, ask: &Ask) {
         self.answer(ask);
     }
-    fn changes(&self, database: Oid) -> u64 {
+    fn changes(&self, database: Oid) -> Notices {
         lock(&self.sessions).changes(database)
     }
     fn notified(&self, database: Oid) -> u64 {
@@ -91,6 +115,12 @@ impl Peers for Crew {
     }
     fn hear(&self, database: Oid, backend: i32, from: Option<u64>) {
         lock(&self.sessions).hear(database, backend, from);
+    }
+    fn round(&self) -> u64 {
+        lock(&self.sessions).round()
+    }
+    fn schema_of(&self, backend: i32) -> Option<Rc<dyn SchemaSeen>> {
+        lock(&self.sessions).schema_of(backend)
     }
     fn note(&self, backend: i32, change: &mut dyn FnMut(&mut Activity)) {
         let mut sessions = lock(&self.sessions);

@@ -1,13 +1,15 @@
 //! Translated from libpq/crypt.c and the secrets of libpq/auth-scram.c of the reference (see the NOTICE of
 //! teseladb-rel-session): the password of a role as `pg_authid.rolpassword` keeps it, which is never the password itself.
 
-use teseladb_auth::saslprep::saslprep;
+use teseladb_auth::saslprep::saslprep_of_role;
 use teseladb_auth::scram::{Credentials, Mechanism};
 use teseladb_crypto::{ct, md5};
 use teseladb_names::rel::PRODUCT;
 use teseladb_rel_core::{Session, Severity, SqlError, SqlResult, states};
 use teseladb_x509::pem::{base64_decode_strict, base64_encode};
 
+/// A secret that no password has, with the work of any other: that of the roles that have none.
+pub const NOBODY: &str = "SCRAM-SHA-256$4096:AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 /// The bytes of the salt of a new secret.
 const SALT_LEN: usize = 16;
 /// The bytes of each key of a secret.
@@ -17,8 +19,6 @@ const MAX_LEN: usize = 512;
 const MD5: &str = "md5";
 const MD5_LEN: usize = 35;
 const DEFAULT_ITERATIONS: i64 = 4_096;
-/// The two marks that no password can have before it is normalized and that its normal form never has.
-const TONE_MARKS: [char; 2] = ['\u{340}', '\u{341}'];
 
 /// How a password is kept (`password_encryption`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,8 +158,8 @@ pub fn build_secret(password: &str, salt: &[u8], iterations: u32) -> String {
 
 /// The normal form of a password. One that has none, or that would be empty, is used as it is.
 pub(super) fn prepared(password: &str) -> Vec<u8> {
-    let normal = (!password.contains(TONE_MARKS)).then(|| saslprep(password, true).ok()).flatten();
-    normal
+    saslprep_of_role(password)
+        .ok()
         .filter(|p| !p.is_empty())
         .map_or_else(|| password.as_bytes().to_vec(), String::into_bytes)
 }
@@ -236,8 +236,11 @@ mod tests {
         assert_eq!(prepared("I\u{ad}X"), b"IX");
         assert_eq!(prepared("\u{2168}"), b"IX");
         // Not in the Unicode of the profile, a mark that is not allowed, and nothing left.
-        for as_is in ["\u{2168}\u{1f923}", "e\u{340}", "\u{ad}", "\u{7}"] {
+        for as_is in ["\u{2168}\u{1f923}", "e\u{340}", "\u{ad}", "\u{7}", "pass\u{2c7c}"] {
             assert_eq!(prepared(as_is), as_is.as_bytes());
         }
+        // Between two letters, and one that its normal form writes from right to left with a mark at the end.
+        assert_eq!(prepared("a\u{200b}b"), b"a b");
+        assert_eq!(prepared("\u{fb1d}"), "\u{5d9}\u{5b4}".as_bytes());
     }
 }

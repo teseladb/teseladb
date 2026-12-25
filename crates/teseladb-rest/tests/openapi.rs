@@ -1,11 +1,16 @@
 //! The OpenAPI document against the route table (019 T014, FR-014): every route of the table is
-//! an operation of the document and the document has no other, and the table holds the routes of
-//! contract `rest-api.md` that the server serves.
+//! an operation of the document and the document has no other.
 
 use teseladb_http::http1::Request;
+use teseladb_http::server::Response;
 use teseladb_json::{Value, parse};
+use teseladb_rest::api::{Answer, Executor, handle};
+use teseladb_rest::error::CommandError;
+use teseladb_rest::media::ARROW_STREAM;
 use teseladb_rest::openapi::{OPENAPI_VERSION, document, operation_id};
-use teseladb_rest::routes::{BASE, ROUTES};
+use teseladb_rest::routes::{BASE, Op, ROUTES};
+use teseladb_rest::sql::BODY_FIELDS;
+use teseladb_rest::statement::{Ask, Batch};
 
 fn doc() -> Value {
     parse(document().as_bytes()).expect("the document is JSON")
@@ -32,7 +37,8 @@ fn document_and_table_agree() {
             );
             assert_eq!(op.get("requestBody").is_some(), route.body, "{method} {path}");
             let params = op.get("parameters").and_then(Value::as_array).map_or(0, <[Value]>::len);
-            assert_eq!(params, path.matches('{').count(), "{method} {path}");
+            let in_query = usize::from(route.op == Op::NextRows);
+            assert_eq!(params, path.matches('{').count() + in_query, "{method} {path}");
         }
     }
     let in_table: Vec<(String, String)> =
@@ -51,40 +57,44 @@ fn document_and_table_agree() {
 #[test]
 fn served_at_its_route() {
     struct Nothing;
-    impl teseladb_rest::api::Executor for Nothing {
-        fn run(&mut self, _: &str, _: teseladb_bson::Document) -> teseladb_bson::Document {
+    impl Executor for Nothing {
+        fn run(&mut self, _: &str, _: Ask) -> Result<Batch, CommandError> {
+            unreachable!()
+        }
+        fn next(&mut self, _: i64, _: usize) -> Result<Batch, CommandError> {
+            unreachable!()
+        }
+        fn kill(&mut self, _: i64) -> Result<(), CommandError> {
             unreachable!()
         }
         fn node(&self) -> u64 {
             1
         }
-        fn cursor_ns(&mut self, _: i64) -> Option<String> {
+        fn forward(&mut self, _: u64, _: &Request) -> Option<Response> {
             None
-        }
-        fn object_id(&mut self) -> [u8; 12] {
-            [0; 12]
-        }
-        fn forward(&mut self, _: u64, _: &Request) -> Option<teseladb_http::server::Response> {
-            None
-        }
-        fn random(&mut self, out: &mut [u8]) {
-            out.fill(1);
-        }
-        fn now_ms(&self) -> u64 {
-            0
-        }
-        fn principal(&self) -> String {
-            String::new()
-        }
-        fn run_internal(
-            &mut self,
-            db: &str,
-            command: teseladb_bson::Document,
-        ) -> teseladb_bson::Document {
-            self.run(db, command)
         }
     }
-    let r = teseladb_rest::api::handle(&Request::new("GET", "/v1/openapi.json"), &mut Nothing);
+    let Answer::Whole(r) = handle(&Request::new("GET", "/v1/openapi.json"), &mut Nothing) else {
+        panic!("a stream")
+    };
     assert_eq!(r.status, 200);
     assert_eq!(r.body, document().into_bytes());
+}
+
+#[test]
+fn the_statement_has_its_body_and_both_answers() {
+    let d = doc();
+    let at = |keys: &[&str]| {
+        keys.iter().try_fold(&d, |v, k| v.get(k)).unwrap_or_else(|| panic!("{keys:?}"))
+    };
+    let post = ["paths", "/sql", "post"];
+    let body = ["requestBody", "content", "application/json", "schema", "properties"];
+    let mut names: Vec<&str> =
+        at(&[&post[..], &body].concat()).as_object().unwrap().iter().map(|(k, _)| k).collect();
+    let mut expected = BODY_FIELDS;
+    names.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(names, expected);
+    let answers = at(&[&post[..], &["responses", "200", "content"]].concat());
+    assert!(answers.get(ARROW_STREAM).is_some() && answers.get("application/json").is_some());
 }

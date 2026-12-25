@@ -1,9 +1,13 @@
 //! What the sessions of several nodes share, over the ranges of a cluster in memory (036 FR-007, FR-009).
 
 mod absent_types;
+mod allocations;
+mod applied;
 mod applying;
 mod asking;
 mod attached;
+mod batched;
+mod batched_conflicts;
 mod bitmaps;
 mod bytes;
 mod changes;
@@ -15,19 +19,29 @@ mod cursors;
 mod databases;
 mod events;
 mod extensions;
+mod failed_blocks;
 mod files;
+mod founding;
+mod freeing;
 mod generated;
 mod kept_indexes;
 mod leases;
+mod limits;
+mod logging;
 mod lost_updates;
+mod methods;
 mod networks;
 mod orders;
 mod overlaps;
+mod places;
+mod planning;
 mod plans;
 mod prepared;
 mod queue;
 mod remote;
+mod repeated;
 mod replication;
+mod requests;
 mod rows_there;
 mod rules;
 mod search;
@@ -39,16 +53,19 @@ mod statements;
 mod stats;
 mod subscription;
 mod tables;
+mod together;
 mod transactions;
 mod two_phase;
 mod types;
 mod waiting;
+mod workers;
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use cluster::TestCluster;
-use teseladb_rel_core::services::Isolation;
+use teseladb_rel_catalog::lease::Notices;
+use teseladb_rel_core::services::{Isolation, SchemaSeen};
 use teseladb_rel_core::session::Services;
 use teseladb_rel_core::{Oid, SqlResult, Txn};
 use teseladb_rel_session::channel::Stop;
@@ -61,11 +78,30 @@ const DB: Oid = Oid(5);
 /// The ranges of the cluster in memory start here.
 const ROOT: &[u8] = b"\x01";
 
-/// Nobody stops these sessions.
-pub struct Deaf;
+/// Nobody stops these sessions, which tell the versions of the schemas they work at.
+#[derive(Clone, Default)]
+pub struct Deaf(Rc<RefCell<Vec<(Oid, u64)>>>);
 
 impl Reach for Deaf {
     fn stop(&self, _: Stop) {}
+
+    fn schema(&self) -> Option<Rc<dyn SchemaSeen>> {
+        Some(Rc::new(self.clone()))
+    }
+}
+
+impl SchemaSeen for Deaf {
+    fn add(&self, database: Oid, version: u64) {
+        self.0.borrow_mut().push((database, version));
+    }
+
+    fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+
+    fn versions(&self) -> Vec<(Oid, u64)> {
+        self.0.borrow().clone()
+    }
 }
 
 /// The nodes, and which of them this one is.
@@ -79,7 +115,7 @@ pub struct Nodes(
 
 impl Nodes {
     fn new() -> Nodes {
-        let nodes = (0..2).map(|n| RefCell::new(Sessions::new(n, 0))).collect();
+        let nodes = (0..3).map(|n| RefCell::new(Sessions::new(n, 0))).collect();
         Nodes(Rc::new(nodes), 0, Rc::default())
     }
 
@@ -102,7 +138,7 @@ impl Peers for Nodes {
         self.0.iter().for_each(|n| drop(n.borrow_mut().answer(ask, 0)));
     }
 
-    fn changes(&self, database: Oid) -> u64 {
+    fn changes(&self, database: Oid) -> Notices {
         self.0[self.1].borrow().changes(database)
     }
 
@@ -120,6 +156,14 @@ impl Peers for Nodes {
 
     fn hear(&self, database: Oid, backend: i32, from: Option<u64>) {
         self.0[self.1].borrow_mut().hear(database, backend, from);
+    }
+
+    fn round(&self) -> u64 {
+        self.0[self.1].borrow().round()
+    }
+
+    fn schema_of(&self, backend: i32) -> Option<Rc<dyn SchemaSeen>> {
+        self.0[self.1].borrow().schema_of(backend)
     }
 
     fn note(&self, backend: i32, change: &mut dyn FnMut(&mut Activity)) {

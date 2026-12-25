@@ -4,6 +4,7 @@
 use std::fmt;
 
 use crate::admin::{METRICS, NODES, RANGES};
+use crate::admin_zones::ZONES;
 use crate::backup::{BACKUP, RESTORE};
 
 /// What a route asks of a role.
@@ -35,7 +36,7 @@ pub fn needs(path: &str) -> Needs {
     let under =
         |root: &str| path.strip_prefix(root).is_some_and(|r| r.is_empty() || r.starts_with('/'));
     match path {
-        METRICS | NODES | RANGES => Needs::Monitor,
+        METRICS | NODES | RANGES | ZONES => Needs::Monitor,
         _ if under(BACKUP) => Needs::Backup,
         _ if under(RESTORE) => Needs::Node,
         _ => Needs::Superuser,
@@ -111,6 +112,10 @@ mod tests {
             (METRICS, Needs::Monitor),
             (NODES, Needs::Monitor),
             (RANGES, Needs::Monitor),
+            (ZONES, Needs::Monitor),
+            ("/admin/zones/set", Needs::Superuser),
+            ("/admin/zones/unset", Needs::Superuser),
+            ("/admin/ranges/split", Needs::Superuser),
             ("/admin/backup", Needs::Backup),
             ("/admin/backup/7/0", Needs::Backup),
             ("/admin/backup/end", Needs::Backup),

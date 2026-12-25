@@ -15,7 +15,7 @@ use teseladb_crypto::hkdf::{expand_array, extract};
 use teseladb_crypto::modes::AesGcm;
 use teseladb_crypto::{Sha256, aes::Aes, sha256};
 use teseladb_io::peer::{EnrollAccepted, EnrollRequest};
-use teseladb_meta::enroll_tokens::{EnrollToken, SECRET_HASH_LEN, TOKEN_ID_LEN};
+use teseladb_meta::enroll_tokens::{EnrollToken, KEY_HASH_LEN, SECRET_HASH_LEN, TOKEN_ID_LEN};
 use teseladb_x509::pem::{base64_decode_strict as base64_decode, base64_encode};
 use teseladb_x509::{Certificate, PrivateKey, PublicKey};
 
@@ -35,6 +35,9 @@ const SEALING_INFO: &[u8] = b"teseladb node enrollment";
 /// Random bytes a P-256 key is derived from.
 pub const KEY_RANDOM_LEN: usize = P256_RANDOM_LEN;
 
+/// Start of the refusals of a member that may take the same request later, or that another member may take now.
+pub const LATER: &str = "later: ";
+
 /// Why an enrollment failed, by the step of the contract.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EnrollError {
@@ -49,7 +52,9 @@ pub enum EnrollError {
 impl fmt::Display for EnrollError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            EnrollError::BadToken => "the enrollment token is not valid",
+            EnrollError::BadToken => {
+                "the enrollment token is not valid: copy it whole, as `teseladb admin token create` wrote it"
+            },
             EnrollError::BadAnswer => "the enrollment answer does not open with this node's key",
             EnrollError::Key => "no key could be made",
         })
@@ -116,6 +121,11 @@ impl Token {
 /// SHA-256 of a token's secret.
 pub fn secret_hash(secret: &[u8; SECRET_LEN]) -> [u8; SECRET_HASH_LEN] {
     sha256(secret)
+}
+
+/// SHA-256 of a node's public key, its SubjectPublicKeyInfo in DER: what Group 0 keeps of who used a token.
+pub fn key_hash(spki: &[u8]) -> [u8; KEY_HASH_LEN] {
+    sha256(spki)
 }
 
 /// SHA-256 of a certificate's DER: what a token carries of the CA.

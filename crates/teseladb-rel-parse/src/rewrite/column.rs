@@ -31,7 +31,7 @@ pub(super) fn attribute(relation: &Relation, number: i16) -> SqlResult<&Attribut
 /// The expression kept for a column: its `DEFAULT`, or that of a generated one.
 fn kept_default(s: &mut Session, relation: &Relation, number: i16) -> SqlResult<Node> {
     let filter = [(ADRELID, relation.oid.into()), (ADNUM, number.into())];
-    let rows = s.catalog().scan(s, ATTR_DEFAULT_RELATION_ID, &filter)?;
+    let rows = s.catalog().known(s, ATTR_DEFAULT_RELATION_ID, &filter)?;
     let text = rows.first().and_then(|row| row.get(ADBIN)).ok_or_else(|| {
         let name = &relation.name;
         let message =

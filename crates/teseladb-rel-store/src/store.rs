@@ -1,19 +1,20 @@
 //! The store of a session: each call opens the table and hands the work to its part.
 
+use std::any::Any;
 use std::rc::Rc;
 
 use teseladb_rel_core::columns::ColumnScan;
 use teseladb_rel_core::pushed::{Call, Filter, GroupScan};
 use teseladb_rel_core::services::{
-    Built, Placement, RowId, RowLock, RowScan, SampleSpec, ScanSpec, StoredRow, TempFile,
+    Built, Change, Placement, RowId, RowLock, RowScan, SampleSpec, ScanSpec, StoredRow, TempFile,
     WaitPolicy, WriteOutcome,
 };
 use teseladb_rel_core::{Datum, Oid, Relation, Row, Session, SqlError, SqlResult, Store};
 
 use crate::build;
-use crate::heap::{Reader, Writer, split_id};
+use crate::heap::{KeptRows, Reader, Writer, decode, split_id};
 use crate::index::unique;
-use crate::kv::{KvSource, See, account};
+use crate::kv::{KvSource, See, SpanStats, account};
 use crate::made;
 use crate::online::at_a_snapshot;
 use crate::scan::division::{self, Division};
@@ -45,6 +46,11 @@ impl RelStore {
     /// The same, where what is only of a session goes to a disk when it does not fit in its memory.
     pub fn with_disk(ranges: Rc<dyn KvSource>, disk: Rc<dyn TempDisk>) -> RelStore {
         RelStore { source: Rc::new(Sources { ranges, disk: disk.clone() }), disk, division: None }
+    }
+
+    /// Where its keys are.
+    pub fn source(&self) -> Rc<dyn KvSource> {
+        self.source.clone()
     }
 
     /// Leaves the store in a session, whose [`Store`] it is, for [`RelStore::of`].
@@ -249,7 +255,20 @@ impl Store for RelStore {
         if sequence::is_sequence(rel) {
             return sequence::row(s, rel.oid).map(Some);
         }
-        self.counted(s, |s| self.seen(s, rel, None)?.row(s, split_id(id)?.1))
+        self.counted(s, |s| {
+            let reader = self.seen(s, rel, None)?;
+            let (version, suffix) = split_id(id)?;
+            let kept = KeptRows::of(s, rel.oid);
+            let key = reader.table.row_key(suffix);
+            match kept.and_then(|kept| kept.read_at(&key, version, reader.at)) {
+                Some(value) => decode(s, &reader, suffix, &value),
+                None => reader.row(s, suffix),
+            }
+        })
+    }
+
+    fn keep_rows(&self, s: &mut Session, rel: &Rc<Relation>) -> Option<Rc<dyn Any>> {
+        Some(KeptRows::start(s, rel.oid))
     }
 
     fn fetch_latest(
@@ -276,6 +295,40 @@ impl Store for RelStore {
         self.counted(s, |s| self.writer(s, rel)?.insert(s, row, arbiters.unwrap_or_default()))
     }
 
+    fn insert_all(
+        &self,
+        s: &mut Session,
+        rel: &Rc<Relation>,
+        rows: &[Row],
+    ) -> SqlResult<Result<Vec<RowId>, (usize, WriteOutcome)>> {
+        note_catalog(s, rel)?;
+        self.check_indexes(s, rel)?;
+        self.counted(s, |s| self.writer(s, rel)?.insert_all(s, rows))
+    }
+
+    fn holders(
+        &self,
+        s: &mut Session,
+        rel: &Rc<Relation>,
+        rows: &[Row],
+        indexes: &[Oid],
+    ) -> SqlResult<Option<Vec<Option<RowId>>>> {
+        self.counted(s, |s| self.placed(s, rel)?.holders(s, rows, indexes))
+    }
+
+    fn change_all(
+        &self,
+        s: &mut Session,
+        rel: &Rc<Relation>,
+        changes: &[Change],
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        note_catalog(s, rel)?;
+        if changes.iter().any(|change| matches!(change, Change::Insert(_))) {
+            self.check_indexes(s, rel)?;
+        }
+        self.counted(s, |s| self.changer(s, rel)?.change_all(s, changes))
+    }
+
     fn update(
         &self,
         s: &mut Session,
@@ -287,6 +340,17 @@ impl Store for RelStore {
         note_catalog(s, rel)?;
         self.check_indexes(s, rel)?;
         self.counted(s, |s| self.changer(s, rel)?.update(s, id, row, wait))
+    }
+
+    fn update_in_place(
+        &self,
+        s: &mut Session,
+        rel: &Rc<Relation>,
+        id: &RowId,
+        row: &Row,
+    ) -> SqlResult<WriteOutcome> {
+        note_catalog(s, rel)?;
+        self.counted(s, |s| self.changer(s, rel)?.update_in_place(s, id, row))
     }
 
     fn delete(
@@ -318,6 +382,17 @@ impl Store for RelStore {
         lock: RowLock,
         wait: WaitPolicy,
     ) -> SqlResult<WriteOutcome> {
+        self.lock_row(s, rel, id, lock, wait).map(|(outcome, _)| outcome)
+    }
+
+    fn lock_row(
+        &self,
+        s: &mut Session,
+        rel: &Rc<Relation>,
+        id: &RowId,
+        lock: RowLock,
+        wait: WaitPolicy,
+    ) -> SqlResult<(WriteOutcome, Option<StoredRow>)> {
         self.counted(s, |s| self.changer(s, rel)?.lock(s, id, lock, wait))
     }
 
@@ -329,6 +404,10 @@ impl Store for RelStore {
     fn drop(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<()> {
         // A command that commits half way no longer has the snapshot of its statement.
         self.counted(s, |s| at_a_snapshot(s, |s| build::remove(&self.source, s, rel)))
+    }
+
+    fn is_new(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<bool> {
+        made::is_new_table(s, rel)
     }
 
     fn truncate(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<()> {
@@ -353,7 +432,14 @@ impl Store for RelStore {
 
     fn placement(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Placement> {
         let stats = size::stats(&self.source, s, rel)?;
-        Ok(Placement { leaders: stats.leaders, rows: stats.keys as f64, bytes: stats.bytes })
+        let SpanStats { leaders, here, keys, bytes } = stats;
+        Ok(Placement { leaders, here, rows: keys as f64, bytes })
+    }
+
+    fn about(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Placement> {
+        let stats = size::about(&self.source, s, rel)?;
+        let SpanStats { leaders, here, keys, bytes } = stats;
+        Ok(Placement { leaders, here, rows: keys as f64, bytes })
     }
 
     fn fetch_many(
@@ -363,9 +449,7 @@ impl Store for RelStore {
         ids: &[RowId],
         columns: Option<&[i16]>,
     ) -> SqlResult<Vec<Option<StoredRow>>> {
-        let suffixes =
-            ids.iter().map(|id| Ok(split_id(id)?.1.to_vec())).collect::<SqlResult<Vec<_>>>()?;
-        self.counted(s, |s| self.seen(s, rel, columns)?.rows(s, &suffixes))
+        self.counted(s, |s| self.seen(s, rel, columns)?.placed(s, ids))
     }
 
     fn fetch_keys(

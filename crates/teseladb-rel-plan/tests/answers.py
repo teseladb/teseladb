@@ -44,7 +44,7 @@ CATALOGS = {
     "pg_statistic_ext_data": f"stxoid in (select oid from pg_statistic_ext where stxrelid in {OURS})",
 }
 # The fields nobody compares.
-IGNORED = {"location", "parallel_safe", "queryId", "planId", "planOrigin", "stmt_location", "stmt_len", "jitFlags"}
+IGNORED = {"location", "queryId", "planId", "planOrigin", "stmt_location", "stmt_len", "jitFlags"}
 ARRAYS = {1000, 1005, 1007, 1009, 1010, 1015, 1016, 1021, 1022, 1028, 1182, 1231, 3645, 3807}
 # The types whose values have their length before them.
 TEXTS = {25, 1042, 1043, 1700, 3615, 3802}

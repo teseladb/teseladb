@@ -53,6 +53,11 @@ impl<Q, A> Link<Q, A> {
         })
     }
 
+    /// Whether the session knows that the simulator closed it.
+    pub fn is_closed(&self) -> bool {
+        self.closed.get()
+    }
+
     /// The bytes of stack left, for `Env::stack_left`.
     pub fn stack_left(&self) -> usize {
         self.stack_size.saturating_sub(self.stack_start.saturating_sub(stack_place()))

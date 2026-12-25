@@ -120,14 +120,15 @@ fn deep(depth: usize) -> usize {
 #[test]
 fn a_job_runs_deeper_than_its_engine_thread_on_a_stack_of_its_own_and_parks_there() {
     use teseladb_io::engine::stacks;
-    use teseladb_server::client_listener::ENGINE_COMMAND_STACK;
-    use teseladb_wire::commands::js::COMMAND_STACK;
 
-    stacks::set_stack_size(ENGINE_COMMAND_STACK);
+    /// More than an engine thread's stack, for the frames below.
+    const DEEP_STACK: usize = 256 << 20;
+
+    stacks::set_stack_size(16 << 20);
     let got = block_on(|| {
         engine_jobs::run(|| {
             let mut got = None;
-            teseladb_sys::deep_stack::run(COMMAND_STACK, &mut |size| {
+            teseladb_sys::deep_stack::run(DEEP_STACK, &mut |size| {
                 // A wait on the deep stack parks the engine thread and comes back to it.
                 teseladb_io::engine::wait::sleep(Duration::from_millis(5));
                 // 64 MiB of frames: four times the engine thread's stack.
@@ -138,7 +139,7 @@ fn a_job_runs_deeper_than_its_engine_thread_on_a_stack_of_its_own_and_parks_ther
     })
     .expect("the engine ran the job");
     let (size, reached) = got.expect("the call ran");
-    assert!(size.expect("a stack of its own") >= COMMAND_STACK);
+    assert!(size.expect("a stack of its own") >= DEEP_STACK);
     assert_eq!(reached, 64 << 10);
 }
 

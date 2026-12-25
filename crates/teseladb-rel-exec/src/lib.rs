@@ -31,6 +31,7 @@ pub use exchange::{SharedPort, notice_frame, run_fragment};
 pub use execution::execute;
 pub use expr::evaluate;
 pub use lock_table::{ViewQuery, lock_tables};
+pub use modify::sees_rows;
 pub use modify::{
     Applied, Conflicting, Publications, Published, Publishing, ReplicaWriter,
     check_subscription_target, find_by_index, find_by_scan, insert, key_text, row_text,

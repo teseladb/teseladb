@@ -9,8 +9,9 @@ use teseladb_rel_nodes::{Bitmapset, Hash, HashJoin, JoinType, Node};
 
 use super::join::{Pairs, env, right};
 use super::{ExecNode, PlanNode, build, unrecognized};
+use crate::exchange::Share;
 use crate::expr::{Context, Env, Program, passes};
-use crate::hash::{END, JoinTable};
+use crate::hash::{END, Estimate, JoinTable};
 use crate::lookup::{Site, hash_functions, is_strict};
 use crate::rows::RowStore;
 use crate::state::{EState, Slot, SlotData};
@@ -121,8 +122,9 @@ pub(super) struct HashJoinNode {
     table: Option<JoinTable>,
     /// The greatest numbers of the tables before this one.
     most: HashReport,
-    /// How many rows and how wide the planner thinks the inner side is, and whether it knows its most common values.
-    estimate: (f64, i32, bool),
+    estimate: Estimate,
+    /// The sessions that read the inner side between them.
+    share: Share,
     /// Whether the outer side starts for less than the inner side costs.
     outer_first: bool,
     /// Whether other workers wait for the rows this one reads: it reads both sides whole and in the same order as they do.
@@ -167,7 +169,7 @@ impl HashJoinNode {
         let env = env(es, &outer, &inner);
         // The keys of the inner side read the child of its node as an outer one.
         let inner_env = Env::joined(es, inner.desc.clone(), None);
-        let rows = need(hash.plan.lefttree.as_ref())?.plan();
+        let share = Share::new(es, hash.plan.parallel_aware, None);
         let startup = left.plan().map_or(0.0, |p| p.startup_cost);
         Ok(HashJoinNode {
             clauses: Program::qual(s, &env, &n.hashclauses)?,
@@ -178,9 +180,8 @@ impl HashJoinNode {
             inner,
             table: None,
             most: HashReport::default(),
-            estimate: rows.map_or((0.0, 0, false), |p| {
-                (p.plan_rows, p.plan_width, hash.skew_table.is_valid())
-            }),
+            estimate: Estimate::new(hash),
+            share,
             feeds: es.exchanges.get(),
             outer_first: startup < hash.plan.total_cost,
             phase: Phase::Build,
@@ -209,8 +210,7 @@ impl HashJoinNode {
                 return Ok(false);
             }
         }
-        let (rows, width, common) = self.estimate;
-        let mut table = JoinTable::new(s, rows, width, common);
+        let mut table = JoinTable::new(s, self.estimate, self.share.sessions(s));
         self.inner.start_all(s);
         while let Some(row) = self.inner.next(s, es, Direction::Forward)? {
             let cx = Context::new(es).joined(Some(&row), None);

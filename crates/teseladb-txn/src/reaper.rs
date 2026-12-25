@@ -90,6 +90,8 @@ pub struct Reaper {
     forgotten: u64,
     /// Records removed since the last [`Reaper::take_forgotten`].
     gone: Vec<TxnId>,
+    /// Transactions found undone since the last [`Reaper::take_undone`], with the last heartbeat of each.
+    undone: Vec<(TxnId, Hlc)>,
     /// How long a client transaction's record stays ([`SESSION_TTL_MS`] if not set).
     session_ttl_ms: Option<u64>,
 }
@@ -143,6 +145,11 @@ impl Reaper {
     /// The transactions whose records it removed since the last call.
     pub fn take_forgotten(&mut self) -> Vec<TxnId> {
         std::mem::take(&mut self.gone)
+    }
+
+    /// The abandoned transactions it undid since the last call, and when the record of each last heard of it.
+    pub fn take_undone(&mut self) -> Vec<(TxnId, Hlc)> {
+        std::mem::take(&mut self.undone)
     }
 
     /// The requests to send.
@@ -418,6 +425,7 @@ impl Reaper {
     fn resolve(&mut self, route: &dyn Route, rec: &TxnRecord) {
         if rec.status == TxnStatus::Aborted {
             self.reaped += 1;
+            self.undone.push((rec.txn, rec.heartbeat_ts));
         }
         let mut by_range: BTreeMap<GroupId, Vec<Vec<u8>>> = BTreeMap::new();
         for k in rec.spans.iter().flat_map(keys_of) {
@@ -552,6 +560,8 @@ mod tests {
         };
         assert_eq!(ops, [(GroupId(1), resolve(&[b"\x01b"])), (GroupId(2), resolve(&[b"\x01z"]))]);
         assert_eq!(r.reaped(), 1);
+        assert_eq!(r.take_undone(), [(TxnId(2), dead.heartbeat_ts)]);
+        assert!(r.take_undone().is_empty(), "said once");
         r.on_reply(&Two, resolves[0].id, Err(RangeError::Timeout));
         assert!(!r.is_idle());
         r.on_reply(&Two, resolves[1].id, Ok(Reply::Intents { ts: now }));

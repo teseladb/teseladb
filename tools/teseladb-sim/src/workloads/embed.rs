@@ -17,15 +17,14 @@
 //!   answers the exact top-k by cosine.
 //!
 //! - An index of level 2 runs a small graph model on simulated inference threads that are slow and
-//!   fail ([`inference`], 026 T330); its searches embed their text with the same model and run the
-//!   code's `$rerank` over what they found, with the scores of a small cross encoder.
+//!   fail ([`inference`], 026 T330); its searches embed their text with the same model and rerank
+//!   what they found with the scores of a small cross encoder.
 //! - A `search` index with an `autoEmbedSparse` field ([`SPARSE_INDEX`], 026 T351) runs a small
 //!   sparse model on the same threads; its derived writes carry each version's terms, and its
-//!   searches rank with the code's `sparse` operator and fuse that ranking with a vector search by
-//!   the code's `$rankFusion` ([`sparse`]).
+//!   searches rank with the code's `sparse` operator beside a vector search ([`sparse`]).
 //!
 //! The `embed` checker ([`crate::checkers::embed`]) looks at every replica now and then and at the
-//! end, and at the end checks each search and each `$rerank` against the versions the writers
+//! end, and at the end checks each search and each reranking against the versions the writers
 //! committed.
 
 mod chunks;
@@ -93,8 +92,8 @@ const GRAPH_INDEX: u64 = 4;
 pub(crate) const SPARSE_INDEX: u64 = 5;
 /// The indexes the searchers search, in turn.
 const SEARCHED: [u64; 5] = [GRAPH_INDEX, SPARSE_INDEX, 1, PROVIDER_INDEX, LEVEL1_INDEX.0];
-/// The index with derived writes whose vector search a sparse search fuses with its own.
-const FUSED_INDEX: u64 = 1;
+/// The index with derived writes a sparse search also searches by its vectors.
+const PAIRED_INDEX: u64 = 1;
 /// One text in this many has the word the graph model fails.
 const BROKEN_ONE_IN: u64 = 10;
 /// The index of level 1, with its dimensions: the search's indexer embeds each version with the
@@ -237,9 +236,9 @@ struct Search {
     index: u64,
     query: String,
     mark: Hlc,
-    /// The node that coordinates it: its `$rerank` runs on that node's inference threads.
+    /// The node that coordinates it: its reranking runs on that node's inference threads.
     node: u32,
-    /// The `numDocsToRerank` of its `$rerank` (searches of [`GRAPH_INDEX`]).
+    /// How many documents its reranking scores (searches of [`GRAPH_INDEX`]).
     num_docs: usize,
 }
 
@@ -250,7 +249,7 @@ type Hit = (Vec<u8>, Vec<Passage>);
 type Texts = BTreeMap<Vec<u8>, String>;
 
 /// A document a search of the sparse index read: key, version at the search's mark, text, terms
-/// and passages of [`FUSED_INDEX`].
+/// and passages of [`PAIRED_INDEX`].
 type SparseHit = (Vec<u8>, Hlc, String, Vec<(String, f32)>, Vec<Passage>);
 
 /// An order of the embedding leader: range, index, document, version and first ordinal.
@@ -270,11 +269,11 @@ pub struct EmbedWorkload {
     chunker: chunks::LeaderChunker,
     /// The provider of the index of level 3 and the leader's requests to it.
     provider: provider::Provider,
-    /// The inference threads of the index of level 2 and of the `$rerank` of its searches.
+    /// The inference threads of the index of level 2 and of the reranking of its searches.
     inference: inference::Inference,
-    /// The `$rerank` the searchers ran, with when each search began.
+    /// The reranking the searchers ran, with when each search began.
     reranks: Vec<(Nanos, RerankLog)>,
-    /// Searches whose `$rerank` found no inference thread within their `maxTimeMS`
+    /// Searches whose reranking found no inference thread within their `maxTimeMS`
     /// (`EmbeddingInferenceUnavailable`).
     pub unavailable: u64,
     /// The node that led each range at the embedding leader's last turn: a new one drops what
@@ -790,9 +789,9 @@ impl EmbedWorkload {
     }
 
     /// A searcher's turn with search `s` of the sparse index (026 T351): once every document's
-    /// range embedded up to its mark the terms and the vectors of the index it fuses with, the
-    /// `sparse` operator ranks the versions at the mark with their terms, the vector search ranks
-    /// them by their passages, and `$rankFusion` fuses both.
+    /// range embedded up to its mark the terms and the vectors of the index beside it, the
+    /// `sparse` operator ranks the versions at the mark with their terms and the vector search ranks
+    /// them by their passages.
     fn sparse_turn(&mut self, w: &mut World, client: u32, s: &Search) {
         let Some(docs) = self.sparse_answer(w, s) else {
             if w.now().saturating_since(s.started) > MAX_TIME {
@@ -807,19 +806,18 @@ impl EmbedWorkload {
             .map(|(k, v, t, terms, _)| (k.clone(), *v, t.clone(), terms.clone()))
             .collect();
         let found = sparse::rank(&read, &s.query);
-        let vector = match self.models[&FUSED_INDEX].embed(&s.query, RowSums::detect()) {
+        let vector = match self.models[&PAIRED_INDEX].embed(&s.query, RowSums::detect()) {
             Some(q) => {
                 embed::exact_search(&q, docs.iter().map(|d| (d.0.as_slice(), d.4.as_slice())))
             }
             None => Vec::new(),
         };
-        let fused = sparse::fuse(&s.query, &found, &vector);
-        let log = SparseLog { mark: s.mark, query: s.query.clone(), found, vector, fused };
+        let log = SparseLog { mark: s.mark, query: s.query.clone(), found, vector };
         self.sparse_logs.push((s.started, log));
     }
 
     /// Each document's version at the mark of search `s` with its text, its terms and its passages
-    /// of [`FUSED_INDEX`], once a replica of its range embedded both indexes up to the mark.
+    /// of [`PAIRED_INDEX`], once a replica of its range embedded both indexes up to the mark.
     fn sparse_answer(&mut self, w: &mut World, s: &Search) -> Option<Vec<SparseHit>> {
         let mut out = Vec::new();
         for key in text_docs() {
@@ -832,7 +830,7 @@ impl EmbedWorkload {
     }
 
     /// Document `key`'s version at the mark of search `s` on replica `(node, g)`, as
-    /// [`EmbedWorkload::read_one`] reads it, with its terms and its passages of [`FUSED_INDEX`].
+    /// [`EmbedWorkload::read_one`] reads it, with its terms and its passages of [`PAIRED_INDEX`].
     fn read_sparse(
         &mut self,
         w: &mut World,
@@ -857,7 +855,11 @@ impl EmbedWorkload {
             let waiting = sm.embed_pending(index, usize::MAX);
             embedded_reached(waiting.first().map(|(v, _, _)| *v), s.mark)
         };
-        if !inside || !applied || closed < s.mark || !reached(SPARSE_INDEX) || !reached(FUSED_INDEX)
+        if !inside
+            || !applied
+            || closed < s.mark
+            || !reached(SPARSE_INDEX)
+            || !reached(PAIRED_INDEX)
         {
             return None;
         }
@@ -868,7 +870,7 @@ impl EmbedWorkload {
         let text = String::from_utf8_lossy(&value).into_owned();
         let stored = read::terms_at(sm, &lsm, io, (SPARSE_INDEX, key, ts)).ok()??;
         let terms = stored?.into_iter().next().map(|p| p.terms).unwrap_or_default();
-        let passages = read::passages_at(sm, &lsm, io, (FUSED_INDEX, key, ts)).ok()???;
+        let passages = read::passages_at(sm, &lsm, io, (PAIRED_INDEX, key, ts)).ok()???;
         Some(Some((key.to_vec(), ts, text, terms, passages)))
     }
 
@@ -887,7 +889,7 @@ impl EmbedWorkload {
         Some(just_below(at))
     }
 
-    /// Searcher `client`'s search ends: its `$rerank` job, if any, goes too.
+    /// Searcher `client`'s search ends: its reranking job, if any, goes too.
     fn end_search(&mut self, client: u32) {
         self.searches.remove(&client);
         self.inference.drop_rerank(client);
@@ -1058,7 +1060,7 @@ impl EmbedWorkload {
             .map(|(_, l)| l.clone())
             .collect();
         // The vector search beside each sparse one: the oracle's top-k of the index it fuses with.
-        let model = &self.models[&FUSED_INDEX];
+        let model = &self.models[&PAIRED_INDEX];
         let vector = |log: &SparseLog| {
             let Some(q) = model.oracle(&log.query) else { return Vec::new() };
             let held: Vec<(&[u8], Vec<Passage>)> = embed::visible_at(&writes, log.mark)
@@ -1261,9 +1263,9 @@ impl Workload for EmbedWorkload {
         // reranks what they found (026 T330). A run shorter than what the index takes to be there owes none.
         let owed = w.now() >= FIRST_ANSWERS && w.inference_faults.failed == 0.0;
         if owed && self.reranks.is_empty() {
-            return Err(Violation::liveness(embed::NAME, "no $rerank answered"));
+            return Err(Violation::liveness(embed::NAME, "no reranking answered"));
         }
-        // And the sparse index answers searches with their fusion (026 T351).
+        // And the sparse index answers searches (026 T351).
         if owed && self.sparse_logs.is_empty() {
             return Err(Violation::liveness(embed::NAME, "no sparse search answered"));
         }

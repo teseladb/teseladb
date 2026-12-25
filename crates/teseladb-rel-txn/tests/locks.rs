@@ -303,6 +303,7 @@ fn a_circle_ends_with_an_error() {
             on: vec![(Blocker::Xid(first), false)],
             since_ms: 1,
             dying: false,
+            older: None,
         });
     });
     let blocking = call(&mut one, F_PG_BLOCKING_PIDS, &[Datum::Int4(1_003)]).unwrap().unwrap();
@@ -313,6 +314,8 @@ fn a_circle_ends_with_an_error() {
     assert_eq!(is(&mut one, 1_002).unwrap(), Some(Datum::Bool(false)));
     let e = one.try_write(B, "b1", WaitPolicy::Block).unwrap_err();
     assert_eq!((e.code, e.message.as_str()), (states::T_R_DEADLOCK_DETECTED, "deadlock detected"));
+    let running = [1_002, 1_003].map(|pid| (pid, format!("the statement of {pid}")));
+    assert_eq!(e.fields.running, running);
     assert_eq!(
         e.fields.detail.unwrap(),
         format!(
@@ -359,7 +362,7 @@ fn who_ended_or_released_it_is_not_in_the_way() {
         let pids = |(object, mode, blocker): (Object, i32, Blocker)| {
             let on = vec![(blocker, false)];
             let mode = mode as u8;
-            let wait = Wait { object, mode, on, since_ms: 1, dying: false };
+            let wait = Wait { object, mode, on, since_ms: 1, dying: false, older: None };
             cluster.view(4, |v| v.wait = Some(wait));
             let args = [Datum::Int4(1_004), int4_array(&[1_003])];
             let is = call(one, F_PG_ISOLATION_TEST_SESSION_IS_BLOCKED, &args).unwrap();

@@ -406,6 +406,7 @@ fn a_partition_left_out_at_the_start_is_not_written() {
     let sort = node.plan.lefttree.as_mut().and_then(Node::plan_mut).unwrap();
     let Some(Node::Append(below)) = &mut sort.lefttree else { panic!("no plans") };
     below.part_prune_index = 0;
+    let mut all_out = stmt.clone();
     let report = measured(&mut kit, stmt, COUNTS);
     let kept: Vec<_> = [0, 2].iter().map(|id| report.nodes[id].facts.kept.clone()).collect();
     assert_eq!(kept, [Some(vec![1]), Some(vec![1])]);
@@ -413,6 +414,18 @@ fn a_partition_left_out_at_the_start_is_not_written() {
     assert!(!report.nodes.contains_key(&3) && report.nodes.contains_key(&4));
     assert_eq!(rows_of(&mut kit, tables[1]), [row([1, 10])]);
     assert_eq!(rows_of(&mut kit, tables[2]), [row([20, 12])]);
+    // It says when none was left, though it keeps the first one.
+    let Some(Node::PartitionPruneInfo(info)) = all_out.part_prune_infos.first_mut() else {
+        panic!("no steps")
+    };
+    let Some(Node::List(levels)) = info.prune_infos.first_mut() else { panic!("no levels") };
+    let Some(Node::PartitionedRelPruneInfo(level)) = levels.first_mut() else { panic!("no level") };
+    let Some(Node::PartitionPruneStepOp(step)) = level.initial_pruning_steps.first_mut() else {
+        panic!("no step")
+    };
+    step.exprs = vec![op(PLUS, int(500), int(6))];
+    let report = measured(&mut kit, all_out, COUNTS);
+    assert_eq!(report.nodes[&0].facts.kept, Some(Vec::new()));
 }
 
 #[test]

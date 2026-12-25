@@ -77,3 +77,27 @@ fn a_transaction_sees_which_of_its_commands_wrote_each_row() {
         assert_eq!(rows(&mut c), ["0|0|1", "0|0|102", "0|0|300"]);
     }
 }
+
+#[test]
+fn every_transaction_of_a_procedure_has_its_time_and_the_statement_the_one_it_began_with() {
+    let mut c = Client::new();
+    c.send(
+        "create procedure times() language plpgsql as $$ declare s timestamptz := statement_timestamp(); \
+         t timestamptz := transaction_timestamp(); begin assert s = t; perform pg_sleep(0.001); commit; \
+         assert statement_timestamp() = s and transaction_timestamp() > t; t := transaction_timestamp(); \
+         perform pg_sleep(0.001); rollback; \
+         assert statement_timestamp() = s and transaction_timestamp() > t; end $$",
+    );
+    assert_eq!(c.send("call times()"), "[CALL]\n");
+}
+
+/// Who a session is and what it may do, statement by statement.
+#[test]
+fn a_session_does_what_the_role_it_takes_may_do() {
+    let mut c = Client::new();
+    let texts = include_str!("roles.txt").trim_start_matches("> ");
+    for case in texts.split("\n> ") {
+        let (text, answer) = case.split_once('\n').unwrap();
+        assert_eq!(c.send(text).trim_end(), answer.trim_end(), "{text}");
+    }
+}

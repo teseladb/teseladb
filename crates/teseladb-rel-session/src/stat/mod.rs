@@ -12,12 +12,16 @@ pub(crate) mod statements;
 pub mod store;
 pub mod table;
 mod whole;
+pub(crate) mod workers;
 
 pub use statements::are_kept as statements_are_kept;
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use teseladb_rel_catalog::dependency::{Deletion, Droppers};
+use teseladb_rel_catalog::object::ObjectAddress;
+use teseladb_rel_core::ids::pg_proc;
 use teseladb_rel_core::usage::{BlockUsage, Usage};
 use teseladb_rel_core::{
     Datum, HashMap, Oid, PgFn, Session, Severity, SqlError, SqlResult, states,
@@ -28,7 +32,9 @@ use teseladb_rel_types::hash::hash_bytes_extended;
 
 use self::pending::{Fate, Pending};
 use self::store::ScanCounts;
-use self::table::{Counters, Key, Kind, StatAsk, backend_key, database, relation, together};
+use self::table::{
+    Counters, Key, Kind, StatAsk, backend_key, checkpoint, database, relation, together,
+};
 use crate::channel;
 use crate::node::{Activity, Answer, Ask, State, activity, peers};
 
@@ -124,6 +130,8 @@ pub(crate) struct Read {
     extents: HashMap<(Kind, Option<Oid>), Extent>,
     /// When everything was read, with `snapshot`.
     at: Option<i64>,
+    /// How long it lasted when it was read: what was read with another setting is forgotten.
+    lasts: Option<Consistency>,
 }
 
 /// What a session counts.
@@ -166,6 +174,11 @@ pub(crate) fn counts(s: &Session) -> bool {
 /// Takes what [`Report`] says of the tables.
 pub fn install(s: &mut Session) {
     *s.slot::<Report>() = Report(Some(maintained));
+}
+
+/// Counts a checkpoint that someone asked for.
+pub(crate) fn checkpoint(s: &mut Session) {
+    *of(s).pending.other(Kind::Checkpointer.whole()).at(checkpoint::REQUESTED) += 1;
 }
 
 /// The database that the counters of a table are of: none when it is of all of them.
@@ -277,6 +290,9 @@ pub(crate) fn gather_scans(s: &mut Session) {
 /// The transaction ends.
 pub(crate) fn ended(s: &mut Session, commit: bool) {
     meter::ended(s, commit);
+    crate::limits::holds_rows(s, false);
+    // What was read of an object that goes with the transaction goes with it too.
+    gather_scans(s);
     let stats = of(s);
     stats.read = Read::default();
     if commit {
@@ -325,6 +341,7 @@ pub(crate) fn prepared_ended(s: &mut Session, commit: bool) -> SqlResult<()> {
 
 /// A part of the transaction ends.
 pub(crate) fn sub_ended(s: &mut Session, commit: bool, depth: usize) {
+    gather_scans(s);
     let gone = of(s).pending.sub_ended(commit, depth);
     forget(s, gone);
 }
@@ -345,7 +362,33 @@ fn tell(s: &mut Session, ask: StatAsk) {
 /// Notes that the transaction makes or drops something that is counted.
 pub(crate) fn fated(s: &mut Session, key: Key, fate: Fate) {
     let depth = s.txn().depth(s).max(1);
+    if fate == Fate::Dropped {
+        gather_scans(s);
+    }
     of(s).pending.fated(key, depth, fate);
+    if fate == Fate::Made && key.kind == Kind::Subscription {
+        // The nodes have a subscription from the start, so that what is left at 0 has its moment.
+        of(s).pending.other(key);
+    }
+}
+
+/// Who dropped the functions before the statistics did it too.
+#[derive(Default)]
+struct DropFunction(Option<fn(&mut Session, ObjectAddress, Deletion) -> SqlResult<()>>);
+
+/// Takes away what is counted of a function with it: `pgstat_drop_function`. After the crate that drops them is there.
+pub(crate) fn install_functions(s: &mut Session) {
+    let droppers = &mut s.slot::<Droppers>().by_catalog;
+    let before = droppers.insert(pg_proc::PROCEDURE_RELATION_ID, |s, of, how| {
+        let Some(drop) = s.slot::<DropFunction>().0 else {
+            return Err(SqlError::internal("nobody drops the functions"));
+        };
+        drop(s, of, how)?;
+        let key = function_key(s, of.object);
+        fated(s, key, Fate::Dropped);
+        Ok(())
+    });
+    s.slot::<DropFunction>().0 = before;
 }
 
 /// Adds the use of some blocks from a place on.
@@ -536,6 +579,17 @@ fn consistency(s: &Session) -> Consistency {
     }
 }
 
+/// How long what is read lasts, after forgetting what was read when it lasted otherwise.
+fn lasting(s: &mut Session) -> Consistency {
+    let lasts = consistency(s);
+    let read = &mut of(s).read;
+    if read.lasts.is_some_and(|before| before != lasts) {
+        *read = Read::default();
+    }
+    read.lasts = Some(lasts);
+    lasts
+}
+
 /// Reads everything a session can see, once in the transaction.
 fn snapshot(s: &mut Session) -> SqlResult<()> {
     if of(s).read.at.is_some() {
@@ -556,6 +610,7 @@ fn snapshot(s: &mut Session) -> SqlResult<()> {
 
 /// When everything was read, if it was.
 pub(crate) fn snapshot_time(s: &mut Session) -> Option<i64> {
+    lasting(s);
     of(s).read.at
 }
 
@@ -566,7 +621,7 @@ pub(crate) fn clear(s: &mut Session) {
 
 /// The counters of an object, those of every node together; `None` if nobody counted anything of it.
 pub(crate) fn fetch(s: &mut Session, key: Key) -> SqlResult<Option<Counters>> {
-    match consistency(s) {
+    match lasting(s) {
         Consistency::None => return ask_one(s, key),
         Consistency::Snapshot => snapshot(s)?,
         Consistency::Cache => {}
@@ -623,7 +678,8 @@ pub(crate) fn reset_database(s: &mut Session) -> SqlResult<()> {
 
 /// The kind of a name.
 pub(crate) fn kind_of(name: &str) -> SqlResult<Kind> {
-    let found = table::KINDS.into_iter().find(|(_, n)| n.eq_ignore_ascii_case(name));
+    let named = |(kind, n): &(Kind, &str)| *kind != Kind::Prefetch && n.eq_ignore_ascii_case(name);
+    let found = table::KINDS.into_iter().find(named);
     found.map(|(kind, _)| kind).ok_or_else(|| {
         let message = format!("invalid statistics kind: \"{name}\"");
         SqlError::new(states::INVALID_PARAMETER_VALUE, message)

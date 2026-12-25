@@ -54,7 +54,7 @@ pub(crate) fn attach(s: &mut Session, place: Place) {
     s.slot::<Slot>().0 = Some(place);
 }
 
-fn place(s: &mut Session) -> SqlResult<Place> {
+pub(super) fn place(s: &mut Session) -> SqlResult<Place> {
     let place = s.slot::<Slot>().0.clone();
     place.ok_or_else(|| SqlError::internal("the session has no databases"))
 }

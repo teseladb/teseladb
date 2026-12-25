@@ -94,6 +94,14 @@ impl Share {
         self.flow.as_ref().map_or(Part::WHOLE, |flow| flow.part.get())
     }
 
+    /// How many sessions the planner has the rows given out to: also that of the statement when it takes part, which here
+    /// leaves the work to the others if they send rows to each other.
+    pub fn sessions(&self, s: &Session) -> usize {
+        let apart = self.flow.as_ref().is_some_and(|flow| flow.apart.get());
+        let leads = apart && s.guc.on("parallel_leader_participation", true);
+        self.part().of as usize + usize::from(leads)
+    }
+
     fn divisions(&self) -> Rc<Divisions> {
         self.flow.as_ref().map_or_else(Rc::default, |flow| flow.divisions.borrow().clone())
     }

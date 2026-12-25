@@ -2,7 +2,7 @@
 //! SC-006): valid bodies, mutated (bit flips, cuts, growth, bytes spliced from other bodies),
 //! must be read or refused with `400`, never panic; a body that reads writes back in canonical
 //! Extended JSON and reads again to the same document. Each mutated body also goes through
-//! [`handle`] on a random route with a random `Content-Type`, `Accept` and causal header.
+//! [`handle`] on a random route with a random `Content-Type` and `Accept`.
 //!
 //! By default a few seconds run with fixed seeds; `TESELADB_FUZZ_SECS=<n>` runs `n` seconds with
 //! seeds that change every round (the 24-hour run of SC-006), and `TESELADB_FUZZ_SEED` replays
@@ -13,23 +13,25 @@ use std::time::{Duration, Instant};
 use teseladb_bson::{Document, Value};
 use teseladb_http::http1::Request;
 use teseladb_http::server::Response;
-use teseladb_rest::api::{AFTER_CLUSTER_TIME, Executor, handle};
-use teseladb_rest::media::{BSON, CANONICAL_JSON, Format, JSON, decode, encode};
-use teseladb_rest::routes::ROUTES;
+use teseladb_rest::api::{Answer, Executor, handle};
+use teseladb_rest::error::{BAD_VALUE, CommandError};
+use teseladb_rest::media::{
+    ARROW_STREAM, BSON, CANONICAL_JSON, Format, JSON, MAX_MESSAGE_SIZE, decode, encode,
+};
+use teseladb_rest::routes::{Op, ROUTES};
+use teseladb_rest::statement::{Ask, Batch, Column};
 use teseladb_types::Rng;
 
 const DEFAULT_ROUNDS: u64 = 20_000;
 
 /// Valid bodies the mutations start from.
-const SEEDS: [&str; 8] = [
-    r#"{"filter":{"a":{"$gt":{"$numberLong":"9007199254740993"}}},"sort":{"b":-1},"limit":10}"#,
-    r#"{"document":{"_id":{"$oid":"5f0c8a7b1c9d440000a1b2c3"},"t":{"$date":"2026-11-02T10:00:00Z"}}}"#,
-    r#"{"documents":[{"d":{"$numberDecimal":"1.5E+3"}},{"b":{"$binary":{"base64":"AAE=","subType":"04"}}}]}"#,
-    r#"{"pipeline":[{"$match":{"r":{"$regularExpression":{"pattern":"^a","options":"i"}}}}]}"#,
-    r#"{"update":{"$set":{"x":{"$numberDouble":"-Infinity"},"ts":{"$timestamp":{"t":1,"i":2}}}}}"#,
+const SEEDS: [&str; 6] = [
+    r#"{"sql":"select $1","parameters":[{"$numberLong":"9007199254740993"},null,true],"batchSize":10}"#,
+    r#"{"sql":"s","parameters":[{"$oid":"5f0c8a7b1c9d440000a1b2c3"},{"$date":"2026-11-02T10:00:00Z"}]}"#,
+    r#"{"sql":"s","parameters":[{"$numberDecimal":"1.5E+3"},{"$binary":{"base64":"AAE=","subType":"04"}}]}"#,
+    r#"{"sql":"s","parameters":[{"$regularExpression":{"pattern":"^a","options":"i"}},["a",[1]]],"maxTimeMS":7}"#,
+    r#"{"sql":"s","parameters":[{"$numberDouble":"-Infinity"},{"$timestamp":{"t":1,"i":2}}],"database":"app"}"#,
     r#"{"k":{"$minKey":1},"m":{"$maxKey":1},"c":{"$code":"x"},"s":{"$symbol":"y"},"u":{"$undefined":true}}"#,
-    r#"[{"$set":{"v":2}}]"#,
-    r#"{"collStats":"items","scale":1024,"$readPreference":{"mode":"secondary"}}"#,
 ];
 
 /// Bytes that move Extended JSON into interesting states.
@@ -50,43 +52,36 @@ const TOKENS: [&[u8]; 14] = [
     b"{\"$date\":{\"$numberLong\":\"",
 ];
 
-const HEADERS: [Option<&str>; 5] =
-    [None, Some(JSON), Some(CANONICAL_JSON), Some(BSON), Some("text/x")];
+const HEADERS: [Option<&str>; 6] =
+    [None, Some(JSON), Some(CANONICAL_JSON), Some(BSON), Some(ARROW_STREAM), Some("text/x")];
 
-/// Answers every command with an error, so each route runs to its answer.
-struct Refuse;
+/// Answers a statement with its own text and its parameters as a row, and has no cursor.
+struct Echo;
 
-impl Executor for Refuse {
-    fn run(&mut self, _: &str, command: Document) -> Document {
-        Document::new().with("ok", 0.0).with("code", 2).with("errmsg", format!("{}", command.len()))
+impl Executor for Echo {
+    fn run(&mut self, _: &str, ask: Ask) -> Result<Batch, CommandError> {
+        let row: Vec<_> = std::iter::once(Some(ask.text.into_bytes()))
+            .chain(ask.values.into_iter().map(|v| v.map(String::into_bytes)))
+            .collect();
+        let kinds = [16, 20, 21, 23, 25, 26, 700, 701];
+        let column = |i: usize| Column {
+            name: "c".to_owned(),
+            kind: kinds[i % kinds.len()],
+            type_name: "t".to_owned(),
+        };
+        Ok(Batch { columns: (0..row.len()).map(column).collect(), rows: vec![row], cursor: 0 })
+    }
+    fn next(&mut self, _: i64, rows: usize) -> Result<Batch, CommandError> {
+        Err(CommandError::new(BAD_VALUE, rows.to_string()))
+    }
+    fn kill(&mut self, _: i64) -> Result<(), CommandError> {
+        Ok(())
     }
     fn node(&self) -> u64 {
         1
     }
-    fn cursor_ns(&mut self, _: i64) -> Option<String> {
-        Some("a.b".to_owned())
-    }
-    fn object_id(&mut self) -> [u8; 12] {
-        [1; 12]
-    }
     fn forward(&mut self, _: u64, _: &Request) -> Option<Response> {
         None
-    }
-
-    fn random(&mut self, out: &mut [u8]) {
-        out.fill(1);
-    }
-
-    fn now_ms(&self) -> u64 {
-        0
-    }
-
-    fn principal(&self) -> String {
-        String::new()
-    }
-
-    fn run_internal(&mut self, db: &str, command: Document) -> Document {
-        self.run(db, command)
     }
 }
 
@@ -172,13 +167,14 @@ fn round(seed: u64) {
             round_trips(&body, f);
         }
         let route = ROUTES[rng.range(0, ROUTES.len() as u64) as usize];
-        let path = route.path.replace("{db}", "a").replace("{coll}", "b").replace("{name}", "n");
-        let id =
-            String::from_utf8_lossy(&body[..body.len().min(12)]).replace(['/', '?', '%', '#'], "_");
-        let path = path.replace(
-            "{id}",
-            if route.op == teseladb_rest::routes::Op::GetMore { "1.1" } else { &id },
-        );
+        let head = String::from_utf8_lossy(&body[..body.len().min(12)]);
+        let id = match route.op {
+            Op::NextRows => {
+                format!("1.{}?batchSize={head}", teseladb_rest::cursors::cursor_id(1, 7))
+            }
+            _ => head.replace(['/', '?', '%', '#'], "_"),
+        };
+        let path = route.path.replace("{id}", &id);
         let mut req = Request::new(route.method, &format!("/v1{path}")).body(body.clone());
         if let Some(t) = HEADERS[rng.range(0, HEADERS.len() as u64) as usize] {
             req = req.header("Content-Type", t);
@@ -186,12 +182,13 @@ fn round(seed: u64) {
         if let Some(t) = HEADERS[rng.range(0, HEADERS.len() as u64) as usize] {
             req = req.header("Accept", t);
         }
-        if rng.chance(0.3) {
-            let h = String::from_utf8_lossy(&body[..body.len().min(40)]).into_owned();
-            req = req.header(AFTER_CLUSTER_TIME, &h);
+        match handle(&req, &mut Echo) {
+            Answer::Whole(r) => {
+                assert!((200..600).contains(&r.status), "{}", r.status);
+                assert!(r.body.len() <= MAX_MESSAGE_SIZE);
+            }
+            Answer::Rows(_, mut rows) => while let Ok(Some(_)) = rows.next(&mut Echo) {},
         }
-        let r = handle(&req, &mut Refuse);
-        assert!((200..600).contains(&r.status), "{}", r.status);
     });
     if std::panic::catch_unwind(run).is_err() {
         panic!("finding: replay with TESELADB_FUZZ_SEED={seed}");
@@ -202,8 +199,7 @@ fn round(seed: u64) {
 fn bodies_and_requests_survive_mutation() {
     for s in SEEDS {
         let format = Format::Relaxed;
-        let body = if s.starts_with('[') { format!("{{\"pipeline\":{s}}}") } else { s.to_owned() };
-        assert!(decode(body.as_bytes(), format).is_ok(), "{s}");
+        assert!(decode(s.as_bytes(), format).is_ok(), "{s}");
     }
     if let Some(seed) = std::env::var("TESELADB_FUZZ_SEED").ok().and_then(|s| s.parse().ok()) {
         round(seed);

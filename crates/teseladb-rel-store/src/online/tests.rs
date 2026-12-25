@@ -147,7 +147,7 @@ fn a_backfill_goes_on_from_where_it_stopped() {
     let of = started(&mut db, 1300, true);
     let s = &mut db.kit.session;
     alone(s, |s| set(s, of.1, State::WriteOnly)).unwrap();
-    assert!(alone(s, |s| batch(s, of.1, None)).unwrap().goes_on);
+    assert!(matches!(alone(s, |s| batch(s, of.1, None)).unwrap().then, Then::Next));
     // What a batch that is undone wrote is not there.
     let stopped = alone(s, |s| {
         batch(s, of.1, None)?;
@@ -157,7 +157,7 @@ fn a_backfill_goes_on_from_where_it_stopped() {
     assert_eq!(entries(&mut db, of.1), BATCH);
     let s = &mut db.kit.session;
     change(s, of.0, 1).unwrap();
-    assert!(alone(s, |s| batch(s, of.1, None)).unwrap().goes_on);
+    assert!(matches!(alone(s, |s| batch(s, of.1, None)).unwrap().then, Then::Next));
     change(s, of.0, 2).unwrap();
     build(s, of.1).unwrap();
     check(&mut db, of);
@@ -201,7 +201,7 @@ fn a_row_does_not_change_while_its_entry_is_written() {
     assert_eq!(same, of.0);
     let id = other.all(same)[4].id.clone();
     db.begin();
-    assert!(batch(&mut db.kit.session, of.1, None).unwrap().goes_on);
+    assert!(matches!(batch(&mut db.kit.session, of.1, None).unwrap().then, Then::Next));
     other.begin();
     let rel = other.rel(same);
     let store = other.kit.session.store();
@@ -313,4 +313,22 @@ fn what_was_left_is_removed_without_the_snapshot_of_a_statement() {
     let store = db.kit.session.store();
     Store::drop(&*store, &mut db.kit.session, &index).unwrap();
     db.commit();
+}
+
+#[test]
+fn what_cannot_commit_leaves_no_transaction_open() {
+    let mut db = Db::new(&MemoryKv::new());
+    let s = &mut db.kit.session;
+    let failed: SqlResult<()> = alone(s, |s| {
+        let refuse = |_: &mut Session, commit: bool| match commit {
+            true => Err(SqlError::internal("its node did not answer")),
+            false => Ok(()),
+        };
+        s.txn().at_end(s, Box::new(refuse));
+        Ok(())
+    });
+    assert_eq!(failed.unwrap_err().message, "its node did not answer");
+    assert_eq!(s.txn().depth(s), 0);
+    // The session goes on with the next one.
+    alone(s, |_| Ok(())).unwrap();
 }

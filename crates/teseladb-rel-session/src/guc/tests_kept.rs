@@ -63,6 +63,12 @@ fn a_library_brings_its_variables_and_keeps_their_prefix() {
     let missing = told(load(s, "nothing"));
     let message = "could not access file \"nothing\": No such file or directory".to_owned();
     assert_eq!(missing, ("58P01".to_owned(), message, None));
+    let message = "invalid macro name in path: $other/x".to_owned();
+    assert_eq!(told(load(s, "$other/x")), ("42602".to_owned(), message, None));
+    for file in ["$other", "dir/x", "$libdir/nothing"] {
+        let message = format!("could not access file \"{file}\": No such file or directory");
+        assert_eq!(told(load(s, file)), ("58P01".to_owned(), message, None));
+    }
     load(s, FILE).unwrap();
     assert_eq!(shown(s, THRESHOLD), "0.3");
     assert_eq!(

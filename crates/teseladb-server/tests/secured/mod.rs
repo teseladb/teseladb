@@ -45,12 +45,10 @@ pub fn secured(join: Vec<String>) -> NodeProc {
 /// Three nodes' configuration: authentication, the administration port, and `root` on the first.
 pub fn config(join: Vec<String>) -> NodeConfig {
     let base = common_config(join.clone());
-    let client = teseladb_server::client_listener::ClientConfig {
-        auth: true,
-        ..base.client.clone().unwrap()
-    };
+    let service =
+        teseladb_server::service_config::ServiceConfig { auth: true, ..base.service.clone() };
     NodeConfig {
-        client: Some(client),
+        service,
         admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
         root_user: join.is_empty().then(root_user),
         ..base

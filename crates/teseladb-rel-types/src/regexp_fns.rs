@@ -7,8 +7,10 @@ use teseladb_rel_core::ids::pg_type::TEXTOID;
 use teseladb_rel_core::{Datum, FnCall, FnTable, Oid, Session, SqlError, SqlResult, states};
 
 use crate::collation::{self, Locale};
+use crate::encoding::{names, verify};
 use crate::regex::{self, Prefix, Regex, RegexError, Span, flags};
 use crate::support::{Ret, append, bad_parameter, get, get_opt, next_of_set, ok};
+use crate::text::sound;
 use crate::vector;
 
 /// The error of an expression that is not right, or the one that stopped the statement. `what` goes before it.
@@ -299,7 +301,7 @@ fn add_replacement(
     replacement: &str,
     places: &[Option<Span>],
     part: impl Fn(Span) -> std::ops::Range<usize>,
-    text: &str,
+    text: &[u8],
 ) -> SqlResult<()> {
     let mut rest = replacement;
     while let Some(at) = rest.find('\\') {
@@ -320,22 +322,44 @@ fn add_replacement(
         };
         rest = &rest[1..];
         if let Some(place) = places.get(group).copied().flatten() {
-            append(out, text[part(place)].as_bytes())?;
+            append(out, &text[part(place)])?;
         }
     }
     append(out, rest.as_bytes())
 }
 
+/// The characters of a text that can be damaged and where each one starts, with the end of the last one: one that is cut
+/// is not there, nor what follows a zero that stands for one.
+fn read(text: &[u8]) -> (Vec<u32>, Vec<usize>) {
+    if let Some(text) = sound(text) {
+        let starts = text.char_indices().map(|(at, _)| at).chain([text.len()]);
+        return (regex::characters(text), starts.collect());
+    }
+    let (mut characters, mut starts, mut at) = (vec![], vec![0], 0);
+    while let Some(length) = verify::char_length(names::UTF8, &text[at..])
+        && let Some(bytes) = text.get(at..at + length)
+        && bytes != [0]
+    {
+        // The bits of the first byte that are not its length, and six of each of the others.
+        let first = if length == 1 { bytes[0] } else { bytes[0] & (0x7f >> length) };
+        let code = |code: u32, byte: &u8| code << 6 | u32::from(byte & 0x3f);
+        characters.push(bytes[1..].iter().fold(u32::from(first), code));
+        at += length;
+        starts.push(at);
+    }
+    (characters, starts)
+}
+
 /// Replaces the match `n` of an expression from a character of a text, or all of them if it is 0.
 fn replace(
     s: &mut Session,
-    (text, pattern, replacement): (&str, &str, &str),
+    (text, pattern, replacement): (&[u8], &str, &str),
     mut flags: u32,
     collation: Oid,
     (mut from, n): (usize, usize),
 ) -> Ret {
     const PLACES: usize = 10;
-    let characters = regex::characters(text);
+    let (characters, starts) = read(text);
     let uses = uses(replacement);
     let mut wanted = PLACES;
     if uses < Uses::Groups {
@@ -343,9 +367,6 @@ fn replace(
         wanted = 1;
     }
     let regex = compile(s, pattern, flags, collation)?;
-    // Where each character starts.
-    let ends = std::iter::once(text.len());
-    let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).chain(ends).collect();
     let part = |(from, to): Span| starts[from]..starts[to];
     let mut out = vec![];
     let (mut done, mut count) = (0, 0);
@@ -358,7 +379,7 @@ fn replace(
         if n > 0 && count != n {
             continue;
         }
-        append(&mut out, text[part((done, start))].as_bytes())?;
+        append(&mut out, &text[part((done, start))])?;
         if uses == Uses::Nothing {
             append(&mut out, replacement.as_bytes())?;
         } else {
@@ -369,7 +390,7 @@ fn replace(
             break;
         }
     }
-    append(&mut out, &text.as_bytes()[starts[done]..])?;
+    append(&mut out, &text[starts[done]..])?;
     ok(Datum::bytes(out))
 }
 
@@ -664,4 +685,21 @@ pub(crate) fn register(table: &mut FnTable) {
         ("regexp_substr_no_flags", nth_substring),
         ("regexp_substr_no_subexpr", nth_substring),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The texts of the test `encoding` of the reference.
+    #[test]
+    fn a_damaged_text_is_read_up_to_what_does_not_end() {
+        let codes = regex::characters;
+        assert_eq!(read("café".as_bytes()), (codes("café"), vec![0, 1, 2, 3, 5]));
+        assert_eq!(read(b"caf\xc3"), (codes("caf"), vec![0, 1, 2, 3]));
+        assert_eq!(read("é\0d".as_bytes()), (codes("é"), vec![0, 2]));
+        assert_eq!(read(b"\xc3\0d"), (vec![0xc0, 0x64], vec![0, 2, 3]));
+        assert_eq!(read("€\u{1f600}\0".as_bytes()), (codes("€\u{1f600}"), vec![0, 3, 7]));
+        assert_eq!(read(b""), (vec![], vec![0]));
+    }
 }

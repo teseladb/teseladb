@@ -653,7 +653,7 @@ locked_rels_list
 values_clause
     : VALUES '(' expr_list ')'
         { Some(SelectStmt { values_lists: vec![Node::List($3)], ..SelectStmt::default() }.into()) }
-    | values_clause ',' '(' expr_list ')'
+    | values_clause ',' '(' expr_list ')' %flat
         {
             let mut n = cast::<SelectStmt>($1)?;
             n.values_lists = append(n.values_lists, Node::List($4));

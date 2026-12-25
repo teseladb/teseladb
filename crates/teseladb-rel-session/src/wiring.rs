@@ -6,6 +6,7 @@ use std::rc::Rc;
 use teseladb_rel_catalog::RelCatalog;
 use teseladb_rel_catalog::bootstrap::{BOOTSTRAP_SUPERUSER, Initial};
 use teseladb_rel_catalog::dependency::LARGE_OBJECTS;
+use teseladb_rel_catalog::lease::Host as _;
 use teseladb_rel_catalog::lease::Leases;
 use teseladb_rel_catalog::namespace::find_default_conversion;
 use teseladb_rel_catalog::publication;
@@ -44,11 +45,13 @@ use teseladb_rel_txn::{locks, prepared, sequence, snapshot, xid};
 use teseladb_rel_types::encoding::FindConversion;
 
 use crate::channel::{Channel, Port};
+use crate::limits::{self, Limits};
 use crate::logical::past::{self, At, Fixed};
 use crate::node::alone::{Alone, AloneTxn};
 use crate::node::databases;
 use crate::node::found::{self, Founder, Founding, Seed};
 use crate::node::leases::{self, ClusterLeases, CoreLeases};
+use crate::node::queue::Queue;
 use crate::node::{self, Peers};
 use crate::stat::spi::SessionSpi;
 use crate::stat::store::SessionStore;
@@ -122,6 +125,8 @@ pub struct Core {
     leases: Rc<CoreLeases>,
     /// What the variables are before anybody changes them.
     boot: Rc<HashMap<Rc<str>, Rc<str>>>,
+    /// What it knows of the limits of its databases.
+    limits: Rc<Limits>,
     /// When it was made.
     made: i64,
 }
@@ -149,6 +154,7 @@ impl Core {
             store: RelStore::new(source),
             leases: Rc::new(CoreLeases::new(leases, host)),
             boot: Rc::new(guc::boot_values()),
+            limits: Rc::default(),
             made: logical::admin::time_of(&*place.cluster),
             place,
         })
@@ -177,9 +183,19 @@ impl Core {
         let store = RelStore::new(txns.clone());
         let founding = Rc::new(Founding::new(initial)?);
         let mut own = self.own(port.clone(), Oid::INVALID, store, txns.clone(), founding);
+        own.slot::<Beats>().0 = Some(txns.clone());
         let host = self.leases.host.clone();
         let session = self.in_memory(port);
         Founder { initial, session: &session, source: txns, host }.found(&mut own)
+    }
+
+    /// Whether somebody made the cluster.
+    ///
+    /// # Errors
+    ///
+    /// The ranges do not answer.
+    pub fn is_made(&self, s: &mut Session) -> SqlResult<bool> {
+        Ok(self.leases.host.committed(s, Oid::INVALID)? > 0)
     }
 
     /// The rows each database of a new cluster begins with.
@@ -275,10 +291,19 @@ impl Core {
             databases::Place { cluster: cluster.clone(), source: txns.clone(), host },
         );
         logical::node::attach(s, cluster.clone(), self.place.root.clone());
+        let (of, peers, root) =
+            (cluster.clone(), self.place.peers.clone(), self.place.root.clone());
+        let source: Rc<dyn KvSource> = txns.clone();
+        let queue = move |database, backend| -> Rc<dyn notify::Bus> {
+            let who = (database, backend);
+            Rc::new(Queue::new(of.clone(), peers.clone(), source.clone(), root.clone(), who))
+        };
+        notify::attach_later(s, Rc::new(queue));
         logical::admin::attach(s, self.made);
         past::attach(s, self.past(cluster, channel));
         self.store.install(s);
         stat::install(s);
+        limits::attach(s, self.limits.clone());
         fill(s, &self.boot, self.place.files, self.place.programs);
         (session, txns)
     }
@@ -332,6 +357,7 @@ fn fill(
     teseladb_rel_parse::prepare(s);
     teseladb_rel_plan::prepare(s);
     teseladb_rel_lang::prepare(s);
+    stat::install_functions(s);
     teseladb_rel_ext::prepare(s);
     teseladb_rel_ddl::install(s);
     s.slot::<LanguageLinks>().prepared_select = prepare::selected;
@@ -372,7 +398,7 @@ fn fill(
             fix_opfuncids(s, &mut node)?;
             Ok(node)
         },
-        execute: teseladb_rel_exec::execute,
+        execute: stat::workers::execute,
         evaluate: teseladb_rel_exec::evaluate,
         insert: teseladb_rel_exec::insert,
         utility,

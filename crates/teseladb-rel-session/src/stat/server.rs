@@ -18,7 +18,7 @@ use teseladb_sqlwire::rel::hba::{Address, ClientCert, Kind, Method, Rule, Token,
 use super::Given;
 use crate::channel::{self, Stop};
 use crate::logical;
-use crate::node::activity::now_one;
+use crate::node::activity::{self, now_one};
 use crate::node::{Answer, Ask, peers};
 
 /// The functions, by `prosrc`.
@@ -218,11 +218,18 @@ fn sleep(s: &mut Session, call: &mut FnCall<'_>) -> Given {
     let time = (seconds * 1e6).ceil().min((i64::MAX / 2) as f64) as i64;
     let end = s.env().now().saturating_add(time);
     channel::tell(s);
+    activity::note(s, |a| a.wait = Some(("Timeout".to_owned(), "PgSleep".to_owned())));
+    let slept = sleep_until(s, end);
+    activity::note(s, |a| a.wait = None);
+    slept.and_then(|()| void())
+}
+
+fn sleep_until(s: &mut Session, end: i64) -> SqlResult<()> {
     loop {
         s.env().check()?;
         let left = end - s.env().now();
         if left <= 0 {
-            return void();
+            return Ok(());
         }
         s.env().sleep(left.min(LONGEST).cast_unsigned())?;
     }

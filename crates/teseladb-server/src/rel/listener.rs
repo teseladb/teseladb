@@ -6,15 +6,17 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use teseladb::engine::core::coroutine::make_coroutine;
 use teseladb::engine::core::future::{ExceptionPtr, Future};
 use teseladb::engine::core::iostream::{DataSink, DataSource};
+use teseladb::engine::core::smp::Smp;
 use teseladb::engine::net::api::{ConnectedSocket, ConnectedSocketInputStreamConfig};
 use teseladb_io::engine::accept::{AcceptConfig, Acceptor, MakeSide, Side as AcceptSide, Taken};
 use teseladb_io::engine::tls_stream::{self, Sniff, TlsSession};
 use teseladb_rel_core::{Severity, SqlError, SqlState, states};
+use teseladb_rel_session::guc::login_seconds;
 use teseladb_rel_session::node::{Ask, Encryption, Peers};
 use teseladb_rel_session::start::Client;
 use teseladb_sqlwire::rel::auth::CertNames;
@@ -23,15 +25,16 @@ use teseladb_sqlwire::rel::out;
 use teseladb_sqlwire::rel::start::{ALPN, Start, Startup, Step};
 use teseladb_tls::suites::CipherSuite;
 use teseladb_tls::{ServerConfig, Version};
+use teseladb_x509::Certificate;
 
 use super::conn::{Conn, LOGIN};
 use super::peers::NodePeers;
-use super::side::Side;
+use super::side::{self, Side};
 use super::{RelNode, RelPortConfig, now, random};
 use crate::log::{Level, defer_failure};
 use crate::shard_port::{bounded, packet};
-use crate::sql::listener::end_point;
 use crate::tls_port::TlsMode;
+use crate::tls_port::end_point;
 
 /// The name of the port in its errors.
 pub const PORT_NAME: &str = "SQL port";
@@ -78,16 +81,17 @@ impl RelPort {
 
     /// Takes no more, tells the sessions to end and resolves once they did.
     pub fn stop(&self) -> Future<()> {
-        let (stopped, side) = (self.0.stop(), super::side::here());
+        let (port, side) = (self.0.clone(), side::here());
         make_coroutine(async move {
-            stopped.await?;
+            Smp::invoke_on_all(side::will_leave).await?;
+            port.stop().await?;
             // The sessions told what they counted when they ended.
             if let Some(side) = side
                 && let Err(e) = crate::engine_jobs::run(move || side.keep_counted()).await?
             {
                 defer_failure(Level::Warn, "What the node counted was not kept", &e);
             }
-            Ok(())
+            Smp::invoke_on_all(side::leave_schemas).await
         })
     }
 }
@@ -143,8 +147,7 @@ async fn refuse(output: &mut DataSink, e: &SqlError) -> Result<(), ExceptionPtr>
 }
 
 /// The names of the certificate of a client. The handshake refuses one that is not good.
-fn names(tls: &TlsSession) -> Option<CertNames> {
-    let chain = tls.peer_certificates();
+pub(crate) fn names(chain: &[Certificate]) -> Option<CertNames> {
     let leaf = chain.first()?;
     let common = leaf.subject.values(teseladb_x509::oid::COMMON_NAME);
     Some(CertNames { common: common.last().cloned(), whole: Some(leaf.subject.x509_user_name()) })
@@ -286,7 +289,8 @@ impl Shard {
         socket: &Socket,
         taken: (Option<SocketAddr>, Option<SocketAddr>, Option<TlsSession>),
     ) -> Result<(), ExceptionPtr> {
-        let until = Instant::now() + LOGIN;
+        let settings = self.side.node.reloaded.get();
+        let until = Instant::now() + Duration::from_secs(login_seconds(&settings));
         let (peer, local, tls) = taken;
         let Some(asked) = self.start(socket, tls, until).await? else { return Ok(()) };
         let Asked { mut io, frames, tls, startup } = asked;
@@ -310,7 +314,7 @@ impl Shard {
             port: peer.map_or(0, |p| p.port()),
             server: local,
             encrypted: tls.is_some(),
-            certificate: tls.as_ref().and_then(names),
+            certificate: tls.as_ref().and_then(|tls| names(&tls.peer_certificates())),
             binding,
             nonce: teseladb_x509::pem::base64_encode(&random::<NONCE>()),
             decoy_key: self.side.node.decoy_key,

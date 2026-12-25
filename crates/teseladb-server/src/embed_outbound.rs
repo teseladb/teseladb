@@ -39,6 +39,7 @@ use teseladb_io::engine::connect::TlsClient;
 use teseladb_io::engine::link::Link;
 use teseladb_tls::{ClientConfig, Trust};
 
+use crate::embed_metrics;
 use crate::outbound::{ConnectionCap, text};
 
 pub use teseladb_embed::provider::MAX_RESPONSE_BYTES;
@@ -211,6 +212,8 @@ impl Endpoint {
 pub struct Target {
     /// The provider, as its tenant and name; the connections of one provider share a cap.
     pub provider: String,
+    /// The provider's name, the label of its series in `/metrics`.
+    pub name: String,
     /// The endpoint.
     pub endpoint: Endpoint,
     /// `timeoutMillis`, for each step of a connection.
@@ -429,12 +432,24 @@ pub fn embed(
     make_coroutine(async move { Ok(drive(&outbound, &target, &open_key, job).await) })
 }
 
+/// The label `code` of a request, its status or why it has none, and whether the provider answered it.
+fn answer_code<E>(got: &Result<Exchange, E>) -> (String, bool) {
+    match got {
+        Ok(Exchange::Reply { status, .. }) => (status.to_string(), (200..300).contains(status)),
+        Ok(Exchange::Refused(_)) => ("address".to_owned(), false),
+        Ok(Exchange::TimedOut(_)) => ("timeout".to_owned(), false),
+        Ok(Exchange::Failed(_)) | Err(_) => ("connection".to_owned(), false),
+    }
+}
+
 async fn drive(
     outbound: &ProviderOutbound,
     target: &Target,
     open_key: &dyn Fn(KeyChoice) -> Result<Vec<u8>, String>,
     mut job: Job,
 ) -> Outcome {
+    // The code of the last answer, while its request waits to go again.
+    let mut again: Option<String> = None;
     loop {
         let now = now_ms();
         match job.step(now) {
@@ -457,11 +472,18 @@ async fn drive(
                     }
                 };
                 let timeout = Duration::from_millis(deadline.saturating_sub(now).max(1));
+                if let Some(code) = again.take() {
+                    embed_metrics::provider_retry(&target.name, &code);
+                }
+                let began = Instant::now();
                 let got = outbound.send(target, &key, &request, timeout).await;
+                let took = began.elapsed();
                 key.fill(0);
                 std::hint::black_box(&key);
                 drop(key);
                 let at = now_ms();
+                let (code, answered) = answer_code(&got);
+                let (errors, retries) = (job.errors(), job.retries());
                 match got {
                     Ok(Exchange::Reply { status, retry_after_ms, body }) => {
                         job.on_reply(at, &Reply { status, retry_after_ms, body: &body });
@@ -471,6 +493,10 @@ async fn drive(
                     Ok(Exchange::Failed(why)) => job.on_transport_error(at, &why),
                     Err(e) => job.on_transport_error(at, &text(&e)),
                 }
+                // An answer of 200 whose vectors are not the ones asked for is an error too.
+                let failed = !answered || job.errors() > errors;
+                embed_metrics::provider_request(&target.name, &code, took, failed);
+                again = (job.retries() > retries).then_some(code);
             }
         }
     }

@@ -5,13 +5,13 @@ use std::rc::Rc;
 
 use teseladb_rel_core::{HashMap, Oid, Session, SqlResult};
 
-use super::{Host, Lease};
+use super::{Host, Lease, Notices};
 
 #[derive(Default)]
 struct Database {
     version: u64,
     leases: Vec<Lease>,
-    notices: u64,
+    notices: Notices,
 }
 
 #[derive(Default)]
@@ -33,6 +33,11 @@ impl MemoryHost {
         let host = MemoryHost::default();
         host.state.next_oid.set(Oid::FIRST_NORMAL.0);
         host
+    }
+
+    /// The process hears of every change since a moment, or can miss some.
+    pub fn hears(&self, database: Oid, since: Option<i64>) {
+        self.with(database, |d| d.notices.since = since);
     }
 
     /// Another core of the same process.
@@ -91,12 +96,12 @@ impl Host for MemoryHost {
         }))
     }
 
-    fn notify(&self, _: &mut Session, database: Oid) -> SqlResult<()> {
-        self.with(database, |d| d.notices += 1);
+    fn notify(&self, _: &mut Session, database: Oid, version: u64) -> SqlResult<()> {
+        self.with(database, |d| d.notices.add(version));
         Ok(())
     }
 
-    fn notices(&self, database: Oid) -> u64 {
+    fn notices(&self, database: Oid) -> Notices {
         self.with(database, |d| d.notices)
     }
 

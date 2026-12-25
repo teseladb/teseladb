@@ -298,3 +298,42 @@ create function all_small() returns setof small language sql stable as 'select *
 -- The methods of sampling that are not of the server itself.
 create extension tsm_system_rows;
 create extension tsm_system_time;
+-- The options of a table: how many workers read it, and how full its pages are when nobody analysed it.
+create table by_three (a int, b text) with (parallel_workers = 3, autovacuum_enabled = off);
+insert into by_three select i, 'x' || i from generate_series(1, 5000) i;
+create index by_three_a on by_three (a);
+vacuum analyze by_three;
+create table by_none (a int, b text) with (parallel_workers = 0, autovacuum_enabled = off);
+insert into by_none select i, 'x' || i from generate_series(1, 5000) i;
+vacuum analyze by_none;
+create table half_full (a int, b int) with (fillfactor = 50, autovacuum_enabled = off);
+insert into half_full select i, i from generate_series(1, 5000) i;
+
+-- The columns of a group that others settle.
+create table settled (
+    a int,
+    b int not null,
+    c int not null,
+    d int,
+    e text collate "C" not null,
+    f int not null,
+    g int not null,
+    primary key (a, b)
+);
+insert into settled select i % 40, i / 40, i, i % 7, i % 90, i, i % 11 from generate_series(0, 999) i;
+create unique index settled_d on settled (d, c) nulls not distinct;
+create unique index settled_e on settled (e, c);
+create unique index settled_g on settled (g) where g < 0;
+alter table settled add constraint settled_f unique (f) deferrable;
+create table one_null (a int, b int, c int);
+insert into one_null select nullif(i, 0), i % 3, i % 5 from generate_series(0, 199) i;
+create unique index one_null_a on one_null (a) nulls not distinct;
+create table heirs (a int primary key, b int);
+create table heir () inherits (heirs);
+insert into heirs select i, i % 3 from generate_series(1, 100) i;
+insert into heir select i, i % 3 from generate_series(1, 100) i;
+create table split_key (a int primary key, b int) partition by range (a);
+create table split_key1 partition of split_key for values from (0) to (100);
+create table split_key2 partition of split_key for values from (100) to (200);
+insert into split_key select i, i % 3 from generate_series(0, 199) i;
+vacuum analyze settled, one_null, heirs, heir, split_key, split_key1, split_key2;

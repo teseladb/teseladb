@@ -80,8 +80,6 @@ The node listens on `127.0.0.1` only, so no other machine can reach it. It opens
 | 27200 | `--admin-listen` | Administration with `teseladb admin`, `/metrics` and `/healthz` |
 | 27080 | `--http-port` | REST API at `/v1` and MCP server at `/mcp` |
 | 5432 | `--sql-port` | SQL sessions, from `psql` and any driver of its protocol |
-| 27300 | `--bi-port` | SQL over the collections for BI tools, over TLS and read only |
-| 27310 | `--flight-port` | Arrow Flight SQL clients, over TLS |
 
 ### Step 5. Read the root password
 
@@ -228,7 +226,7 @@ You can read your collections with SQL without moving them to another system. Ea
 collection is a table and each top-level field is a column. A statement never writes: it reads the same committed data
 as `find` and `aggregate`, and it needs the `find` privilege on each collection it reads.
 
-A statement comes in through one of five entries, and all of them share the sessions, the cursors, the privileges, the
+A statement comes in through one of three entries, and all of them share the sessions, the cursors, the privileges, the
 audit log and the tenant limits.
 
 | Entry | How you use it |
@@ -236,8 +234,6 @@ audit log and the tenant limits.
 | The `sql` command | From any driver or `mongosh`, on port 27017. The answer is a cursor like the one of `find`. |
 | `POST /v1/sql` | From the REST API on port 27080, with the answer as JSON or as an Arrow stream |
 | The `sql` tool | From an agent that uses the MCP server |
-| Port 27300 | From `psql` and the BI tools, with a user and password checked with SCRAM-SHA-256 |
-| Port 27310 | From Arrow Flight SQL clients |
 
 The SQL engine runs inside the node. A statement is split between the cores of a node and between the nodes of the
 cluster, and large sorts, joins and aggregations spill to disk. `EXPLAIN` and `EXPLAIN ANALYZE` show the plan of a
@@ -344,16 +340,16 @@ The MCP server has the database tools of the MongoDB MCP Server, with the same n
 `aggregate`, `count`, `collection-schema` and the rest), plus `sql`, `semantic-search` and `hybrid-search`. It starts
 read-only: the tools that write appear once you turn them on with the `mcpOptions` cluster parameter. An MCP client can
 talk to `https://<node>:27080/mcp` with the key in `Authorization: Bearer`, or launch the server over stdio. With
-Docker, this is the entry for the `mcpServers` of your client, such as Claude Desktop, Claude Code or Cursor; replace `tdb_…` with your key.
+Docker, this is the entry for the `mcpServers` of your client, such as Claude Desktop, Claude Code or Cursor; write there a SQL role and its password.
 
 ```json
 {
   "mcpServers": {
     "teseladb": {
       "command": "docker",
-      "args": ["exec", "-i", "-e", "TESELADB_API_KEY", "teseladb", "teseladb", "mcp",
-               "--uri", "https://127.0.0.1:27080", "--tlsCAFile", "/data/pki/ca.pem"],
-      "env": { "TESELADB_API_KEY": "tdb_…" }
+      "args": ["exec", "-i", "-e", "TESELADB_USER", "-e", "TESELADB_PASSWORD", "teseladb",
+               "teseladb", "mcp", "--uri", "https://127.0.0.1:27080", "--tlsCAFile", "/data/pki/ca.pem"],
+      "env": { "TESELADB_USER": "agent", "TESELADB_PASSWORD": "<password>" }
     }
   }
 }
@@ -517,7 +513,6 @@ crates/   the libraries of the workspace: sans-I/O logic, input and output, the 
 tools/    development tools that do not ship in the binary: the simulator, the benchmark and table generators
 scripts/  quality gates and release scripts
 spec/tla/ TLA+ models
-docs/     architecture notes for maintainers, such as the native SQL (docs/native-sql.md)
 docker/   the release image
 ```
 

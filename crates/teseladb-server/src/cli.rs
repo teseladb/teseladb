@@ -8,18 +8,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use teseladb_wire::commands::server_params;
-use teseladb_wire::compressed::Compressor;
-
-use crate::client_listener::DEFAULT_MAX_CONNECTIONS;
 use crate::config::yaml_args;
 use crate::log::{Format, Level};
+use crate::service_config::DEFAULT_MAX_CONNECTIONS;
 use crate::tls_port::TlsMode;
-
-/// Compressors of the clients' port without `--networkMessageCompressors` (contract
-/// `cli-base.md`).
-pub const DEFAULT_COMPRESSORS: [Compressor; 3] =
-    [Compressor::Zstd, Compressor::Snappy, Compressor::Zlib];
 
 /// Exit code of an error in the command line.
 pub const USAGE_EXIT: i32 = 2;
@@ -66,10 +58,8 @@ pub struct StartOpts {
     pub dbpath: PathBuf,
     /// Cores (`None` = the data directory's, or the machine's logical cores for a new one).
     pub cores: Option<u16>,
-    /// Address of the clients (`net.bindIp`; 006 opens it).
+    /// Addresses of the ports of the clients that name none of their own (`net.bindIp`).
     pub bind_ip: String,
-    /// Port of the clients (`net.port`).
-    pub port: u16,
     /// Inter-node address.
     pub peer_listen: SocketAddr,
     /// The IP or host name the other nodes call this one at, with the port of `peer_listen`
@@ -90,15 +80,11 @@ pub struct StartOpts {
     /// The file with the password the first role gets when the cluster is made (`--sql-password-file`,
     /// `teseladb.sql.passwordFile`); without it, the one of the root user of the node.
     pub sql_password_file: Option<PathBuf>,
-    /// Port of the BI tools (`--bi-port`, `teseladb.bi.port`; 025 FR-070); 0 closes it.
-    pub bi_port: u16,
     /// The stack of a message of a SQL session (`--sql-stack-size`, 027 FR-015).
     pub sql_stack_size: usize,
-    /// Addresses of the ports of the SQL, of the BI tools and of Flight SQL (`--sql-bind`, comma separated,
-    /// `teseladb.sql.bind`); those of `--bind_ip` without it.
+    /// Addresses of the port of SQL (`--sql-bind`, comma separated, `teseladb.sql.bind`); those of `--bind_ip` without
+    /// it.
     pub sql_bind: String,
-    /// Port of Flight SQL (`--flight-port`, `teseladb.flight.port`; 025 FR-076); 0 closes it.
-    pub flight_port: u16,
     /// Inter-node addresses of nodes of an existing cluster (comma separated).
     pub join: Vec<String>,
     /// The node's tags (`--tags dc=east,rack=r1`), sorted by name, which reads with a
@@ -117,9 +103,6 @@ pub struct StartOpts {
     /// How long an idle shard polls before it sleeps, in microseconds (`--idle-poll-us`,
     /// `teseladb.idlePollUs`); `None`: the node's default.
     pub idle_poll_us: Option<u32>,
-    /// The interface whose IPv4 clients the port takes with AF_XDP and its own TCP stack
-    /// (`--net-xdp`, 012 FR-033); `None`: the kernel's TCP only.
-    pub net_xdp: Option<String>,
     /// The codec of the new blocks of every core (the block compressor option,
     /// [`BLOCK_COMPRESSOR`], 004 FR-023); `None`: the default one.
     pub block_codec: Option<teseladb_lsm::Codec>,
@@ -146,26 +129,8 @@ pub struct StartOpts {
     pub logappend: bool,
     /// Most open client connections (`--maxConns`, `net.maxIncomingConnections`; 006).
     pub max_conns: usize,
-    /// Compressors of the clients' port (`--networkMessageCompressors`; 006).
-    pub compressors: Vec<Compressor>,
-    /// `--setParameter enableTestCommands=1`: `configureFailPoint` (006 FR-034).
-    pub test_commands: bool,
-    /// `--setParameter useInternalAuthzForX509=<bool>` (013 FR-033).
-    pub use_internal_authz_for_x509: bool,
-    /// `--keyFile` (`security.keyFile`, 013 FR-034): the key file, read and checked at start.
-    pub key_file: Option<PathBuf>,
-    /// `--clusterAuthMode` (`security.clusterAuthMode`, 013 FR-034), as given; checked at start.
-    pub cluster_auth_mode: Option<String>,
-    /// `--setParameter transactionLifetimeLimitSeconds=<n>` (008 FR-010).
-    pub transaction_lifetime_secs: i64,
-    /// `--setParameter maxConcurrentMultiDocumentTransactions=<n>` (008 FR-020).
-    pub max_concurrent_transactions: i64,
-    /// The other parameters of `--setParameter`, checked, in order (006 FR-037).
-    pub startup_parameters: Vec<server_params::Startup>,
-    /// `--redactClientLogData`: the clients' documents go redacted in the log (013 FR-027).
+    /// `--redactClientLogData`: the values of the clients go redacted in the log (013 FR-027).
     pub redact_client_log_data: bool,
-    /// `--noscripting`: no server-side JavaScript (016 FR-009).
-    pub no_scripting: bool,
     /// The options as given, by name, for `getCmdLineOpts` (006).
     pub given: Vec<(String, String)>,
     /// The command line, for `getCmdLineOpts`; [`crate::run`] fills it.
@@ -184,9 +149,7 @@ pub struct StartOpts {
     pub oidc_providers: Option<String>,
     /// `--setParameter authenticationMechanisms`; empty, the reference server's default.
     pub mechanisms: Vec<teseladb_auth::sasl::SaslMechanism>,
-    /// `--archive-url` (`teseladb.archive.url`, 025 FR-063): the cold tier's store, checked.
-    pub archive_url: Option<String>,
-    /// The memory and step budgets of the embeddings (026 FR-028, FR-040, FR-049).
+    /// The memory and step budgets of the embeddings (026 FR-028, FR-049).
     pub embed: EmbedOpts,
 }
 
@@ -194,20 +157,11 @@ pub struct StartOpts {
 /// section of the file).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmbedOpts {
-    /// `--embed-query-cache-bytes`: the cache of embedded queries of each core (FR-040).
-    pub query_cache_bytes_per_core: u64,
     /// `--embed-step-tokens`: the tokens one step of an embedding job takes on a reactor (FR-028).
     pub step_tokens: u32,
-    /// `--embed-job-memory-bytes`: the memory of one embedding job (FR-028, FR-049).
-    pub job_memory_bytes: u64,
     /// `--embed-model-memory-bytes`: the memory of the loaded models with their prepared weights,
     /// which the node locks (FR-014, FR-049).
     pub model_memory_bytes: u64,
-    /// `--embed-queue-bytes`: the queue of the texts waiting for levels 2 and 3 of each core (FR-069).
-    pub queue_bytes_per_core: u64,
-    /// `--embed-provider-fail-after`: how long an error of the whole index that retrying does not mend lasts before
-    /// the index goes `FAILED` (FR-069).
-    pub provider_fail_after: std::time::Duration,
     /// `--embed-provider-allowed-networks`: the private networks, in CIDR notation, the node connects to as the
     /// endpoint of a provider (FR-079, `contracts/provider.md`, «Direcciones»).
     pub provider_allowed_networks: Vec<String>,
@@ -219,12 +173,8 @@ pub struct EmbedOpts {
 impl Default for EmbedOpts {
     fn default() -> Self {
         EmbedOpts {
-            query_cache_bytes_per_core: EMBED_QUERY_CACHE.default,
             step_tokens: EMBED_STEP_TOKENS_DEFAULT,
-            job_memory_bytes: EMBED_JOB_MEMORY.default,
             model_memory_bytes: EMBED_MODEL_MEMORY.default,
-            queue_bytes_per_core: EMBED_QUEUE.default,
-            provider_fail_after: EMBED_PROVIDER_FAIL_AFTER_DEFAULT,
             provider_allowed_networks: Vec::new(),
             inference: crate::inference_pool::PoolOpts::default(),
         }
@@ -244,75 +194,21 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const TIB: u64 = 1 << 40;
 
-/// `--embed-query-cache-bytes`: 16 MiB per core by default, from 64 KiB to 4 GiB.
-const EMBED_QUERY_CACHE: SizeOption =
-    SizeOption { name: "embed-query-cache-bytes", default: 16 * MIB, min: 64 * KIB, max: 4 * GIB };
-/// `--embed-job-memory-bytes`: 1 MiB by default, from 64 KiB to 64 MiB.
-const EMBED_JOB_MEMORY: SizeOption =
-    SizeOption { name: "embed-job-memory-bytes", default: MIB, min: 64 * KIB, max: 64 * MIB };
 /// `--embed-model-memory-bytes`: 512 MiB by default, from 16 MiB to 1 TiB.
 const EMBED_MODEL_MEMORY: SizeOption =
     SizeOption { name: "embed-model-memory-bytes", default: 512 * MIB, min: 16 * MIB, max: TIB };
 /// `--embed-step-tokens <n>`.
 pub(crate) const EMBED_STEP_TOKENS: &str = "embed-step-tokens";
 /// The tokens of a step by default.
-const EMBED_STEP_TOKENS_DEFAULT: u32 = 512;
+pub(crate) const EMBED_STEP_TOKENS_DEFAULT: u32 = 512;
 /// The fewest tokens a step takes: fewer would spend the step on its own bookkeeping.
 const EMBED_STEP_TOKENS_MIN: u32 = 16;
 /// The most tokens a step takes: the longest input of the models of the catalog.
 const EMBED_STEP_TOKENS_MAX: u32 = 8192;
-/// `--embed-query-cache-bytes <bytes>`.
-pub(crate) const EMBED_QUERY_CACHE_BYTES: &str = EMBED_QUERY_CACHE.name;
-/// `--embed-job-memory-bytes <bytes>`.
-pub(crate) const EMBED_JOB_MEMORY_BYTES: &str = EMBED_JOB_MEMORY.name;
 /// `--embed-model-memory-bytes <bytes>`.
 pub(crate) const EMBED_MODEL_MEMORY_BYTES: &str = EMBED_MODEL_MEMORY.name;
-/// `--embed-queue-bytes`: 64 MiB per core by default, from 1 MiB, a batch of texts, to 16 GiB.
-const EMBED_QUEUE: SizeOption =
-    SizeOption { name: "embed-queue-bytes", default: 64 * MIB, min: MIB, max: 16 * GIB };
-/// `--embed-queue-bytes <bytes>`.
-pub(crate) const EMBED_QUEUE_BYTES: &str = EMBED_QUEUE.name;
-/// `--embed-provider-fail-after <90s|30m|1h|2d>`.
-pub(crate) const EMBED_PROVIDER_FAIL_AFTER: &str = "embed-provider-fail-after";
-/// 15 minutes by default.
-const EMBED_PROVIDER_FAIL_AFTER_DEFAULT: std::time::Duration =
-    std::time::Duration::from_secs(15 * 60);
-/// From 1 minute, under which a provider's short outage fails the index, to 7 days.
-const EMBED_PROVIDER_FAIL_AFTER_RANGE: (u64, u64, &str, &str) = (60, 7 * 86_400, "1m", "7d");
 /// `--embed-provider-allowed-networks <cidr>,...`.
 pub(crate) const EMBED_PROVIDER_ALLOWED_NETWORKS: &str = "embed-provider-allowed-networks";
-
-/// `90`, `90s`, `30m`, `1h` or `2d` in seconds.
-fn duration_secs(text: &str) -> Option<u64> {
-    let (n, unit) = match text.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
-        Some((i, _)) => text.split_at(i),
-        None => (text, "s"),
-    };
-    let n: u64 = n.parse().ok()?;
-    let per = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3_600,
-        "d" => 86_400,
-        _ => return None,
-    };
-    n.checked_mul(per)
-}
-
-/// `--embed-provider-fail-after`, its default without it.
-fn fail_after(o: &Opts) -> Result<std::time::Duration, CliError> {
-    let Some(v) = o.get(EMBED_PROVIDER_FAIL_AFTER) else {
-        return Ok(EMBED_PROVIDER_FAIL_AFTER_DEFAULT);
-    };
-    let name = EMBED_PROVIDER_FAIL_AFTER;
-    let secs =
-        duration_secs(v).ok_or_else(|| CliError(format!("--{name}: `{v}` is not a duration")))?;
-    let (min, max, min_text, max_text) = EMBED_PROVIDER_FAIL_AFTER_RANGE;
-    if !(min..=max).contains(&secs) {
-        return err(format!("--{name}: `{v}` ({min_text} to {max_text})"));
-    }
-    Ok(std::time::Duration::from_secs(secs))
-}
 
 /// `--embed-provider-allowed-networks`: each network in CIDR notation, as it came.
 fn allowed_networks(o: &Opts) -> Result<Vec<String>, CliError> {
@@ -362,12 +258,8 @@ fn embed_opts(o: &Opts) -> Result<EmbedOpts, CliError> {
         },
     };
     Ok(EmbedOpts {
-        query_cache_bytes_per_core: size_option(o, &EMBED_QUERY_CACHE)?,
         step_tokens,
-        job_memory_bytes: size_option(o, &EMBED_JOB_MEMORY)?,
         model_memory_bytes: size_option(o, &EMBED_MODEL_MEMORY)?,
-        queue_bytes_per_core: size_option(o, &EMBED_QUEUE)?,
-        provider_fail_after: fail_after(o)?,
         provider_allowed_networks: allowed_networks(o)?,
         inference: inference_opts(o)?,
     })
@@ -461,12 +353,8 @@ pub const SQL_PORT: &str = "sql-port";
 pub const SQL_HBA_FILE: &str = "sql-hba-file";
 /// `--sql-password-file` (036 FR-002).
 pub const SQL_PASSWORD_FILE: &str = "sql-password-file";
-/// `--bi-port` (025 FR-070).
-pub const BI_PORT: &str = "bi-port";
 /// `--sql-bind` (025 FR-070).
 pub const SQL_BIND: &str = "sql-bind";
-/// `--flight-port` (025 FR-076).
-pub const FLIGHT_PORT: &str = "flight-port";
 /// `--tlsCertificateKeyFile`.
 pub const TLS_CERTIFICATE_KEY_FILE: &str = "tlsCertificateKeyFile";
 /// `--tlsPublicCertificateKeyFile`: the chain served by SNI to the names of its certificate (013
@@ -641,12 +529,9 @@ pub struct DevOpts {
     pub nodes: u16,
     /// Cores of each node.
     pub cores: u16,
-    /// Clients' port of the first node; node `k` listens on this one plus `k` (0: ports the
+    /// Port of SQL of the first node; node `k` listens on this one plus `k` (0: ports the
     /// system chooses).
     pub port: u16,
-    /// `--setParameter enableTestCommands=1`: `configureFailPoint`, for the drivers'
-    /// specification tests (002 T043).
-    pub test_commands: bool,
 }
 
 /// The subcommand `teseladb dev` runs each node of its cluster with, in a child process.
@@ -669,8 +554,6 @@ pub struct DevMember {
 /// One option of a subcommand: its name and whether it is a flag (it takes no value).
 type Spec = (&'static str, bool);
 
-/// `--net-xdp <interface>` (012 FR-033).
-pub(crate) const NET_XDP: &str = "net-xdp";
 /// `--idle-poll-us <µs>`: how long an idle shard polls before it sleeps.
 pub(crate) const IDLE_POLL_US: &str = "idle-poll-us";
 /// The longest idle poll `--idle-poll-us` takes: one second.
@@ -684,11 +567,9 @@ const START: &[Spec] = &[
     ("memory-limit", VALUE),
     ("direct-io", VALUE),
     (IDLE_POLL_US, VALUE),
-    (NET_XDP, VALUE),
     (BLOCK_COMPRESSOR, VALUE),
     ("cpu-list", VALUE),
     ("bind_ip", VALUE),
-    ("port", VALUE),
     ("peer-listen", VALUE),
     ("advertise", VALUE),
     ("admin-listen", VALUE),
@@ -697,10 +578,8 @@ const START: &[Spec] = &[
     (SQL_PORT, VALUE),
     (SQL_HBA_FILE, VALUE),
     (SQL_PASSWORD_FILE, VALUE),
-    (BI_PORT, VALUE),
     (SQL_STACK_SIZE.name, VALUE),
     (SQL_BIND, VALUE),
-    (FLIGHT_PORT, VALUE),
     ("join", VALUE),
     ("tags", VALUE),
     (NON_VOTING, FLAG),
@@ -709,13 +588,8 @@ const START: &[Spec] = &[
     (BOOTSTRAP_DIR, VALUE),
     ("insecure", FLAG),
     ("insecure-allow-remote", FLAG),
-    (ARCHIVE_URL, VALUE),
-    (EMBED_QUERY_CACHE_BYTES, VALUE),
     (EMBED_STEP_TOKENS, VALUE),
-    (EMBED_JOB_MEMORY_BYTES, VALUE),
     (EMBED_MODEL_MEMORY_BYTES, VALUE),
-    (EMBED_QUEUE_BYTES, VALUE),
-    (EMBED_PROVIDER_FAIL_AFTER, VALUE),
     (EMBED_PROVIDER_ALLOWED_NETWORKS, VALUE),
     (INFERENCE_THREADS, VALUE),
     (INFERENCE_CPU_LIST, VALUE),
@@ -729,7 +603,6 @@ const START: &[Spec] = &[
     ("quiet", FLAG),
     ("verbose", FLAG),
     ("maxConns", VALUE),
-    ("networkMessageCompressors", VALUE),
     (SET_PARAMETER, VALUE),
     (TLS_MODE, VALUE),
     (TLS_CERTIFICATE_KEY_FILE, VALUE),
@@ -739,11 +612,7 @@ const START: &[Spec] = &[
     (TLS_CRL_FILE, VALUE),
     (TLS_ALLOW_WITHOUT_CERTIFICATES, FLAG),
     (TLS_FIPS_MODE, FLAG),
-    (KEY_FILE, VALUE),
-    (CLUSTER_AUTH_MODE, VALUE),
     (REDACT_CLIENT_LOG_DATA, FLAG),
-    (NO_SCRIPTING, FLAG),
-    (JAVASCRIPT_ENABLED, VALUE),
     (ENABLE_ENCRYPTION, FLAG),
     (ENCRYPTION_KEY_FILE, VALUE),
     (ENCRYPTION_CIPHER_MODE, VALUE),
@@ -860,28 +729,6 @@ fn ocsp_enabled(o: &Opts) -> Result<bool, CliError> {
     Ok(on)
 }
 
-/// `--setParameter useInternalAuthzForX509` (013 FR-033).
-const USE_INTERNAL_AUTHZ_FOR_X509: &str =
-    teseladb_wire::commands::server_params::USE_INTERNAL_AUTHZ_FOR_X509;
-
-/// `--setParameter useInternalAuthzForX509=<bool>`: `true`, `false`, `1` or `0`, as the reference
-/// server 9.0.4 takes it (measured); false by default.
-fn use_internal_authz_for_x509(o: &Opts) -> Result<bool, CliError> {
-    let mut on = false;
-    for v in set_parameters(o, USE_INTERNAL_AUTHZ_FOR_X509) {
-        on = match v {
-            "true" | "1" => true,
-            "false" | "0" => false,
-            _ => {
-                return err(format!(
-                    "Bad value for parameter \"{USE_INTERNAL_AUTHZ_FOR_X509}\": Value is not a valid boolean"
-                ));
-            }
-        };
-    }
-    Ok(on)
-}
-
 /// `--setParameter auditAuthorizationSuccess=<bool>`, refused with the reference server's message
 /// when it is not a boolean (measured).
 fn authorization_success(o: &Opts) -> Result<Option<bool>, CliError> {
@@ -977,7 +824,7 @@ fn kmip_opts(o: &Opts, fips: bool) -> Result<Option<crate::kmip::KmipOpts>, CliE
 pub(crate) const SET_PARAMETER: &str = "setParameter";
 
 /// The values of `--setParameter <name>=<value>` for `name`, in order. An item without `=` is
-/// refused by [`test_commands`]' check of every item, so here it names nothing.
+/// refused by [`check_parameters`], so here it names nothing.
 fn set_parameters<'a>(o: &'a Opts, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
     o.get(SET_PARAMETER)
         .into_iter()
@@ -985,7 +832,7 @@ fn set_parameters<'a>(o: &'a Opts, name: &'a str) -> impl Iterator<Item = &'a st
         .filter_map(move |item| item.split_once('=').filter(|(n, _)| *n == name).map(|(_, v)| v))
 }
 /// The startup parameter of the mechanisms the node takes (013 FR-025).
-const AUTHENTICATION_MECHANISMS: &str = "authenticationMechanisms";
+pub const AUTHENTICATION_MECHANISMS: &str = "authenticationMechanisms";
 
 /// `--setParameter authenticationMechanisms=<names>`: the mechanisms, refused when one is not
 /// the reference server's. In FIPS mode SCRAM-SHA-1, which derives its key with MD5, is refused,
@@ -1048,146 +895,55 @@ fn oidc_providers(o: &Opts) -> Result<Option<String>, CliError> {
     Ok(out)
 }
 
-/// `--setParameter transactionLifetimeLimitSeconds` (008 FR-010).
-const TRANSACTION_LIFETIME: &str =
-    teseladb_wire::commands::server_params::TRANSACTION_LIFETIME_LIMIT_SECONDS;
-const TRANSACTION_LIFETIME_DEFAULT: i64 =
-    teseladb_wire::commands::server_params::TRANSACTION_LIFETIME_DEFAULT_SECS;
-/// `--setParameter maxConcurrentMultiDocumentTransactions` (008 FR-020).
-const MAX_TRANSACTIONS: &str =
-    teseladb_wire::commands::server_params::MAX_CONCURRENT_MULTI_DOCUMENT_TRANSACTIONS;
-const MAX_TRANSACTIONS_DEFAULT: i64 =
-    teseladb_wire::commands::server_params::MAX_CONCURRENT_TRANSACTIONS_DEFAULT;
+/// The parameters `--setParameter` takes.
+pub(crate) const PARAMETERS: [&str; 6] = [
+    AUTHENTICATION_MECHANISMS,
+    LDAP_CACHE_INTERVAL,
+    AWS_STS_URL,
+    OIDC_IDENTITY_PROVIDERS,
+    AUDIT_AUTHORIZATION_SUCCESS,
+    OCSP_ENABLED,
+];
 
-/// The integer of `--setParameter <name>=<n>` (`default` without one), at least `least`, with a
-/// reference replica set member 9.0.4's messages (measured).
-fn integer_parameter(o: &Opts, name: &str, default: i64, least: i64) -> Result<i64, CliError> {
-    let mut value = default;
-    for v in set_parameters(o, name) {
-        let bad = |why: String| err(format!("Bad value for parameter \"{name}\": {why}"));
-        value = match v.parse::<i32>() {
-            Ok(x) => i64::from(x),
-            Err(_) => return bad("Did not consume whole string.".to_owned()),
-        };
-        if value < least {
-            return bad(format!(
-                "Invalid value for parameter {name}: {value} is not greater than or equal to {least}"
-            ));
-        }
-    }
-    Ok(value)
-}
-
-/// The startup parameter that enables the test commands.
-pub(crate) const ENABLE_TEST_COMMANDS: &str = "enableTestCommands";
-/// A parameter that exists and cannot be set at startup (013 FR-030).
-const AUTH_SCHEMA_VERSION: &str = teseladb_wire::commands::server_params::AUTH_SCHEMA_VERSION;
-
-/// `--setParameter`: whether `enableTestCommands` is on; another parameter is refused, as
-/// the reference server refuses one it does not know.
-fn test_commands(o: &Opts) -> Result<bool, CliError> {
-    let mut on = false;
+/// Refuses an item of `--setParameter` without a value or with a name that is none of [`PARAMETERS`].
+fn check_parameters(o: &Opts) -> Result<(), CliError> {
     for item in o.get(SET_PARAMETER).into_iter().flat_map(|v| v.split('\n')) {
         match item.split_once('=') {
-            Some((ENABLE_TEST_COMMANDS, v)) => {
-                on = match v {
-                    "1" | "true" => true,
-                    "0" | "false" => false,
-                    _ => {
-                        return err(format!(
-                            "--setParameter {ENABLE_TEST_COMMANDS}: expected a boolean, got `{v}`"
-                        ));
-                    }
-                };
+            Some((name, _)) if PARAMETERS.contains(&name) => {}
+            Some((name, _)) => {
+                return err(format!("--{SET_PARAMETER}: unknown parameter `{name}`"));
             }
-            Some((
-                AUTHENTICATION_MECHANISMS
-                | LDAP_CACHE_INTERVAL
-                | AWS_STS_URL
-                | OIDC_IDENTITY_PROVIDERS
-                | AUDIT_AUTHORIZATION_SUCCESS
-                | OCSP_ENABLED
-                | USE_INTERNAL_AUTHZ_FOR_X509
-                | TRANSACTION_LIFETIME
-                | MAX_TRANSACTIONS,
-                _,
-            )) => {}
-            Some((AUTH_SCHEMA_VERSION, _)) => {
-                let msg = format!(
-                    "Cannot use --setParameter to set \"{AUTH_SCHEMA_VERSION}\" at startup"
-                );
-                return err(msg);
+            None => {
+                return err(format!("--{SET_PARAMETER}: expected <name>=<value>, got `{item}`"));
             }
-            Some((name, v)) => {
-                server_params::startup(name, v).map_err(CliError)?;
-            }
-            None => return err(format!("--setParameter: expected <name>=<value>, got `{item}`")),
         }
     }
-    Ok(on)
+    Ok(())
 }
 
-/// The other parameters of `--setParameter`, checked, in the order they were given (006 FR-037):
-/// those without a handling of their own above.
-fn startup_parameters(o: &Opts) -> Result<Vec<server_params::Startup>, CliError> {
-    const OWN: [&str; 10] = [
-        ENABLE_TEST_COMMANDS,
-        AUTHENTICATION_MECHANISMS,
-        LDAP_CACHE_INTERVAL,
-        AWS_STS_URL,
-        OIDC_IDENTITY_PROVIDERS,
-        AUDIT_AUTHORIZATION_SUCCESS,
-        OCSP_ENABLED,
-        USE_INTERNAL_AUTHZ_FOR_X509,
-        TRANSACTION_LIFETIME,
-        MAX_TRANSACTIONS,
-    ];
-    let mut out = Vec::new();
-    for item in o.get(SET_PARAMETER).into_iter().flat_map(|v| v.split('\n')) {
-        if let Some((name, v)) = item.split_once('=')
-            && !OWN.contains(&name)
-        {
-            out.push(server_params::startup(name, v).map_err(CliError)?);
-        }
-    }
-    Ok(out)
-}
+const DOCUMENTS: &str = "it was of the port of documents, which 1.0 does not have";
+/// The options of earlier versions that 1.0 does not have, and why (039 FR-004): one of them stops the start instead of
+/// being ignored.
+const RETIRED: &[(&str, &str)] = &[
+    ("port", "clients connect by the port of SQL, --sql-port"),
+    ("net-xdp", DOCUMENTS),
+    ("networkMessageCompressors", DOCUMENTS),
+    (KEY_FILE, "nodes authenticate with the certificates of the cluster"),
+    (CLUSTER_AUTH_MODE, "nodes authenticate with the certificates of the cluster"),
+    (NO_SCRIPTING, "1.0 does not run JavaScript"),
+    (JAVASCRIPT_ENABLED, "1.0 does not run JavaScript"),
+    (ARCHIVE_URL, "1.0 has no cold tier"),
+];
 
-const DEV: &[Spec] = &[("nodes", VALUE), ("cores", VALUE), ("port", VALUE), (SET_PARAMETER, VALUE)];
+const DEV: &[Spec] = &[("nodes", VALUE), ("cores", VALUE), ("port", VALUE)];
 const DEV_MEMBER_OPTS: &[Spec] = &[
     ("nodes", VALUE),
     ("cores", VALUE),
     ("port", VALUE),
-    (SET_PARAMETER, VALUE),
     ("member", VALUE),
     ("join", VALUE),
     ("seed", VALUE),
 ];
-
-/// Value of `--networkMessageCompressors` that turns compression off.
-const COMPRESSION_DISABLED: &str = "disabled";
-
-/// `--networkMessageCompressors`: names of compressors, or `disabled`.
-fn compressors(o: &Opts) -> Result<Vec<Compressor>, CliError> {
-    let names = match o.get("networkMessageCompressors") {
-        None => return Ok(DEFAULT_COMPRESSORS.to_vec()),
-        Some(_) => o.list("networkMessageCompressors"),
-    };
-    if names.len() == 1 && names[0] == COMPRESSION_DISABLED {
-        return Ok(Vec::new());
-    }
-    names
-        .iter()
-        .map(|n| {
-            Compressor::from_name(n).ok_or_else(|| {
-                CliError(format!(
-                    "--networkMessageCompressors: unknown compressor `{n}` (snappy, zstd, zlib or \
-                     disabled)"
-                ))
-            })
-        })
-        .collect()
-}
 
 /// `--maxConns`: a positive number.
 fn max_conns(o: &Opts) -> Result<usize, CliError> {
@@ -1209,14 +965,6 @@ struct Opts {
 impl Opts {
     fn get(&self, name: &str) -> Option<&str> {
         self.values.get(name).map(String::as_str)
-    }
-
-    /// A boolean option that is `default` when absent.
-    fn flag_or(&self, name: &str, default: bool) -> Result<bool, CliError> {
-        match self.get(name) {
-            None => Ok(default),
-            Some(_) => self.flag(name),
-        }
     }
 
     fn flag(&self, name: &str) -> Result<bool, CliError> {
@@ -1274,7 +1022,10 @@ fn parse_opts(args: &[String], specs: &[Spec]) -> Result<Opts, CliError> {
             None => (body, None),
         };
         let Some(&(spec, is_flag)) = specs.iter().find(|(s, _)| *s == name) else {
-            return err(format!("unknown option --{name}"));
+            return err(match RETIRED.iter().find(|(s, _)| *s == name) {
+                Some((_, why)) => format!("--{name} no longer exists: {why}"),
+                None => format!("unknown option --{name}"),
+            });
         };
         let value = match (is_flag, inline) {
             (_, Some(v)) => v,
@@ -1410,6 +1161,7 @@ fn log_level(o: &Opts) -> Result<Level, CliError> {
 
 fn start(o: &Opts) -> Result<StartOpts, CliError> {
     no_positional(o, "start")?;
+    check_parameters(o)?;
     let insecure = o.flag("insecure")?;
     let insecure_allow_remote = o.flag("insecure-allow-remote")?;
     if insecure_allow_remote && !insecure {
@@ -1419,9 +1171,6 @@ fn start(o: &Opts) -> Result<StartOpts, CliError> {
     let fips = tls.fips_mode;
     if insecure && tls != TlsOpts::default() {
         return err("--tls* options configure TLS, which --insecure turns off");
-    }
-    if insecure && o.get(KEY_FILE).is_some() {
-        return err("--keyFile turns authentication on, which --insecure turns off");
     }
     if insecure && o.get(BOOTSTRAP_DIR).is_some() {
         return err("--bootstrap-dir gives the PKI, which --insecure does not create");
@@ -1464,7 +1213,6 @@ fn start(o: &Opts) -> Result<StartOpts, CliError> {
         dbpath: o.path("dbpath").unwrap_or_else(|| PathBuf::from("./teseladb-data")),
         cores,
         bind_ip,
-        port: o.range("port", 27017, 0, u16::MAX)?,
         peer_listen,
         advertise,
         admin_listen,
@@ -1473,10 +1221,8 @@ fn start(o: &Opts) -> Result<StartOpts, CliError> {
         sql_port: o.range(SQL_PORT, crate::rel::DEFAULT_PORT, 0, u16::MAX)?,
         sql_hba_file: o.path(SQL_HBA_FILE),
         sql_password_file: o.path(SQL_PASSWORD_FILE),
-        bi_port: o.range(BI_PORT, crate::sql::listener::DEFAULT_SQL_PORT, 0, u16::MAX)?,
         sql_bind,
         sql_stack_size: size_option(o, &SQL_STACK_SIZE)? as usize,
-        flight_port: o.range(FLIGHT_PORT, crate::sql::flight::DEFAULT_FLIGHT_PORT, 0, u16::MAX)?,
         join: o.list("join"),
         tags: tags(&o.list("tags"))?,
         non_voting: o.flag(NON_VOTING)?,
@@ -1493,10 +1239,6 @@ fn start(o: &Opts) -> Result<StartOpts, CliError> {
                 .ok_or_else(|| CliError(format!("--direct-io: {v:?} is not auto, on or off")))?,
         },
         idle_poll_us: idle_poll_us(o.get(IDLE_POLL_US))?,
-        net_xdp: match o.get(NET_XDP) {
-            Some("") => return Err(CliError("--net-xdp: no interface given".to_owned())),
-            v => v.map(str::to_owned),
-        },
         block_codec: block_codec(o.get(BLOCK_COMPRESSOR))?,
         cpu_list: cpu_list(o.get("cpu-list"), cores)?,
         enroll_token: o.get(ENROLL_TOKEN).map(Password::from),
@@ -1509,26 +1251,7 @@ fn start(o: &Opts) -> Result<StartOpts, CliError> {
         logpath: o.path("logpath"),
         logappend: o.flag("logappend")?,
         max_conns: max_conns(o)?,
-        compressors: compressors(o)?,
-        test_commands: test_commands(o)?,
-        use_internal_authz_for_x509: use_internal_authz_for_x509(o)?,
-        key_file: o.path(KEY_FILE),
-        cluster_auth_mode: o.get(CLUSTER_AUTH_MODE).map(str::to_owned),
-        transaction_lifetime_secs: integer_parameter(
-            o,
-            TRANSACTION_LIFETIME,
-            TRANSACTION_LIFETIME_DEFAULT,
-            1,
-        )?,
-        max_concurrent_transactions: integer_parameter(
-            o,
-            MAX_TRANSACTIONS,
-            MAX_TRANSACTIONS_DEFAULT,
-            0,
-        )?,
-        startup_parameters: startup_parameters(o)?,
         redact_client_log_data: o.flag(REDACT_CLIENT_LOG_DATA)?,
-        no_scripting: o.flag(NO_SCRIPTING)? || !o.flag_or(JAVASCRIPT_ENABLED, true)?,
         // Passwords never stay in the options as given (they show in `Debug`).
         given: o
             .values
@@ -1546,17 +1269,8 @@ fn start(o: &Opts) -> Result<StartOpts, CliError> {
         aws_sts_url: aws_sts_url(o)?,
         oidc_providers: oidc_providers(o)?,
         mechanisms: mechanisms(o, fips)?,
-        archive_url: archive_url(o, insecure)?,
         embed: embed_opts(o)?,
     })
-}
-
-/// `--archive-url`, checked as the store reads it: an endpoint in clear only with `--insecure`.
-fn archive_url(o: &Opts, insecure: bool) -> Result<Option<String>, CliError> {
-    let Some(url) = o.get(ARCHIVE_URL) else { return Ok(None) };
-    teseladb_objstore::url::parse_archive_url(url, insecure)
-        .map_err(|e| CliError(e.to_string()))?;
-    Ok(Some(url.to_owned()))
 }
 
 fn dev(o: &Opts) -> Result<DevOpts, CliError> {
@@ -1564,8 +1278,7 @@ fn dev(o: &Opts) -> Result<DevOpts, CliError> {
     Ok(DevOpts {
         nodes: o.range("nodes", 3, 1, 7)?,
         cores: o.range("cores", 1, 1, 256)?,
-        port: o.range("port", 27017, 0, u16::MAX - 7)?,
-        test_commands: test_commands(o)?,
+        port: o.range("port", crate::rel::DEFAULT_PORT, 0, u16::MAX - 7)?,
     })
 }
 
@@ -1641,12 +1354,12 @@ pub static USAGE: std::sync::LazyLock<&'static str> =
 const USAGE_TEXT: &str = "\
 usage:
   teseladb start [--dbpath <dir>] [--cores <n>] [--memory-limit <bytes[K|M|G|T]>]
-                 [--direct-io auto|on|off] [--cpu-list <cpus>] [--net-xdp <interface>]
+                 [--direct-io auto|on|off] [--cpu-list <cpus>]
                  [--idle-poll-us <µs>]
                  [--${name:OPTION_BLOCK_COMPRESSOR} none|zlib|zstd|lz4]
-                 [--bind_ip <addr>] [--port <n>] [--http-bind <addr>,...] [--http-port <n>]
+                 [--bind_ip <addr>] [--http-bind <addr>,...] [--http-port <n>]
                  [--sql-bind <addr>,...] [--sql-port <n>] [--sql-hba-file <file>]
-                 [--sql-password-file <file>] [--bi-port <n>] [--flight-port <n>]
+                 [--sql-password-file <file>]
                  [--sql-stack-size <bytes[K|M|G|T]>]
                  [--peer-listen <ip:port>] [--advertise <ip|host>] [--admin-listen <ip:port>]
                  [--join <ip:port>,...] [--tags <key=value>,...] [--non-voting]
@@ -1654,21 +1367,46 @@ usage:
                  [--enroll-token <token>] [--bootstrap-dir <dir>]
                  [--tlsMode <mode>] [--tlsCertificateKeyFile <file>] [--tlsCAFile <file>]
                  [--tlsPublicCertificateKeyFile <file>]
-                 [--insecure [--insecure-allow-remote]] [--archive-url <s3://bucket/prefix?region=r|file:///path>]
-                 [--embed-query-cache-bytes <bytes[K|M|G|T]>] [--embed-step-tokens <n>]
-                 [--embed-job-memory-bytes <bytes[K|M|G|T]>]
-                 [--embed-model-memory-bytes <bytes[K|M|G|T]>] [--embed-queue-bytes <bytes[K|M|G|T]>]
-                 [--embed-provider-fail-after <90s|30m|1h|2d>]
+                 [--insecure [--insecure-allow-remote]]
+                 [--embed-step-tokens <n>] [--embed-model-memory-bytes <bytes[K|M|G|T]>]
                  [--embed-provider-allowed-networks <cidr>,...]
                  [--inference-threads <n>] [--inference-cpu-list <list>] [--inference-cpu-quota <1-100>%]
                  [--inference-memory-bytes <bytes[K|M|G|T]>] [--inference-job-threads <n>]
                  [--log-format text|json] [--config <file.yaml>]
                  [--logpath <file>] [--logappend] [--quiet | --verbose] [--maxConns <n>]
-                 [--networkMessageCompressors <zstd,snappy,zlib|disabled>]
-                 [--setParameter enableTestCommands=1]
-  teseladb dev [--nodes <1-7>] [--cores <n>] [--port <n>] [--setParameter enableTestCommands=1]
+                 [--setParameter <name>=<value>]...
+  teseladb dev [--nodes <1-7>] [--cores <n>] [--port <n>]
   teseladb admin [--node <ip:port>] [--format text|json] <subcommand>   (teseladb admin help)
   teseladb mcp --uri https://<node>:<port> [--tlsCAFile <pem>] [--tlsCertificateKeyFile <pem>]
   teseladb --version
   teseladb --help
 ";
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    fn refused(args: &[&str]) -> String {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        parse_with(&args, &|_| Ok(b"security:\n  keyFile: /k\n".to_vec())).expect_err("refused").0
+    }
+
+    #[test]
+    fn an_option_that_went_with_the_documents_says_so() {
+        for (name, why) in RETIRED {
+            let said = refused(&["start", &format!("--{name}"), "1"]);
+            assert_eq!(said, format!("--{name} no longer exists: {why}"));
+        }
+        assert!(refused(&["start", "--config", "/c"]).starts_with("--keyFile no longer exists"));
+        assert_eq!(refused(&["start", "--nothing"]), "unknown option --nothing");
+    }
+
+    #[test]
+    fn a_parameter_is_one_of_those_that_stay() {
+        let known = ["start", "--setParameter", "ocspEnabled=false"].map(str::to_owned);
+        assert!(matches!(parse(&known), Ok(Command::Start(o)) if o.tls.ocsp_disabled));
+        let gone = refused(&["start", "--setParameter", "enableTestCommands=1"]);
+        assert_eq!(gone, "--setParameter: unknown parameter `enableTestCommands`");
+    }
+}

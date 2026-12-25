@@ -20,7 +20,7 @@ pub fn cost_estimate(
     root: RootId,
     of: &Scanned<'_>,
 ) -> SqlResult<Option<IndexCost>> {
-    match (&of.index.extension, of.index.relam) {
+    match (&of.index.extension, of.index.method) {
         (Some(ExtensionMethod::Distance(method)), _) => distance_cost(p, root, of, method),
         (Some(ExtensionMethod::Search(_)), _) => search_cost(p, root, of).map(Some),
         (None, pg_am::BTREE_AM_OID) => btree_cost(p, root, of).map(Some),

@@ -4,9 +4,9 @@
 use std::rc::Rc;
 
 use teseladb_rel_catalog::coercion::{enforce_generic_type_consistency, is_polymorphic};
-use teseladb_rel_core::functions::F_ARRAY_APPEND;
+use teseladb_rel_core::functions::{self, F_ARRAY_APPEND};
 use teseladb_rel_core::ids::{CacheId, pg_aggregate as agg, pg_type};
-use teseladb_rel_core::{Oid, Row, SqlError, SqlResult};
+use teseladb_rel_core::{Oid, Row, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::{AggSplit, Aggref, Node};
 
 use crate::info::rel::{AggInfo, AggTransInfo};
@@ -101,7 +101,7 @@ fn mark(p: &mut Planner<'_>, root: RootId, aggref: &mut Aggref) -> SqlResult<()>
     let transno = match shared {
         Some(number) => number,
         None => {
-            note_partial(p, root, &state);
+            note_partial(p, root, &state)?;
             p.st[root].aggtransinfos.push(state);
             p.st[root].aggtransinfos.len() - 1
         }
@@ -115,15 +115,41 @@ fn mark(p: &mut Planner<'_>, root: RootId, aggref: &mut Aggref) -> SqlResult<()>
 }
 
 /// Whether the aggregates can be worked out by parts.
-fn note_partial(p: &mut Planner<'_>, root: RootId, state: &AggTransInfo) {
-    let root = &mut p.st[root];
-    if !state.combinefn_oid.is_valid() {
-        root.has_non_partial_aggs = true;
-    } else if state.aggtranstype == pg_type::INTERNALOID
-        && !(state.serialfn_oid.is_valid() && state.deserialfn_oid.is_valid())
-    {
-        root.has_non_serial_aggs = true;
+fn note_partial(p: &mut Planner<'_>, root: RootId, state: &AggTransInfo) -> SqlResult<()> {
+    if p.st[root].has_non_partial_aggs {
+        return Ok(());
     }
+    if !state.combinefn_oid.is_valid() {
+        p.st[root].has_non_partial_aggs = true;
+    } else if state.aggtranstype == pg_type::INTERNALOID {
+        let sent = state.serialfn_oid.is_valid() && state.deserialfn_oid.is_valid();
+        // The elements of the array go between processes in the binary form of their type.
+        let elements = state.serialfn_oid == functions::F_ARRAY_AGG_SERIALIZE
+            || state.deserialfn_oid == functions::F_ARRAY_AGG_DESERIALIZE;
+        if !sent || elements && !can_send(p.s, &state.args)? {
+            p.st[root].has_non_serial_aggs = true;
+        }
+    }
+    Ok(())
+}
+
+/// `agg_args_support_sendreceive`: whether the arguments of an aggregate can be sent and read again. An anonymous record
+/// cannot: who reads it does not know its columns.
+fn can_send(s: &mut Session, args: &[Node]) -> SqlResult<bool> {
+    for arg in args {
+        let Some(expr) = entry(arg).and_then(|e| e.expr.as_ref()) else { continue };
+        let of = expr_type(s, expr)?;
+        if of == pg_type::RECORDOID {
+            return Ok(false);
+        }
+        let row = s.need(CacheId::Typeoid, &[of.into()])?;
+        if !row.bool(pg_type::TYPBYVAL)?
+            && !(row.oid(pg_type::TYPSEND)?.is_valid() && row.oid(pg_type::TYPRECEIVE)?.is_valid())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `AggTransInfo` of a new aggregate.

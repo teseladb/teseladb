@@ -49,8 +49,11 @@ fn a_node_sets_itself_aside_from_its_peers_heartbeats_within_a_second() {
     peers.observe(NodeId(2), 100, later);
     peers.observe(NodeId(3), -90, later);
     assert!(peers.in_margin(later));
-    // A peer's newer sample replaces its older one.
-    peers.observe(NodeId(3), 300, later);
-    peers.observe(NodeId(2), 300, later);
-    assert!(!peers.in_margin(later));
+    // Newer samples that say more are frames that came late, until the older ones are out of the window.
+    let last = later + Nanos::from_millis(1_001);
+    for at in [later, last] {
+        peers.observe(NodeId(3), 300, at);
+        peers.observe(NodeId(2), 300, at);
+        assert_eq!(peers.in_margin(at), at == later);
+    }
 }

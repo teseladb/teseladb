@@ -237,6 +237,28 @@ fn the_objects_of_the_whole_cluster_are_locked_in_every_database() {
     other.send("rollback");
 }
 
+/// Who drops a membership of a role locks it for every database too, and lets go of what it locked.
+#[test]
+fn what_is_to_go_is_locked_and_released_where_it_is() {
+    use teseladb_rel_catalog::dependency::{Deletion, lock_to_drop, unlock_to_drop};
+    use teseladb_rel_catalog::forms::PgAuthMembers;
+    use teseladb_rel_catalog::object::ObjectAddress;
+    let mut c = Client::new();
+    let mut other = c.inside(Oid(1));
+    let address = ObjectAddress::new(PgAuthMembers::CATALOG, Oid(20000));
+    c.send("begin");
+    lock_to_drop(&mut c.session, address, Deletion::default()).expect("the lock");
+    other.send("set lock_timeout = 50");
+    other.send("begin");
+    let late = lock_to_drop(&mut other.session, address, Deletion::default());
+    assert_eq!(late.expect_err("it is taken").message, "canceling statement due to lock timeout");
+    other.send("rollback; begin");
+    unlock_to_drop(&mut c.session, address);
+    lock_to_drop(&mut other.session, address, Deletion::default()).expect("nobody has it");
+    other.send("rollback");
+    c.send("rollback");
+}
+
 #[test]
 fn the_catalogs_are_measured_one_by_one_until_none_is_left() {
     let mut c = Client::new();

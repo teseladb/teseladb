@@ -14,7 +14,6 @@ pub mod faults;
 pub mod history;
 pub mod net;
 pub mod node;
-pub mod objstore;
 pub mod registry;
 pub mod sql_session;
 pub mod trace;
@@ -203,7 +202,7 @@ pub fn run_with_checkers(
     (w.net.params.reorder, w.net.params.duplicate) = cfg.faults.net_disorder();
     w.provider_faults = cfg.faults.provider_faults();
     w.inference_faults = cfg.faults.inference_faults();
-    let window = cfg.sim_time.saturating_since(HEAL_PERIOD);
+    let window = cfg.sim_time.saturating_since(wl.heals_for(cfg.sim_time));
     let rate = f64::from(cfg.fault_rate_pct) / 100.0;
     let plan = faults::schedule(cfg.faults, nodes, cfg.cores, window, rate, &mut w.rng);
     let faulty = !plan.is_empty();

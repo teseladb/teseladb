@@ -71,6 +71,17 @@ pub fn put_float(n: f64, out: &mut Vec<u8>) {
     out.extend_from_slice(&bits.to_be_bytes());
 }
 
+/// Reads a float of [`put_float`].
+pub fn take_float(bytes: &mut &[u8]) -> Option<f64> {
+    let (digits, rest) = bytes.split_first_chunk::<8>()?;
+    *bytes = rest;
+    Some(match u64::from_be_bytes(*digits) {
+        u64::MAX => f64::NAN,
+        bits if bits >> 63 == 1 => f64::from_bits(bits & !(1 << 63)),
+        bits => f64::from_bits(!bits),
+    })
+}
+
 /// Bytes of any length: a zero is written `00 FF` and they end in `00 01`.
 pub fn put_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     out.reserve(bytes.len() + 2);

@@ -1,6 +1,7 @@
 //! What the handlers of access/{nbtree,hash,gist,gin,spgist,brin} of the reference (see NOTICE) say of their access methods:
 //! `GetIndexAmRoutine`, without the functions, which are of the store.
 
+use teseladb_rel_core::ids::pg_am;
 use teseladb_rel_core::ids::pg_type::INT4OID;
 use teseladb_rel_core::index_method::{ExtensionMethod, extension_method};
 use teseladb_rel_core::{CacheId, Oid, Session, SqlResult};
@@ -82,6 +83,25 @@ const NONE: IndexMethod = IndexMethod {
     storage: false,
     members: Members::Command,
 };
+
+/// The method of the initial catalogs with the handler of an access method: the method itself or, for one that a client made
+/// (`CREATE ACCESS METHOD`), the one it is another name of. `None` for the method of an extension.
+pub fn builtin_method(s: &mut Session, method: Oid) -> SqlResult<Option<Oid>> {
+    const BUILTIN: [(Oid, &str); 6] = [
+        (pg_am::BTREE_AM_OID, "bthandler"),
+        (pg_am::HASH_AM_OID, "hashhandler"),
+        (pg_am::GIST_AM_OID, "gisthandler"),
+        (pg_am::GIN_AM_OID, "ginhandler"),
+        (pg_am::SPGIST_AM_OID, "spghandler"),
+        (pg_am::BRIN_AM_OID, "brinhandler"),
+    ];
+    if BUILTIN.iter().any(|(oid, _)| *oid == method) {
+        return Ok(Some(method));
+    }
+    let row = s.need(CacheId::Amoid, &[method.into()])?;
+    let source = get_function(s, PgAm::of(&row)?.amhandler)?.prosrc;
+    Ok(BUILTIN.iter().find(|(_, handler)| *handler == source).map(|(oid, _)| *oid))
+}
 
 /// The method a handler makes (`pg_am.amhandler`).
 pub fn index_method(s: &mut Session, handler: Oid) -> SqlResult<IndexMethod> {

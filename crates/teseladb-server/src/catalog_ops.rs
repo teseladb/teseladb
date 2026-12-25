@@ -3,14 +3,12 @@
 //! is answered once this node's copy applied it, so the next command of the client sees it.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use teseladb_io::engine::answer::Sender;
 
-use teseladb_meta::catalog::{Catalog, CatalogCommand, CollectionEntry};
+use teseladb_meta::catalog::{CatalogCommand, CollectionEntry};
 use teseladb_meta::command::Group0Command;
 use teseladb_meta::group0::{Group0Error, Group0Result};
-use teseladb_meta::indexes::{IndexCommand, IndexEntry};
 use teseladb_meta::security::Principal;
 use teseladb_multiraft::{Done, OpError, OpId};
 use teseladb_types::{Bytes, DecodeError, Decoder, Encoder, NodeId};
@@ -20,26 +18,9 @@ use crate::coresm::CoreOutput;
 /// A catalog request of the node's handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogReq {
-    /// This node's copy of the catalog.
-    Read,
-    /// A change.
-    Write(CatalogCommand),
-    /// A change applied once for its request, which every node that proposes it makes the same (025 FR-019).
-    WriteOnce {
-        /// The request.
-        req: teseladb_meta::request::RequestId,
-        /// The change.
-        cmd: CatalogCommand,
-    },
     /// This node's copy of the cluster settings.
     Settings,
-    /// The secondary indexes of a collection in this node's copy (009).
-    Indexes(u32),
-    /// A change of the secondary indexes (009).
-    Index(IndexCommand),
-    /// The search indexes of a collection in this node's copy (011).
-    SearchIndexes(u32),
-    /// Settings changed together, each as it was read (`config.settings`, 007 FR-017).
+    /// Settings changed together, each as it was read (007 FR-017).
     SetSettings(Vec<teseladb_meta::command::SettingChange>),
     /// A change of a cluster setting.
     SetSetting {
@@ -48,56 +29,15 @@ pub enum CatalogReq {
         /// Value.
         value: Vec<u8>,
     },
-    /// The document of a user or role in this node's copy (013).
-    Principal {
-        /// User or role.
-        kind: Principal,
-        /// Database.
-        db: String,
-        /// Name.
-        name: String,
-    },
-    /// The document of `kind` whose `_id` has key `id` (an API key by its hash, 019 FR-016).
-    PrincipalById {
-        /// User, role or API key.
-        kind: Principal,
-        /// The key of its `_id`.
-        id: Vec<u8>,
-    },
-    /// The documents of the users or roles of a database, or of all (013).
-    Principals {
-        /// User or role.
-        kind: Principal,
-        /// Database; `None` for all.
-        db: Option<String>,
-    },
     /// A batch of changes of the users and roles, made idempotent by the caller (013).
     Security(Group0Command),
-    /// The documents of a collection of `config` generated from this node's copy (007).
-    Config(String),
     /// What a backup or a restore takes of this node's copy (039 FR-006): [`CatalogAnswer::Backup`].
     Backup,
-    /// The tenants of this node's copy (007 FR-025).
-    Tenants,
-    /// The catalog changes of this node's copy above a mark (014 FR-014).
-    Ddl(teseladb_hlc::Hlc),
-    /// An empty Group 0 entry, so that this node's copy reaches a newer mark (014 FR-014).
-    Tick,
-    /// Whether a node votes (`SetNodeVoting`, `replSetReconfig`, 025 FR-080).
-    SetNodeVoting {
-        /// The node.
-        node: teseladb_types::NodeId,
-        /// Whether it votes.
-        voting: bool,
-    },
     /// The cluster's archive keys of this node's copy, wrapped (025 FR-066): answered with
     /// [`CatalogAnswer::Dump`] of `ArchiveKeys::to_bytes`.
     ArchiveKeys,
     /// A `Group0Command::ArchiveKey` of this node: a new archive key or its wrapping of one.
     ArchiveKey(teseladb_meta::command::Group0Command),
-    /// The catalog of embedding models a tenant's search index commands check against, from this node's copy
-    /// (026 FR-017, FR-030).
-    EmbedCatalog(u32),
     /// The catalog of embedding models of this node's copy with the nodes that are not removed and the names of the
     /// pinning search indexes (026 FR-014, FR-015), answered with [`CatalogAnswer::EmbedModels`].
     EmbedModels,
@@ -114,33 +54,14 @@ pub enum CatalogReq {
 /// The answer to a [`CatalogReq`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogAnswer {
-    /// The catalog, shared with Group 0's state machine.
-    Catalog(Arc<Catalog>),
     /// The cluster settings.
     Settings(BTreeMap<Vec<u8>, Vec<u8>>),
-    /// The secondary indexes of a collection, and the pin of the read, which the operation
-    /// releases when it ends (009 FR-006).
-    Indexes(Vec<IndexEntry>, u64),
-    /// The search indexes of a collection, by name.
-    SearchIndexes(Vec<teseladb_meta::indexes::SearchIndexEntry>),
-    /// Documents of users or roles.
-    Principals(Vec<Vec<u8>>),
     /// The archive keys, encoded (`CatalogReq::ArchiveKeys`).
     Dump(Vec<u8>),
     /// What a backup or a restore takes of Group 0 (`CatalogReq::Backup`).
     Backup(Box<crate::backup::Group0Part>),
-    /// Documents of a generated collection of `config`, in BSON.
-    Documents(Vec<Vec<u8>>),
-    /// The tenants, by number, with their names and states, and whether every node reads the
-    /// entries that change a state (007 FR-027).
-    Tenants(Vec<(u32, String, teseladb_meta::tenants::TenantState)>, bool),
-    /// The catalog changes above a mark, the mark below which they are incomplete and the mark
-    /// of the last entry applied.
-    Ddl(Vec<teseladb_meta::ddl_log::DdlRecord>, teseladb_hlc::Hlc, teseladb_hlc::Hlc),
-    /// The catalog of embedding models of a tenant (`CatalogReq::EmbedCatalog`).
-    EmbedCatalog(Box<teseladb_wire::commands::search_indexes::EmbedCatalog>),
     /// The catalog of embedding models (026 FR-014).
-    EmbedModels(Box<teseladb_wire::commands::embedding_models::EmbedModelsView>),
+    EmbedModels(Box<crate::embed_models::EmbedModelsView>),
     /// The change was applied: the collection it created or found.
     Done(Option<CollectionEntry>),
     /// Group 0 refused the change.
@@ -183,7 +104,8 @@ fn error_code(e: Group0Error) -> u8 {
         Group0Error::NotEveryNodeRunsIt => 14,
         Group0Error::EmbeddingModel(_) => EMBEDDING_MODEL,
         Group0Error::EmbeddingProvider(_) => EMBEDDING_PROVIDER,
-        _ => 2,
+        Group0Error::NotBootstrapped => 2,
+        _ => OTHER,
     }
 }
 
@@ -191,6 +113,8 @@ fn error_code(e: Group0Error) -> u8 {
 const EMBEDDING_MODEL: u8 = 15;
 /// The code of a refusal of the embedding providers, followed by the provider error's own code.
 const EMBEDDING_PROVIDER: u8 = 16;
+/// The code of any other refusal, followed by its code in the snapshot of Group 0.
+const OTHER: u8 = 17;
 
 fn error_of(c: u8) -> Group0Error {
     match c {
@@ -235,6 +159,9 @@ pub fn encode_applied(a: Option<&Applied>) -> Vec<u8> {
                 }
                 Group0Error::EmbeddingProvider(p) => {
                     e.u8(p.code());
+                }
+                other if error_code(*other) == OTHER => {
+                    e.u8(teseladb_meta::request::error_code(*other));
                 }
                 _ => {}
             }
@@ -283,6 +210,11 @@ pub fn decode_applied(b: &[u8]) -> Result<Option<Applied>, DecodeError> {
                     let p = teseladb_meta::embedding_providers::ProviderError::from_code(d.u8()?)
                         .ok_or(DecodeError::InvalidValue { offset: at })?;
                     Group0Error::EmbeddingProvider(p)
+                }
+                OTHER => {
+                    let at = d.position();
+                    teseladb_meta::request::error_of(d.u8()?)
+                        .ok_or(DecodeError::InvalidValue { offset: at })?
                 }
                 c => error_of(c),
             };
@@ -622,9 +554,13 @@ mod tests {
         for c in cases {
             assert_eq!(decode_applied(&encode_applied(c.as_ref())), Ok(c));
         }
-        let other = Applied { index: 1, result: Err(Group0Error::BadSplit) };
-        let back = decode_applied(&encode_applied(Some(&other))).unwrap().unwrap();
-        assert_eq!(back.result, Err(Group0Error::NotBootstrapped));
+        // Whoever forwarded the change acts on what the leader says: a setting that changed meanwhile is read again,
+        // and a token that expired is told apart from one that was used.
+        for code in 0..=u8::MAX {
+            let Some(error) = teseladb_meta::request::error_of(code) else { continue };
+            let refused = Some(Applied { index: 1, result: Err(error) });
+            assert_eq!(decode_applied(&encode_applied(refused.as_ref())), Ok(refused));
+        }
         assert!(decode_applied(&[]).is_err());
         assert!(decode_applied(&[9]).is_err());
         assert!(decode_applied(&[UNAVAILABLE, 0]).is_err());

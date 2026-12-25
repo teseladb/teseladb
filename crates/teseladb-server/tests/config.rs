@@ -15,13 +15,14 @@ storage:
   dbPath: /var/lib/teseladb
 net:
   bindIp: localhost
-  port: 27018
 systemLog:
   destination: file
   path: /var/log/teseladb.log
   logAppend: true
   verbosity: 1
 teseladb:
+  sql:
+    port: 5433
   cores: 4
   memoryLimit: 6G
   directIo: off
@@ -50,7 +51,7 @@ fn with_file(args: &str, file: &str) -> Result<StartOpts, String> {
 fn every_key_of_the_file() {
     let o = with_file("start --config c.yaml", FULL).unwrap();
     assert_eq!(o.dbpath, PathBuf::from("/var/lib/teseladb"));
-    assert_eq!((o.bind_ip.as_str(), o.port), ("localhost", 27018));
+    assert_eq!((o.bind_ip.as_str(), o.sql_port), ("localhost", 5433));
     assert_eq!((o.logpath, o.logappend), (Some(PathBuf::from("/var/log/teseladb.log")), true));
     assert_eq!((o.log_level, o.log_format), (Level::Debug, Format::Json));
     assert_eq!(o.cores, Some(4));
@@ -66,10 +67,12 @@ fn every_key_of_the_file() {
 
 #[test]
 fn the_command_line_wins_over_the_file() {
-    let o =
-        with_file("start --port 1234 --config c.yaml --join 127.0.0.1:9 --log-format text", FULL)
-            .unwrap();
-    assert_eq!(o.port, 1234);
+    let o = with_file(
+        "start --sql-port 1234 --config c.yaml --join 127.0.0.1:9 --log-format text",
+        FULL,
+    )
+    .unwrap();
+    assert_eq!(o.sql_port, 1234);
     assert_eq!(o.join, ["127.0.0.1:9"]);
     assert_eq!(o.log_format, Format::Text);
     assert_eq!(o.dbpath, PathBuf::from("/var/lib/teseladb"), "the rest comes from the file");
@@ -77,9 +80,9 @@ fn the_command_line_wins_over_the_file() {
     let o =
         with_file("start --insecure --config c.yaml", "teseladb:\n  join: 127.0.0.1:5\n").unwrap();
     assert_eq!(o.join, ["127.0.0.1:5"]);
-    let secure = with_file("start --config c.yaml", "net:\n  port: 1\n").unwrap();
+    let secure = with_file("start --config c.yaml", "teseladb:\n  sql:\n    port: 1\n").unwrap();
     assert!(!secure.insecure);
-    assert_eq!(secure.port, 1);
+    assert_eq!(secure.sql_port, 1);
     // Quiet, verbosity 0 and null values add nothing.
     let o = with_file(
         "start --config c.yaml",
@@ -125,37 +128,20 @@ fn bad_files_are_usage_errors_that_name_the_file() {
 #[test]
 fn yaml_args_are_command_line_options() {
     assert_eq!(
-        yaml_args(b"net:\n  port: 27017\nteseladb:\n  insecure: false\n  join: [a, b]\n").unwrap(),
-        ["--port=27017", "--insecure=false", "--join=a,b"]
+        yaml_args(
+            b"net:\n  maxIncomingConnections: 9\nteseladb:\n  insecure: false\n  join: [a, b]\n"
+        )
+        .unwrap(),
+        ["--maxConns=9", "--insecure=false", "--join=a,b"]
     );
     assert_eq!(yaml_args(b"").unwrap(), Vec::<String>::new());
 }
 
 #[test]
 fn set_parameter_in_the_file() {
-    let file = "setParameter:\n  enableTestCommands: 1\n";
-    assert_eq!(yaml_args(file.as_bytes()), Ok(vec!["--setParameter=enableTestCommands=1".into()]));
-    assert!(with_file("start --insecure --config f", file).unwrap().test_commands);
-}
-
-#[test]
-fn the_parameters_of_the_sql_in_the_file() {
-    let file = "setParameter:\n  sqlEnabled: false\n  sqlBatchRows: 2048\n  sqlMaxConcurrentStatements: 4\n  \
-                sqlStatementMemoryLimitBytes: 1048576\n  sqlExchangeCreditBytes: 2097152\n  sqlStepBudgetMicros: 300\n  \
-                sqlShares: 50\n  sqlSchemaSampleSize: 10\n";
-    assert_eq!(
-        yaml_args(file.as_bytes()),
-        Ok(vec![
-            "--setParameter=sqlEnabled=false".into(),
-            "--setParameter=sqlBatchRows=2048".into(),
-            "--setParameter=sqlMaxConcurrentStatements=4".into(),
-            "--setParameter=sqlStatementMemoryLimitBytes=1048576".into(),
-            "--setParameter=sqlExchangeCreditBytes=2097152".into(),
-            "--setParameter=sqlStepBudgetMicros=300".into(),
-            "--setParameter=sqlShares=50".into(),
-            "--setParameter=sqlSchemaSampleSize=10".into(),
-        ])
-    );
+    let file = "setParameter:\n  ocspEnabled: false\n";
+    assert_eq!(yaml_args(file.as_bytes()), Ok(vec!["--setParameter=ocspEnabled=false".into()]));
+    assert!(with_file("start --config f", file).unwrap().tls.ocsp_disabled);
 }
 
 /// The security file of the battery's `enterprise-auth` and `enterprise-ldap-authz` (013 T036,
@@ -218,12 +204,8 @@ fn the_embedding_options_have_their_defaults() {
     assert_eq!(
         o.embed,
         EmbedOpts {
-            query_cache_bytes_per_core: 16 << 20,
             step_tokens: 512,
-            job_memory_bytes: 1 << 20,
             model_memory_bytes: 512 << 20,
-            queue_bytes_per_core: 64 << 20,
-            provider_fail_after: std::time::Duration::from_secs(15 * 60),
             provider_allowed_networks: Vec::new(),
             inference: PoolOpts {
                 threads: 0,
@@ -272,43 +254,21 @@ fn the_inference_options_from_the_command_line_or_the_file_within_their_limits()
     }
 }
 
-/// 026 T183 (FR-069, FR-079, FR-102): `--embed-queue-bytes`, `--embed-provider-fail-after` and
-/// `--embed-provider-allowed-networks`, from the command line or the `teseladb.embed` section, with their limits.
+/// 026 T183 (FR-079, FR-102): `--embed-provider-allowed-networks`, from the command line or the `teseladb.embed`
+/// section, with its limits.
 #[test]
-fn the_provider_options_from_the_command_line_or_the_file_within_their_limits() {
-    use std::time::Duration;
-    let o = with_file(
-        "start --embed-queue-bytes 128M --embed-provider-fail-after 30m \
-         --embed-provider-allowed-networks 10.1.0.0/16,fd00::/8",
-        "",
-    )
-    .unwrap();
-    assert_eq!(o.embed.queue_bytes_per_core, 128 << 20);
-    assert_eq!(o.embed.provider_fail_after, Duration::from_secs(30 * 60));
+fn the_networks_of_the_providers_from_the_command_line_or_the_file() {
+    let o = with_file("start --embed-provider-allowed-networks 10.1.0.0/16,fd00::/8", "").unwrap();
     assert_eq!(o.embed.provider_allowed_networks, ["10.1.0.0/16", "fd00::/8"]);
-    let file = "teseladb:\n  embed:\n    queueBytes: 1G\n    providerFailAfter: 2h\n    \
-                providerAllowedNetworks:\n      - 192.168.10.0/24\n      - 172.16.0.0/12\n";
+    let file = "teseladb:\n  embed:\n    providerAllowedNetworks:\n      \
+                - 192.168.10.0/24\n      - 172.16.0.0/12\n";
     assert_eq!(
         yaml_args(file.as_bytes()).unwrap(),
-        [
-            "--embed-queue-bytes=1G",
-            "--embed-provider-fail-after=2h",
-            "--embed-provider-allowed-networks=192.168.10.0/24,172.16.0.0/12",
-        ]
+        ["--embed-provider-allowed-networks=192.168.10.0/24,172.16.0.0/12"]
     );
     let o = with_file("start --config c.yaml", file).unwrap();
-    assert_eq!(o.embed.queue_bytes_per_core, 1 << 30);
-    assert_eq!(o.embed.provider_fail_after, Duration::from_secs(2 * 3600));
     assert_eq!(o.embed.provider_allowed_networks, ["192.168.10.0/24", "172.16.0.0/12"]);
     for (args, what) in [
-        ("--embed-queue-bytes 512K", "--embed-queue-bytes: `512K` (1M to 16G)"),
-        ("--embed-queue-bytes 17G", "--embed-queue-bytes: `17G` (1M to 16G)"),
-        ("--embed-provider-fail-after 30s", "--embed-provider-fail-after: `30s` (1m to 7d)"),
-        ("--embed-provider-fail-after 8d", "--embed-provider-fail-after: `8d` (1m to 7d)"),
-        (
-            "--embed-provider-fail-after soon",
-            "--embed-provider-fail-after: `soon` is not a duration",
-        ),
         (
             "--embed-provider-allowed-networks 10.0.0.0/33",
             "--embed-provider-allowed-networks: `10.0.0.0/33` is not a network in CIDR notation",
@@ -321,45 +281,23 @@ fn the_provider_options_from_the_command_line_or_the_file_within_their_limits() 
         let e = with_file(&format!("start {args}"), "").unwrap_err();
         assert!(e.contains(what), "{args}: {e}");
     }
-    let o = with_file("start --embed-queue-bytes 1M --embed-provider-fail-after 7d", "").unwrap();
-    assert_eq!(o.embed.queue_bytes_per_core, 1 << 20);
-    assert_eq!(o.embed.provider_fail_after, Duration::from_secs(7 * 86_400));
-    for opt in
-        ["--embed-queue-bytes", "--embed-provider-fail-after", "--embed-provider-allowed-networks"]
-    {
-        assert!(teseladb_server::cli::USAGE.contains(opt), "{opt} in the usage");
-    }
+    assert!(teseladb_server::cli::USAGE.contains("--embed-provider-allowed-networks"));
 }
 
 /// From the command line, with the units of `--memory-limit`, or from the `teseladb.embed`
 /// section of the file; the command line wins.
 #[test]
 fn the_embedding_options_from_the_command_line_or_the_file() {
-    let o = with_file(
-        "start --embed-query-cache-bytes 32M --embed-step-tokens 256 \
-         --embed-job-memory-bytes 2M --embed-model-memory-bytes 1G",
-        "",
-    )
-    .unwrap();
-    assert_eq!(o.embed.query_cache_bytes_per_core, 32 << 20);
+    let o = with_file("start --embed-step-tokens 256 --embed-model-memory-bytes 1G", "").unwrap();
     assert_eq!(o.embed.step_tokens, 256);
-    assert_eq!(o.embed.job_memory_bytes, 2 << 20);
     assert_eq!(o.embed.model_memory_bytes, 1 << 30);
-    let file = "teseladb:\n  embed:\n    queryCacheBytes: 8M\n    stepTokens: 1024\n    \
-                jobMemoryBytes: 524288\n    modelMemoryBytes: 2G\n";
+    let file = "teseladb:\n  embed:\n    stepTokens: 1024\n    modelMemoryBytes: 2G\n";
     assert_eq!(
         yaml_args(file.as_bytes()).unwrap(),
-        [
-            "--embed-query-cache-bytes=8M",
-            "--embed-step-tokens=1024",
-            "--embed-job-memory-bytes=524288",
-            "--embed-model-memory-bytes=2G",
-        ]
+        ["--embed-step-tokens=1024", "--embed-model-memory-bytes=2G"]
     );
     let o = with_file("start --config c.yaml", file).unwrap();
-    assert_eq!(o.embed.query_cache_bytes_per_core, 8 << 20);
     assert_eq!(o.embed.step_tokens, 1024);
-    assert_eq!(o.embed.job_memory_bytes, 512 << 10);
     assert_eq!(o.embed.model_memory_bytes, 2 << 30);
     let o = with_file("start --config c.yaml --embed-step-tokens 64", file).unwrap();
     assert_eq!(o.embed.step_tokens, 64);
@@ -415,30 +353,19 @@ fn the_node_carries_and_announces_the_default_model() {
 #[test]
 fn the_embedding_options_out_of_their_limits_are_usage_errors() {
     for (args, what) in [
-        ("--embed-query-cache-bytes 32K", "--embed-query-cache-bytes: `32K` (64K to 4G)"),
-        ("--embed-query-cache-bytes 5G", "--embed-query-cache-bytes: `5G` (64K to 4G)"),
-        ("--embed-query-cache-bytes 0", "--embed-query-cache-bytes: \"0\" is out of range"),
-        ("--embed-query-cache-bytes x", "--embed-query-cache-bytes: \"x\" is not a size"),
         ("--embed-step-tokens 15", "--embed-step-tokens: `15` (16 to 8192)"),
         ("--embed-step-tokens 8193", "--embed-step-tokens: `8193` (16 to 8192)"),
         ("--embed-step-tokens -1", "--embed-step-tokens: `-1` (16 to 8192)"),
-        ("--embed-job-memory-bytes 32K", "--embed-job-memory-bytes: `32K` (64K to 64M)"),
-        ("--embed-job-memory-bytes 65M", "--embed-job-memory-bytes: `65M` (64K to 64M)"),
         ("--embed-model-memory-bytes 8M", "--embed-model-memory-bytes: `8M` (16M to 1T)"),
         ("--embed-model-memory-bytes 2T", "--embed-model-memory-bytes: `2T` (16M to 1T)"),
+        ("--embed-model-memory-bytes 0", "--embed-model-memory-bytes: \"0\" is out of range"),
+        ("--embed-model-memory-bytes x", "--embed-model-memory-bytes: \"x\" is not a size"),
     ] {
         let e = with_file(&format!("start {args}"), "").unwrap_err();
         assert!(e.contains(what), "{args}: {e}");
     }
-    let o = with_file(
-        "start --embed-query-cache-bytes 64K --embed-step-tokens 8192 \
-         --embed-job-memory-bytes 64M --embed-model-memory-bytes 16M",
-        "",
-    )
-    .unwrap();
-    assert_eq!(o.embed.query_cache_bytes_per_core, 64 << 10);
+    let o = with_file("start --embed-step-tokens 8192 --embed-model-memory-bytes 16M", "").unwrap();
     assert_eq!(o.embed.step_tokens, 8192);
-    assert_eq!(o.embed.job_memory_bytes, 64 << 20);
     assert_eq!(o.embed.model_memory_bytes, 16 << 20);
     let e = with_file("start --config c.yaml", "teseladb:\n  embed:\n    stepTokens: 1\n");
     assert!(e.unwrap_err().contains("--embed-step-tokens: `1` (16 to 8192)"));
@@ -451,22 +378,4 @@ fn redaction_from_the_file_or_the_command_line() {
     assert!(with_file("start --config c.yaml", file).unwrap().redact_client_log_data);
     assert!(with_file("start --redactClientLogData", "").unwrap().redact_client_log_data);
     assert!(!with_file("start", "").unwrap().redact_client_log_data);
-}
-
-/// `--noscripting` and `security.javascriptEnabled: false` turn JavaScript off, and
-/// `getCmdLineOpts` shows `security.javascriptEnabled: false` for both (measured on a reference
-/// replica set member 9.0.4 started with `--noscripting` on 02-11; 016 FR-009).
-#[test]
-fn javascript_is_turned_off_from_the_file_or_the_command_line() {
-    let file = "security:\n  javascriptEnabled: false\n";
-    let from_file = with_file("start --config c.yaml", file).unwrap();
-    let from_flag = with_file("start --noscripting", "").unwrap();
-    for o in [&from_file, &from_flag] {
-        assert!(o.no_scripting);
-        let shown = format!("{:?}", teseladb_server::parsed_options(o));
-        assert!(shown.contains(r#"("javascriptEnabled", Boolean(false))"#), "{shown}");
-    }
-    assert!(!with_file("start", "").unwrap().no_scripting);
-    let on = with_file("start --config c.yaml", "security:\n  javascriptEnabled: true\n").unwrap();
-    assert!(!on.no_scripting);
 }

@@ -5,7 +5,7 @@
 //! order. A shard holds at most [`LOG_BOUND`] bytes of lines; past it lines are dropped and the
 //! next line written counts them ([`DROPPED`]).
 
-use std::collections::VecDeque;
+use std::collections::LinkedList;
 use std::fmt::{self, Display, Write as _};
 use std::io::Write;
 use std::str::FromStr;
@@ -23,7 +23,7 @@ pub const RAM_LOG_LINES: usize = 1024;
 #[derive(Debug, Default)]
 struct RamLog {
     total: i64,
-    lines: VecDeque<String>,
+    lines: LinkedList<String>,
 }
 
 impl RamLog {
@@ -41,9 +41,9 @@ impl RamLog {
 }
 
 /// The process's log (`getLog: "global"`).
-static RECENT: Mutex<RamLog> = Mutex::new(RamLog { total: 0, lines: VecDeque::new() });
+static RECENT: Mutex<RamLog> = Mutex::new(RamLog { total: 0, lines: LinkedList::new() });
 /// The warnings written before the node was ready (`getLog: "startupWarnings"`).
-static STARTUP: Mutex<RamLog> = Mutex::new(RamLog { total: 0, lines: VecDeque::new() });
+static STARTUP: Mutex<RamLog> = Mutex::new(RamLog { total: 0, lines: LinkedList::new() });
 /// Whether the node finished starting.
 static STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -76,8 +76,10 @@ pub struct Pending {
     pub attr: String,
 }
 
-/// Lines waiting for the node's loop to write them, with their severity.
-static PENDING: Mutex<Vec<(Level, Pending)>> = Mutex::new(Vec::new());
+/// Lines waiting for the node's loop to write them, with their severity. Every core adds to them, and they outlive a node
+/// that ends in a process that goes on (the tests start several): each one has its own memory, because a buffer that grows
+/// would ask the core that made it, which may be gone.
+static PENDING: Mutex<LinkedList<(Level, Pending)>> = Mutex::new(LinkedList::new());
 
 /// Keeps a warning for [`drain`].
 pub fn defer(line: Pending) {
@@ -86,7 +88,7 @@ pub fn defer(line: Pending) {
 
 /// Keeps a line of severity `level` for [`drain`].
 pub fn defer_at(level: Level, line: Pending) {
-    PENDING.lock().unwrap_or_else(PoisonError::into_inner).push((level, line));
+    PENDING.lock().unwrap_or_else(PoisonError::into_inner).push_back((level, line));
 }
 
 /// Keeps a line of severity `level` saying that `what` failed with `error`, for [`drain`]: the failure of a step

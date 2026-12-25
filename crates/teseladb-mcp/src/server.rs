@@ -1,22 +1,23 @@
 //! The MCP server behind `POST /mcp` (FR-019 to FR-024, contract `mcp-server.md`): revisions
-//! with and without `initialize`, sessions whose id names the node that keeps them, the tools
-//! filtered by `mcpOptions`, the resources and the exports, without I/O.
+//! with and without `initialize`, sessions whose id names the node that keeps them, the tool and
+//! the resources, without I/O.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use teseladb_http::http1::Request;
 use teseladb_http::server::Response;
 use teseladb_json::{Object, Value, to_string};
 use teseladb_rest::api::{Executor, header};
 
-use crate::calls::{Ctx, Limits, call};
+use crate::calls::{Limits, sql};
 use crate::jsonrpc::{
     ErrorObject, INVALID_PARAMS, Id, Incoming, METHOD_NOT_FOUND, Message, error_response, read,
     response,
 };
 use crate::resources;
-use crate::tools::{TOOLS, allowed, check_args, listing, tool};
+use crate::tools::{SQL, check_args, listing};
 use crate::untrusted::wrap;
 use crate::versions::{
     PROTOCOL_VERSION_HEADER, RESULT_COMPLETE, RESULT_TYPE, Revision, discover_result,
@@ -36,16 +37,12 @@ const CACHE_PRIVATE: &str = "private";
 pub const SESSION_HEADER: &str = "Mcp-Session-Id";
 /// The server's name in `serverInfo`.
 pub const SERVER_NAME: &str = "teseladb";
-/// How long a session lives without use, and an export.
+/// How long a session lives without use.
 pub const IDLE_MS: u64 = 60 * 60 * 1000;
 
 /// What the server needs of the node's options (`mcpOptions`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
-    /// Only tools that read.
-    pub read_only: bool,
-    /// Destructive tools allowed.
-    pub allow_destructive: bool,
     /// The limits of a call.
     pub limits: Limits,
 }
@@ -56,13 +53,17 @@ struct Session {
     last_use_ms: u64,
 }
 
-/// The sessions and exports of one node; each lock is held only to read or change them, never
-/// while a command runs.
+/// A call that runs: the id of its session and its own.
+type Running = (String, Id);
+
+/// The sessions of one node and their calls; each lock is held only to read or change them, never while a statement runs.
 #[derive(Debug, Default)]
 pub struct Server {
     node: u64,
     sessions: Mutex<BTreeMap<String, Session>>,
-    exports: Mutex<BTreeMap<String, (String, u64)>>,
+    /// What stops each call that runs. Who has the id of a session may stop its calls: it is 128 random bits that only its
+    /// client got.
+    running: Mutex<BTreeMap<Running, Arc<AtomicBool>>>,
 }
 
 /// The parts of one HTTP request the server reads.
@@ -73,6 +74,8 @@ pub struct Call<'a, E: Executor + ?Sized> {
     pub options: Options,
     /// The time now.
     pub now_ms: u64,
+    /// Stops the statement of the request when it turns true, as when its client leaves.
+    pub given_up: Arc<AtomicBool>,
     /// 16 random bytes per draw.
     pub random: &'a mut dyn FnMut() -> [u8; 16],
     /// The `notifications/progress` of the call, which go before its result in an event stream
@@ -102,7 +105,7 @@ fn accepts_events(req: &Request) -> bool {
     header(req, "Accept").is_some_and(|a| a.contains(teseladb_http::sse::EVENT_STREAM))
 }
 
-/// The node in session or export id `id` (`<node>.<random>`).
+/// The node in session id `id` (`<node>.<random>`).
 pub fn node_of(id: &str) -> Option<u64> {
     id.split_once('.').and_then(|(n, _)| n.parse().ok())
 }
@@ -112,17 +115,6 @@ pub const CANCELLED: &str = "notifications/cancelled";
 /// The field of `_meta` that asks for `notifications/progress`.
 pub const PROGRESS_TOKEN: &str = "progressToken";
 
-/// The `comment` of the commands of request `id` of `connection_id`: what `currentOp` finds to
-/// cancel it.
-#[must_use]
-pub fn operation_tag(connection_id: &str, id: &Id) -> String {
-    let id = match id {
-        Id::Number(n) => n.to_string(),
-        Id::String(s) => format!("\"{s}\""),
-    };
-    format!("mcp:{connection_id}:{id}")
-}
-
 fn id_of(v: &Value) -> Option<Id> {
     match v {
         Value::String(s) => Some(Id::String(s.clone())),
@@ -131,21 +123,7 @@ fn id_of(v: &Value) -> Option<Id> {
     }
 }
 
-/// Kills the operations whose `comment` is `tag`, with `currentOp` and `killOp` and the
-/// credential of the request that cancels.
-fn cancel<E: Executor + ?Sized>(exec: &mut E, tag: &str) {
-    let find = teseladb_bson::Document::new().with("currentOp", 1).with("command.comment", tag);
-    let r = exec.run("admin", find);
-    let Some(teseladb_bson::Value::Array(ops)) = r.get("inprog") else { return };
-    for op in ops {
-        if let Some(opid) = op.as_document().and_then(|d| d.get("opid")) {
-            let kill = teseladb_bson::Document::new().with("killOp", 1).with("op", opid.clone());
-            let _ = exec.run("admin", kill);
-        }
-    }
-}
-
-/// `notifications/progress` of `token` after `n` documents.
+/// `notifications/progress` of `token` after `n` rows.
 fn progress_note(token: &Value, n: u64) -> Value {
     let mut p = Object::new();
     p.insert(PROGRESS_TOKEN, token.clone());
@@ -157,16 +135,10 @@ fn progress_note(token: &Value, n: u64) -> Value {
     Value::Object(m)
 }
 
-/// The notification that the tools a session sees changed (`listChanged`, FR-023).
-pub const TOOLS_LIST_CHANGED: &str =
-    r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
-
 fn capabilities() -> Object {
-    let mut list = Object::new();
-    list.insert("listChanged", Value::Bool(true));
     let mut c = Object::new();
-    c.insert("tools", Value::Object(list.clone()));
-    c.insert("resources", Value::Object(list));
+    c.insert("tools", Value::Object(Object::new()));
+    c.insert("resources", Value::Object(Object::new()));
     c
 }
 
@@ -177,10 +149,9 @@ impl Server {
         Server { node, ..Server::default() }
     }
 
-    /// Forgets the sessions and exports idle for an hour.
+    /// Forgets the sessions idle for an hour.
     pub fn expire(&self, now_ms: u64) {
         lock(&self.sessions).retain(|_, s| now_ms.saturating_sub(s.last_use_ms) < IDLE_MS);
-        lock(&self.exports).retain(|_, (_, at)| now_ms.saturating_sub(*at) < IDLE_MS);
     }
 
     /// The answer to `req` on `/mcp`.
@@ -276,11 +247,10 @@ impl Server {
         let (id, method, params) = match m {
             Message::Request { id, method, params } => (id, method, params),
             Message::Notification { method, params } if method == CANCELLED => {
-                let connection_id =
-                    session.map_or_else(|| format!("{}.stateless", self.node), |(s, _)| s.clone());
-                let request = params.as_ref().and_then(|p| p.get("requestId")).cloned();
-                if let Some(rid) = request.and_then(|v| id_of(&v)) {
-                    cancel(c.exec, &operation_tag(&connection_id, &rid));
+                let request = params.as_ref().and_then(|p| p.get("requestId")).and_then(id_of);
+                // Without a session, a client stops a call by closing its request.
+                if let (Some((sid, _)), Some(rid)) = (session, request) {
+                    self.cancel(sid, rid);
                 }
                 return None;
             }
@@ -320,38 +290,22 @@ impl Server {
         };
         let empty = Object::new();
         let p = params.as_ref().unwrap_or(&empty);
-        let connection_id =
-            session.map_or_else(|| format!("{}.stateless", self.node), |(s, _)| s.clone());
         let result = match method.as_str() {
             "server/discover" => {
                 Ok(discover_result(capabilities(), SERVER_NAME, env!("CARGO_PKG_VERSION")))
             }
             "ping" => Ok(Object::new()),
             "tools/list" => {
-                let o = c.options;
-                let tools: Vec<Value> = TOOLS
-                    .iter()
-                    .filter(|t| allowed(t, o.read_only, o.allow_destructive))
-                    .map(|t| Value::Object(listing(t)))
-                    .collect();
                 let mut r = Object::new();
-                r.insert("tools", Value::Array(tools));
+                r.insert("tools", Value::Array(vec![Value::Object(listing())]));
                 Ok(r)
             }
-            "tools/call" => self.tools_call(p, &connection_id, &id, c),
-            "resources/list" => Ok(resources::list(lock(&self.exports).keys())),
+            "tools/call" => self.tools_call(p, session.map(|(sid, _)| sid.as_str()), &id, c),
+            "resources/list" => Ok(resources::list()),
             "resources/templates/list" => Ok(resources::templates()),
             "resources/read" => {
                 let uri = p.get("uri").and_then(Value::as_str).unwrap_or_default();
-                let mut ctx = Ctx {
-                    exec: &mut *c.exec,
-                    limits: c.options.limits,
-                    connection_id: &connection_id,
-                    comment: None,
-                    on_batch: None,
-                };
-                let export = |name: &str| lock(&self.exports).get(name).map(|(d, _)| d.clone());
-                resources::read(uri, &mut ctx, &c.options, revision, &export)
+                resources::read(uri, &c.options.limits, revision)
             }
             _ => Err(ErrorObject::new(METHOD_NOT_FOUND, format!("Method not found: {method}"))),
         };
@@ -376,32 +330,32 @@ impl Server {
         }
     }
 
+    /// Stops call `id` of session `sid`, if it runs.
+    fn cancel(&self, sid: &str, id: Id) {
+        if let Some(stop) = lock(&self.running).remove(&(sid.to_owned(), id)) {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn tools_call<E: Executor + ?Sized>(
         &self,
         p: &Object,
-        connection_id: &str,
+        session: Option<&str>,
         id: &Id,
         c: &mut Call<'_, E>,
     ) -> Result<Object, ErrorObject> {
+        let invalid = |m: String| ErrorObject::new(INVALID_PARAMS, m);
         let name = p.get("name").and_then(Value::as_str).unwrap_or_default();
-        let unknown = || ErrorObject::new(INVALID_PARAMS, format!("Tool {name} not found"));
-        let t = tool(name).ok_or_else(unknown)?;
-        if !allowed(t, c.options.read_only, c.options.allow_destructive) {
-            return Err(unknown());
+        if name != SQL {
+            return Err(invalid(format!("Tool {name} not found")));
         }
         let empty = Object::new();
         let args = match p.get("arguments") {
             None => &empty,
             Some(Value::Object(a)) => a,
-            Some(_) => {
-                return Err(ErrorObject::new(
-                    INVALID_PARAMS,
-                    "Invalid params: arguments must be an object",
-                ));
-            }
+            Some(_) => return Err(invalid("Invalid params: arguments must be an object".into())),
         };
-        check_args(t, args)
-            .map_err(|m| ErrorObject::new(INVALID_PARAMS, format!("Invalid params: {m}")))?;
+        check_args(args).map_err(|m| invalid(format!("Invalid params: {m}")))?;
         let token = p.get("_meta").and_then(|m| m.get(PROGRESS_TOKEN)).cloned();
         let (kept, stream) = (&mut c.progress, &mut c.stream);
         let mut tell = |n: u64| {
@@ -412,43 +366,26 @@ impl Server {
                 None => kept.push(note),
             }
         };
-        let mut ctx = Ctx {
-            exec: &mut *c.exec,
-            limits: c.options.limits,
-            connection_id,
-            comment: Some(operation_tag(connection_id, id)),
-            on_batch: Some(&mut tell),
-        };
-        let outcome = call(&mut ctx, name, args);
-        drop(ctx);
+        let running = session.map(|sid| (sid.to_owned(), id.clone()));
+        if let Some(key) = &running {
+            lock(&self.running).insert(key.clone(), c.given_up.clone());
+        }
+        let outcome = sql(&mut *c.exec, c.options.limits, args, &mut tell);
+        if running.is_some_and(|key| lock(&self.running).remove(&key).is_none()) {
+            // It was cancelled, and the next message of its batch was not.
+            c.given_up.store(false, Ordering::Relaxed);
+        }
         let mut r = Object::new();
         match outcome {
             Ok(out) => {
-                let mut content = vec![text(&out.summary)];
-                if let Some(data) = &out.data {
-                    content.push(text(&wrap(data, c.random)));
-                }
-                if let Some((title, data)) = out.export {
-                    let export = format!(
-                        "{}.{}",
-                        self.node,
-                        title.replace(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-', "-")
-                    );
-                    let uri = format!("exported-data://{export}");
-                    lock(&self.exports).insert(export.clone(), (data, c.now_ms));
-                    content.push(text(&format!("Exported data is available at {uri}")));
-                }
+                let content = vec![text(&out.summary), text(&wrap(&out.data, c.random))];
                 r.insert("content", Value::Array(content));
-                if crate::tools::output_schema(t).is_some() {
-                    r.insert("structuredContent", Value::Object(out.structured));
-                }
+                r.insert("structuredContent", Value::Object(out.structured));
                 r.insert("isError", Value::Bool(false));
             }
             Err(msg) => {
-                r.insert(
-                    "content",
-                    Value::Array(vec![text(&format!("Error running {name}: {msg}"))]),
-                );
+                let content = vec![text(&format!("Error running {name}: {msg}"))];
+                r.insert("content", Value::Array(content));
                 r.insert("isError", Value::Bool(true));
             }
         }

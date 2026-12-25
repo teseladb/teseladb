@@ -28,8 +28,8 @@ WORK=${PGO_WORK:-/work/pgo}
 OUT=${PGO_OUT:-/work/out}
 SCENARIOS=${PGO_SCENARIOS:-ycsb-a ycsb-b ycsb-c ycsb-d ycsb-e ycsb-f crud aggregate txn}
 # The instrumented node is several times slower than a release one: with the benches' own
-# million records, the index build of the aggregate scenario passes its client's wait for an
-# answer. The profile is of the code the load runs, which a tenth of the records runs too.
+# million records, the load of each scenario takes longer than what it times. The profile is of the
+# code the load runs, which a tenth of the records runs too.
 RECORDS=${PGO_RECORDS:-100000}
 PORT=${PGO_PORT:-27217}
 GLIBC=${PGO_GLIBC:-}
@@ -43,11 +43,11 @@ fail() { echo "pgo: $*" >&2; exit 1; }
 # The node on its own data, its pid in a file.
 start_node() {
   rm -rf "$WORK/data" && mkdir -p "$WORK/data"
-  "$1" start --insecure --cores 2 --dbpath "$WORK/data" --port "$PORT" \
+  "$1" start --insecure --cores 2 --dbpath "$WORK/data" --sql-port "$PORT" \
     --peer-listen 127.0.0.1:0 --admin-listen 127.0.0.1:0 >"$WORK/node.log" 2>&1 &
   echo $! >"$WORK/node.pid"
   for _ in $(seq 1 120); do
-    # Ready once its client port takes connections.
+    # Ready once its port of SQL takes connections; the bench waits for the cluster to be made.
     if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then return 0; fi
     kill -0 "$(cat "$WORK/node.pid")" 2>/dev/null || break
     sleep 1

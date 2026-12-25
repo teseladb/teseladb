@@ -5,7 +5,9 @@ pub(crate) mod check;
 mod effect;
 mod functions;
 mod generated;
+mod lent;
 mod library;
+mod own;
 mod settings;
 mod show;
 mod state;
@@ -23,11 +25,15 @@ mod zone;
 use teseladb_rel_core::{Libraries, Oid, Session, SqlResult};
 use teseladb_rel_nodes::hooks::{Settings, WrittenNumbers};
 
+pub(crate) use check::{clean_ascii, split};
+pub(crate) use effect::severity;
 pub use functions::FUNCTIONS;
+pub use lent::Lent;
 pub use library::load;
+pub(crate) use settings::{of_another, of_database};
 pub use show::{by_name, show, show_desc, show_of_plans};
-pub(crate) use state::boot_values;
 pub use state::{Action, Change, begin_level, check_name, end_level, reset_all, set};
+pub(crate) use state::{boot_values, borrow, lend};
 pub use statement::{report_changes, set_from_client, set_statement, set_transaction_modes};
 pub use system::{alter, reload};
 pub use table::{Context, Source};
@@ -69,6 +75,17 @@ pub(crate) fn install(s: &mut Session) {
 pub fn start_cluster(s: &mut Session) -> SqlResult<()> {
     install(s);
     system::start(s)
+}
+
+/// How many seconds a client has to prove who it is, by the settings of the cluster (`authentication_timeout`).
+#[must_use]
+pub fn login_seconds(settings: &[(String, String)]) -> u64 {
+    const USUAL: i32 = 60;
+    const MOST: i32 = 600;
+    let given =
+        settings.iter().find(|(name, _)| name.eq_ignore_ascii_case("authentication_timeout"));
+    let seconds = given.and_then(|(_, value)| units::parse_int(value, Some(table::Unit::S)).ok());
+    seconds.unwrap_or(USUAL).clamp(1, MOST).unsigned_abs().into()
 }
 
 /// The variables of a session that starts, for a role that is already authenticated: those of the cluster, those the client

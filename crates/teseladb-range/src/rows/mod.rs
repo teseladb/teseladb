@@ -455,6 +455,12 @@ fn compact(values: &mut Vec<(u32, IntentOp)>, keep: &[u32]) {
     values.retain(|_| it.next().unwrap_or(true));
 }
 
+/// Faulty variant (009 T028): a key that has to be absent, as an entry of a unique index, is taken as free though another
+/// transaction has its write on it.
+pub(crate) fn taken_as_free(w: &RowWrite) -> bool {
+    cfg!(teseladb_bug = "unique_ignores_intents") && w.expect == Expect::Absent
+}
+
 /// Checks a write and gives the change it makes.
 ///
 /// # Errors
@@ -462,7 +468,7 @@ fn compact(values: &mut Vec<(u32, IntentOp)>, keep: &[u32]) {
 /// Why it cannot be made.
 pub fn write(current: &Current, by: &Writer, w: &RowWrite) -> Result<Change, Refusal> {
     let held = holders(current, by.txn, w.mode);
-    if !held.is_empty() {
+    if !held.is_empty() && !taken_as_free(w) {
         return Err(Refusal::Held(held));
     }
     let (writer, mut row) = parts(current);

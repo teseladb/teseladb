@@ -27,6 +27,7 @@ pub const FUNCTIONS: &[(&str, PgFn)] = &[
     ("pg_stat_get_lock", locks),
     ("pg_stat_get_slru", caches),
     ("pg_stat_get_archiver", archiver),
+    ("pg_stat_get_recovery_prefetch", prefetch),
     ("pg_stat_get_replication_slot", slot),
     ("pg_stat_get_subscription_stats", subscription),
 ];
@@ -232,6 +233,17 @@ fn archiver(s: &mut Session, _: &mut FnCall<'_>) -> Given {
     let none = || Some(Datum::Int8(0));
     let row = vec![none(), None, None, none(), None, None, at(reset)];
     anonymous(s, &desc, Row(row)).map(Some)
+}
+
+/// A node does not read its log ahead.
+fn prefetch(s: &mut Session, call: &mut FnCall<'_>) -> Given {
+    const COUNTS: usize = 6;
+    const DISTANCES: usize = 3;
+    let mut row = vec![at(fetch(s, Kind::Prefetch.whole())?.map_or(0, |c| c.get(0)))];
+    row.extend([const { Some(Datum::Int8(0)) }; COUNTS]);
+    row.extend([const { Some(Datum::Int4(0)) }; DISTANCES]);
+    call.state.set.rows = Some(vec![Row(row)]);
+    Ok(None)
 }
 
 /// Some counters from the place 1 on, between the first column and the moment of the reset.

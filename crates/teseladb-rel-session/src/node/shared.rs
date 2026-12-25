@@ -26,7 +26,9 @@ pub(super) fn all(cluster: &Rc<dyn Cluster>, prefix: &[u8]) -> SqlResult<Vec<(Ve
     loop {
         let mut client = Client::new(cluster.clone());
         let (rows, next) = client.latest((&from, &end), PAGE, false)?;
-        out.extend(rows.into_iter().map(|(key, v)| (key[prefix.len()..].to_vec(), v.bytes)));
+        out.extend(
+            rows.into_iter().map(|(key, v)| (key[prefix.len()..].to_vec(), v.bytes.to_vec())),
+        );
         match next {
             Some(at) => from = at,
             None => return Ok(out),

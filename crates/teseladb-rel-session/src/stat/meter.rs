@@ -78,6 +78,8 @@ pub struct Meter {
     /// The errors that ask the client to try again: another transaction was first, or a deadlock.
     again: [u64; 2],
     temporary: u64,
+    /// The tokens of the texts that a model embedded.
+    embedded: u64,
 }
 
 impl Meter {
@@ -89,6 +91,7 @@ impl Meter {
         self.rollbacks += other.rollbacks;
         self.again.iter_mut().zip(other.again).for_each(|(n, more)| *n += more);
         self.temporary += other.temporary;
+        self.embedded += other.embedded;
     }
 }
 
@@ -138,6 +141,11 @@ pub(super) fn ended(s: &mut Session, commit: bool) {
 /// So many bytes were written to temporary files.
 pub(super) fn spilled(s: &mut Session, bytes: u64) {
     s.slot::<Own>().meter.temporary += bytes;
+}
+
+/// A model embedded a text of so many tokens.
+pub fn embedded(s: &mut Session, tokens: u64) {
+    s.slot::<Own>().meter.embedded += tokens;
 }
 
 /// Gives the node what the session did.
@@ -242,6 +250,11 @@ impl Meters {
         for (d, m) in all() {
             let _ = writeln!(out, "{name}{{database={d}}} {}", m.temporary);
         }
+        let name = "teseladb_sql_embedded_tokens_total";
+        head(&mut out, name, "counter", "Tokens of the texts that a model embedded.");
+        for (d, m) in all() {
+            let _ = writeln!(out, "{name}{{database={d}}} {}", m.embedded);
+        }
         out
     }
 }
@@ -307,6 +320,7 @@ mod tests {
         let mut second = meter("SELECT", 900);
         second.errors.insert("23".into(), 2);
         (second.rollbacks, second.again, second.temporary) = (3, [4, 5], 8192);
+        second.embedded = 12;
         all.add(Oid(5), ("shop".into(), second));
         all.waited(1500);
         let one = Activity { database: Oid(5), state: State::Idle, ..Activity::default() };
@@ -322,6 +336,7 @@ mod tests {
         has(&text, "teseladb_sql_lock_wait_seconds_sum 1.500000");
         has(&text, "teseladb_sql_lock_wait_seconds_bucket{le=\"10\"} 1");
         has(&text, "teseladb_sql_temp_bytes_total{database=\"shop\"} 8192");
+        has(&text, "teseladb_sql_embedded_tokens_total{database=\"shop\"} 12");
         assert!(!text.contains(OTHER), "{text}");
     }
 

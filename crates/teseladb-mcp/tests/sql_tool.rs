@@ -1,58 +1,15 @@
-//! The `sql` tool (025 FR-075): a read-only statement sent with the `sql` command, its rows read across `getMore`s
-//! on `$cmd.sql`, the limit of their bytes, its data given as untrusted, and what it refuses before sending.
+//! The `sql` tool (036 FR-013): what it asks of the node, its rows across batches, the limits of rows, bytes and time, and
+//! what it refuses before sending.
 
-use std::collections::VecDeque;
+mod common;
 
-use teseladb_bson::{Document, extjson};
-use teseladb_http::http1::Request;
-use teseladb_http::server::Response;
+use common::{Asked, Fake, batch, refusal};
 use teseladb_json::{Object, Value, parse};
-use teseladb_mcp::calls::{Ctx, Limits, Output, call};
-use teseladb_mcp::tools::{TOOLS, listing};
-use teseladb_rest::api::Executor;
+use teseladb_mcp::calls::{Limits, Output, sql};
+use teseladb_mcp::tools::{check_args, input_schema, listing, output_schema};
+use teseladb_rest::statement::Ask;
 
-#[derive(Default)]
-struct Fake {
-    script: VecDeque<Document>,
-    ran: Vec<Document>,
-}
-
-fn d(t: &str) -> Document {
-    extjson::parse(t).expect("extended JSON")
-}
-
-impl Executor for Fake {
-    fn run(&mut self, _: &str, command: Document) -> Document {
-        self.ran.push(command);
-        self.script.pop_front().unwrap_or_else(|| d(r#"{"ok":1.0}"#))
-    }
-    fn node(&self) -> u64 {
-        7
-    }
-    fn cursor_ns(&mut self, _: i64) -> Option<String> {
-        None
-    }
-    fn object_id(&mut self) -> [u8; 12] {
-        [0xab; 12]
-    }
-    fn forward(&mut self, _: u64, _: &Request) -> Option<Response> {
-        None
-    }
-    fn random(&mut self, out: &mut [u8]) {
-        out.fill(1);
-    }
-    fn now_ms(&self) -> u64 {
-        0
-    }
-    fn principal(&self) -> String {
-        String::new()
-    }
-    fn run_internal(&mut self, db: &str, command: Document) -> Document {
-        self.run(db, command)
-    }
-}
-
-const LIMITS: Limits = Limits { max_documents: 100, max_bytes: 1 << 20, max_time_ms: 500 };
+const LIMITS: Limits = Limits { max_rows: 3, max_bytes: 1 << 20, max_time_ms: 500 };
 
 fn args(json: &str) -> Object {
     match parse(json.as_bytes()).expect("JSON") {
@@ -61,102 +18,106 @@ fn args(json: &str) -> Object {
     }
 }
 
-fn run(
-    script: Vec<Document>,
-    limits: Limits,
-    json: &str,
-) -> (Result<Output, String>, Vec<Document>) {
-    let mut f = Fake { script: script.into(), ..Fake::default() };
-    let mut c = Ctx { exec: &mut f, limits, connection_id: "7.s", comment: None, on_batch: None };
-    let out = call(&mut c, "sql", &args(json));
-    drop(c);
-    (out, f.ran)
+/// The answer of a call, and how many rows it said it had after each batch.
+fn call(node: &mut Fake, limits: Limits, json: &str) -> (Result<Output, String>, Vec<u64>) {
+    let args = args(json);
+    check_args(&args).expect("the arguments of the schema");
+    let mut told = Vec::new();
+    let out = sql(node, limits, &args, &mut |n| told.push(n));
+    (out, told)
 }
 
-fn first_word(cmd: &Document) -> String {
-    cmd.iter().next().map(|(k, _)| k.to_owned()).unwrap_or_default()
+const SELECT: &str = r#"{"database":"shop","sql":"select n, t from kept"}"#;
+
+fn with_text(text: &str) -> String {
+    let text = teseladb_json::to_string(&Value::from(text)).unwrap();
+    format!(r#"{{"database":"db","sql":{text}}}"#)
 }
 
-#[test]
-fn the_tool_is_listed_as_read_only() {
-    let tool = TOOLS.iter().find(|t| t.name == "sql").expect("the sql tool");
-    assert!(tool.read_only && !tool.destructive);
-    let listed = listing(tool);
-    let hints = listed.get("annotations").and_then(Value::as_object).expect("annotations");
-    assert_eq!(hints.get("readOnlyHint"), Some(&Value::Bool(true)));
+fn applied(out: &Output) -> Vec<&str> {
+    let limits = out.structured.get("appliedLimits").and_then(Value::as_array).unwrap();
+    limits.iter().filter_map(Value::as_str).collect()
 }
 
-#[test]
-fn a_statement_runs_and_its_rows_are_read_across_its_cursor() {
-    let first = d(
-        r#"{"cursor":{"id":{"$numberLong":"5"},"ns":"shop.$cmd.sql","firstBatch":[{"country":"ES","n":2}]},
-            "columns":[{"name":"country","type":"Utf8"},{"name":"n","type":"Int64"}],"ok":1.0}"#,
-    );
-    let next =
-        d(r#"{"cursor":{"id":{"$numberLong":"0"},"nextBatch":[{"country":"FR","n":1}]},"ok":1.0}"#);
-    let (out, ran) = run(
-        vec![first, next],
-        LIMITS,
-        r#"{"database":"shop","sql":"SELECT country, count(*) AS n FROM orders GROUP BY country"}"#,
-    );
-    let out = out.expect("the call answers");
-    assert_eq!(ran.iter().map(first_word).collect::<Vec<_>>(), ["sql", "getMore"]);
-    assert_eq!(ran[1].get("collection"), Some(&teseladb_bson::Value::from("$cmd.sql")));
-    assert_eq!(out.structured.get("count").and_then(Value::as_i64), Some(2));
-    let columns = out.structured.get("columns").and_then(Value::as_array).expect("the columns");
-    let names: Vec<&str> =
-        columns.iter().filter_map(|c| c.get("name").and_then(Value::as_str)).collect();
-    assert_eq!(names, ["country", "n"]);
-    assert!(
-        out.data.as_deref().is_some_and(|d| d.contains("FR")),
-        "the rows go in the untrusted block"
-    );
+fn count(out: &Output) -> Option<i64> {
+    out.structured.get("count").and_then(Value::as_i64)
 }
 
 #[test]
-fn the_bytes_of_the_rows_are_limited() {
-    let rows = d(
-        r#"{"cursor":{"id":0,"firstBatch":[{"t":"xxxxxxxxxxxxxxxxxxxxxxxx"},{"t":"y"}]},"ok":1.0}"#,
+fn the_rows_are_read_across_batches() {
+    let mut node = Fake::with([Ok(batch(1..=2, 5)), Ok(batch(3..=3, 0))]);
+    let (out, told) = call(&mut node, LIMITS, SELECT);
+    let out = out.unwrap();
+    let ask = Ask {
+        text: "select n, t from kept".into(),
+        batch: 4,
+        limit: Some(500),
+        read_only: true,
+        ..Ask::default()
+    };
+    assert_eq!(node.asked, [Asked::Run("shop".into(), ask), Asked::Next(5, 2)]);
+    assert_eq!(told, [2, 3]);
+    assert_eq!(out.data, r#"[{"n":1,"t":"t1"},{"n":2,"t":null},{"n":3,"t":"t3"}]"#);
+    let structured = teseladb_json::to_string(&Value::Object(out.structured)).unwrap();
+    let expected = format!(
+        r#"{{"columns":[{{"name":"n","type":"integer"}},{{"name":"t","type":"text"}}],"rows":{},"count":3,"appliedLimits":[]}}"#,
+        out.data
     );
-    let (out, _) = run(
-        vec![rows],
-        LIMITS,
-        r#"{"database":"db","sql":"SELECT t FROM c","responseBytesLimit":10}"#,
-    );
-    let applied = out.expect("answers").structured.get("appliedLimits").cloned();
-    assert_eq!(applied, Some(Value::Array(vec![Value::from("tool.responseBytesLimit")])));
+    assert_eq!(structured, expected);
+    assert_eq!(out.summary, "Returning 3 rows.");
 }
 
 #[test]
-fn a_statement_that_is_not_a_read_is_refused_before_it_is_sent() {
-    for query in
-        ["DELETE FROM c", "insert into c values (1)", "  drop table c", "COPY c TO STDOUT", ""]
-    {
-        let (out, ran) =
-            run(Vec::new(), LIMITS, &format!(r#"{{"database":"db","sql":{}}}"#, quote(query)));
-        assert!(out.is_err(), "{query}");
-        assert!(ran.is_empty(), "{query} was sent");
-    }
-    for query in [
-        "select 1",
-        "WITH x AS (SELECT 1) SELECT * FROM x",
-        "EXPLAIN SELECT 1",
-        "SHOW TABLES",
-        "  -- note\nSELECT 1",
+fn a_result_has_at_most_the_rows_of_the_configuration() {
+    // The rest are in the same batch.
+    let mut node = Fake::with([Ok(batch(1..=4, 0))]);
+    let out = call(&mut node, LIMITS, SELECT).0.unwrap();
+    assert_eq!((count(&out), applied(&out)), (Some(3), vec!["config.maxRowsPerQuery"]));
+    assert_eq!(out.summary, "Returning 3 rows. There are more that do not fit.");
+    assert_eq!(node.asked.len(), 1, "a statement without rows left has no cursor to end");
+    // They are in its cursor, which ends.
+    let mut node = Fake::with([Ok(batch(1..=4, 9))]);
+    let out = call(&mut node, LIMITS, SELECT).0.unwrap();
+    assert_eq!((count(&out), applied(&out)), (Some(3), vec!["config.maxRowsPerQuery"]));
+    assert_eq!(node.asked[1..], [Asked::Kill(9)]);
+}
+
+#[test]
+fn a_result_has_at_most_the_bytes_of_the_call_or_of_the_configuration() {
+    // The brackets are 2, and each row with its comma, 17.
+    for (max_bytes, asked, expected, limit) in [
+        (36, "", 2, "config.maxBytesPerQuery"),
+        (35, "", 1, "config.maxBytesPerQuery"),
+        (1 << 20, r#","responseBytesLimit":36"#, 2, "tool.responseBytesLimit"),
+        (36, r#","responseBytesLimit":37"#, 2, "config.maxBytesPerQuery"),
+        (36, r#","responseBytesLimit":0"#, 0, "tool.responseBytesLimit"),
     ] {
-        let (out, _) = run(
-            vec![d(r#"{"cursor":{"id":0,"firstBatch":[]},"ok":1.0}"#)],
-            LIMITS,
-            &format!(r#"{{"database":"db","sql":{}}}"#, quote(query)),
-        );
-        assert!(out.is_ok(), "{query}");
+        let mut node = Fake::with([Ok(batch(1..=3, 9))]);
+        let json = format!(r#"{{"database":"shop","sql":"select 1"{asked}}}"#);
+        let out = call(&mut node, Limits { max_bytes, ..LIMITS }, &json).0.unwrap();
+        let what = format!("{max_bytes}{asked}");
+        assert_eq!((count(&out), applied(&out)), (Some(expected), vec![limit]), "{what}");
+        assert_eq!(node.asked[1..], [Asked::Kill(9)], "{what}");
     }
 }
 
 #[test]
-fn comments_nested_or_not_cannot_hide_the_first_word() {
-    // The node's tokenizer nests block comments: what follows the first `*/` of a nested one is still comment.
-    for query in [
+fn a_limit_of_time_of_zero_leaves_that_of_the_role() {
+    let mut node = Fake::default();
+    call(&mut node, Limits { max_time_ms: 0, ..LIMITS }, SELECT).0.unwrap();
+    let Asked::Run(_, ask) = &node.asked[0] else { panic!("{:?}", node.asked) };
+    assert_eq!(ask.limit, None);
+}
+
+#[test]
+fn a_statement_that_does_not_read_is_refused_before_it_is_sent() {
+    for text in [
+        "DELETE FROM c",
+        "insert into c values (1)",
+        "  drop table c",
+        "COPY c TO STDOUT",
+        "",
+        // The comments nest, so what follows the first end of a nested one is still a comment.
         "/* /* */ SELECT */ DELETE FROM c",
         "/* a /* b /* c */ SELECT */ SELECT */ DROP TABLE c",
         "/* not closed SELECT 1",
@@ -166,93 +127,77 @@ fn comments_nested_or_not_cannot_hide_the_first_word() {
         "--",
         "/**/",
     ] {
-        let (out, ran) =
-            run(Vec::new(), LIMITS, &format!(r#"{{"database":"db","sql":{}}}"#, quote(query)));
-        assert!(out.is_err(), "{query}");
-        assert!(ran.is_empty(), "{query} was sent");
+        let mut node = Fake::default();
+        let out = call(&mut node, LIMITS, &with_text(text)).0;
+        assert!(out.is_err_and(|e| e.contains("only reads")), "{text}");
+        assert!(node.asked.is_empty(), "{text}");
     }
-    for query in [
+    for text in [
+        "select 1",
+        "WITH x AS (SELECT 1) SELECT * FROM x",
+        "EXPLAIN SELECT 1",
+        "show server_version",
+        "table kept",
+        "values (1)",
+        "  -- note\nSELECT 1",
         "/* DELETE */ SELECT 1",
         "/* /* DELETE */ DROP */ SELECT 1",
         "-- DELETE\n/* x */  SELECT 1",
         "/*a*//*b*/WITH x AS (SELECT 1) SELECT * FROM x",
     ] {
-        let (out, _) = run(
-            vec![d(r#"{"cursor":{"id":0,"firstBatch":[]},"ok":1.0}"#)],
-            LIMITS,
-            &format!(r#"{{"database":"db","sql":{}}}"#, quote(query)),
-        );
-        assert!(out.is_ok(), "{query}");
+        let mut node = Fake::default();
+        assert!(call(&mut node, LIMITS, &with_text(text)).0.is_ok(), "{text}");
     }
 }
 
 #[test]
 fn the_parameters_go_with_the_statement() {
-    let (out, ran) = run(
-        vec![d(r#"{"cursor":{"id":0,"firstBatch":[]},"columns":[],"ok":1.0}"#)],
-        LIMITS,
-        r#"{"database":"db","sql":"SELECT a FROM c WHERE a > $1 AND b = $2","parameters":[5,"x"]}"#,
-    );
-    assert!(out.is_ok());
+    let mut node = Fake::default();
+    let json = r#"{"database":"db","sql":"select $1","parameters":[5,"it's; drop table c",null,true,[1,2],{"$numberLong":"7"}]}"#;
+    call(&mut node, LIMITS, json).0.unwrap();
+    let Asked::Run(_, ask) = &node.asked[0] else { panic!("{:?}", node.asked) };
+    let given: Vec<Option<&str>> = ask.values.iter().map(Option::as_deref).collect();
+    let array = Some(r#"{"1","2"}"#);
     assert_eq!(
-        ran[0].get("parameters"),
-        Some(&teseladb_bson::Value::Array(vec![
-            teseladb_bson::Value::Int32(5),
-            teseladb_bson::Value::from("x"),
-        ]))
+        given,
+        [Some("5"), Some("it's; drop table c"), None, Some("true"), array, Some("7")]
     );
-    let (out, ran) =
-        run(Vec::new(), LIMITS, r#"{"database":"db","sql":"SELECT 1","parameters":5}"#);
-    assert!(out.is_err(), "parameters that are not an array");
-    assert!(ran.is_empty());
+    assert_eq!(ask.text, "select $1");
+    // One that no value has.
+    let mut node = Fake::default();
+    let json = r#"{"database":"db","sql":"select $1","parameters":[{"$numberLong":"x"}]}"#;
+    assert!(call(&mut node, LIMITS, json).0.is_err() && node.asked.is_empty());
 }
 
-/// 026 FR-061, FR-107: the vector functions, the search functions and a vector parameter go to the node in the `sql`
-/// command of the connection's credential, so they take the command's privileges; the node's `Unauthorized` for a
-/// collection the credential cannot `find` is the call's error.
 #[test]
-fn a_vector_statement_takes_the_privileges_of_the_command() {
-    let refused =
-        || d(r#"{"ok":0.0,"errmsg":"not authorized on shop","code":13,"codeName":"Unauthorized"}"#);
-    for (sql, parameters) in [
-        (
-            "SELECT _id FROM docs ORDER BY vec_cosine_distance(emb, $1) LIMIT 3",
-            r#","parameters":[[1, 2]]"#,
-        ),
-        ("SELECT emb, vec_norm(emb) AS n FROM docs", ""),
-        ("SELECT _id, score FROM vector_search('docs', 'vi', '[1, 2]', 3)", ""),
-    ] {
-        let (out, ran) = run(
-            vec![refused()],
-            LIMITS,
-            &format!(r#"{{"database":"shop","sql":{}{parameters}}}"#, quote(sql)),
-        );
-        assert!(out.expect_err("refused").contains("not authorized"), "{sql}");
-        assert_eq!(ran.len(), 1, "{sql}");
-        assert_eq!(ran[0].get("sql"), Some(&teseladb_bson::Value::from(sql)));
-        if !parameters.is_empty() {
-            let vector = teseladb_bson::Value::Array(vec![
-                teseladb_bson::Value::Int32(1),
-                teseladb_bson::Value::Int32(2),
-            ]);
-            assert_eq!(
-                ran[0].get("parameters"),
-                Some(&teseladb_bson::Value::Array(vec![vector])),
-                "{sql}"
-            );
-        }
+fn an_error_of_the_node_is_that_of_the_call() {
+    let failed = || Err(refusal("permission denied for table kept"));
+    for answers in [vec![failed()], vec![Ok(batch(1..=1, 5)), failed()]] {
+        let out = call(&mut Fake::with(answers), LIMITS, SELECT).0;
+        assert_eq!(out, Err("permission denied for table kept".to_owned()));
     }
 }
 
 #[test]
-fn an_error_of_the_node_is_the_calls_error() {
-    let refused = d(
-        r#"{"ok":0.0,"errmsg":"syntax error at line 1, column 8","code":9,"codeName":"FailedToParse"}"#,
-    );
-    let (out, _) = run(vec![refused], LIMITS, r#"{"database":"db","sql":"SELECT FROM"}"#);
-    assert!(out.expect_err("refused").contains("syntax error"));
-}
-
-fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n"))
+fn the_tool_says_that_it_only_reads_and_what_it_takes() {
+    let listed = listing();
+    let hints = listed.get("annotations").unwrap();
+    assert_eq!(hints.get("readOnlyHint"), Some(&Value::Bool(true)));
+    assert_eq!(hints.get("destructiveHint"), Some(&Value::Bool(false)));
+    let required = input_schema().get("required").cloned();
+    assert_eq!(required, Some(Value::Array(vec!["database".into(), "sql".into()])));
+    assert_eq!(output_schema().get("additionalProperties"), Some(&Value::Bool(false)));
+    for (json, fault) in [
+        ("{}", "argument database is required"),
+        (r#"{"database":"db"}"#, "argument sql is required"),
+        (r#"{"database":"db","sql":1}"#, "argument sql has the wrong type"),
+        (r#"{"database":"db","sql":"","parameters":5}"#, "argument parameters has the wrong type"),
+        (
+            r#"{"database":"db","sql":"","responseBytesLimit":-1}"#,
+            "argument responseBytesLimit has the wrong type",
+        ),
+        (r#"{"database":"db","sql":"","readOnly":false}"#, "unknown argument readOnly"),
+    ] {
+        assert_eq!(check_args(&args(json)), Err(fault.to_owned()), "{json}");
+    }
 }

@@ -158,14 +158,15 @@ fn origins_of(s: &mut Session, portal: &Portal) -> SqlResult<Vec<(Oid, i16)>> {
 
 pub(crate) fn origins_of_command(s: &mut Session, command: &Node) -> SqlResult<Vec<(Oid, i16)>> {
     match command {
-        Node::FetchStmt(n) => match portal::get(s, n.portalname.as_deref().unwrap_or_default()) {
-            Some(of) => origins_of(s, &of),
-            None => Ok(Vec::new()),
-        },
-        Node::ExecuteStmt(n) => match prepare::find(s, n.name.as_deref().unwrap_or_default()) {
-            Some(prepared) => origins_of_source(s, &prepared.source),
-            None => Ok(Vec::new()),
-        },
+        Node::FetchStmt(n) => {
+            let name = n.portalname.as_deref().unwrap_or_default();
+            let of = portal::get(s, name).ok_or_else(|| portal::undefined(name))?;
+            origins_of(s, &of)
+        }
+        Node::ExecuteStmt(n) => {
+            let prepared = prepare::need(s, n.name.as_deref().unwrap_or_default())?;
+            origins_of_source(s, &prepared.source)
+        }
         _ => Ok(Vec::new()),
     }
 }

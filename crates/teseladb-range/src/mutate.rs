@@ -8,6 +8,7 @@
 use teseladb_hlc::Hlc;
 
 use crate::command::{Command, DedupKey, DedupRecord, Put};
+use crate::host::{Mutation, MutationError};
 use crate::latch::{LatchId, Latches};
 use crate::tscache::TsCache;
 
@@ -23,6 +24,31 @@ pub struct Outcome {
     /// What the driver gets back (`n`, `nModified`, `upserted`, `findAndModify`'s document),
     /// encoded by the upper layer; kept in the idempotence record of a retryable write (FR-011).
     pub result: Vec<u8>,
+}
+
+/// The removal of keys that nobody reads, as those of a table that is gone: no change of any data.
+#[derive(Clone, Copy, Debug)]
+pub struct Erase;
+
+impl Mutation for Erase {
+    fn eval(&self, _: &[Option<(u8, &[u8])>], _: Hlc) -> Result<Outcome, MutationError> {
+        Err(MutationError("the keys to erase were not given".to_owned()))
+    }
+
+    fn eval_with(
+        &self,
+        keys: &[Vec<u8>],
+        current: &[Option<(u8, &[u8])>],
+        _: Hlc,
+    ) -> Result<Outcome, MutationError> {
+        let there = keys.iter().zip(current).filter(|(_, version)| version.is_some());
+        let deletes = there.map(|(key, _)| key.clone()).collect();
+        Ok(Outcome { puts: Vec::new(), deletes, change: Vec::new(), result: Vec::new() })
+    }
+
+    fn purges(&self) -> bool {
+        true
+    }
 }
 
 /// The fields of the [`Command::Write`] an evaluated mutation proposes.

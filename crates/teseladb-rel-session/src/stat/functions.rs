@@ -3,7 +3,9 @@
 
 use teseladb_rel_core::{Datum, FnCall, Oid, PgFn, Session, SqlError, SqlResult, states};
 
-use super::table::{Counters, Key, Kind, backend_key, database, function, relation, reset_place};
+use super::table::{
+    Counters, Key, Kind, backend_key, checkpoint, database, function, relation, reset_place,
+};
 use super::{
     CACHES, Given, cache_key, clear, database_key, fetch, function_key, gather_scans, kind_of, of,
     relation_key, reset, reset_database, reset_kind, slot_key, snapshot_time, tell_moment,
@@ -91,8 +93,8 @@ pub const FUNCTIONS: &[(&str, PgFn)] = &[
     ("pg_stat_get_xact_function_total_time", own_function_time::<{ function::TOTAL }>),
     ("pg_stat_get_xact_function_self_time", own_function_time::<{ function::OWN }>),
     ("pg_stat_get_checkpointer_num_timed", none),
-    ("pg_stat_get_checkpointer_num_requested", none),
-    ("pg_stat_get_checkpointer_num_performed", none),
+    ("pg_stat_get_checkpointer_num_requested", checkpoints),
+    ("pg_stat_get_checkpointer_num_performed", checkpoints),
     ("pg_stat_get_checkpointer_restartpoints_timed", none),
     ("pg_stat_get_checkpointer_restartpoints_requested", none),
     ("pg_stat_get_checkpointer_restartpoints_performed", none),
@@ -128,6 +130,12 @@ fn void() -> Given {
 /// Nothing is ever counted of it here.
 fn none(_: &mut Session, _: &mut FnCall<'_>) -> Given {
     Ok(Some(Datum::Int8(0)))
+}
+
+/// All of those that are asked for are done, as nothing is confirmed before it is on disk.
+fn checkpoints(s: &mut Session, _: &mut FnCall<'_>) -> Given {
+    let counters = fetch(s, Kind::Checkpointer.whole())?;
+    Ok(Some(Datum::Int8(count(counters.as_ref(), checkpoint::REQUESTED))))
 }
 
 fn no_time(_: &mut Session, _: &mut FnCall<'_>) -> Given {
@@ -198,7 +206,8 @@ fn checksum_failures(s: &mut Session, _: &mut FnCall<'_>) -> Given {
 
 fn of_function(s: &mut Session, call: &FnCall<'_>) -> SqlResult<Option<Counters>> {
     let key = function_key(s, call.arg_oid(0)?);
-    fetch(s, key)
+    // One that was called and not told yet is known of already.
+    Ok(fetch(s, key)?.or_else(|| of(s).pending.has(&key).then(Counters::default)))
 }
 
 fn calls(s: &mut Session, call: &mut FnCall<'_>) -> Given {
@@ -251,6 +260,7 @@ fn reset_shared(s: &mut Session, call: &mut FnCall<'_>) -> Given {
         Kind::Checkpointer,
         Kind::Io,
         Kind::Lock,
+        Kind::Prefetch,
         Kind::Slru,
         Kind::Wal,
     ];
@@ -261,10 +271,6 @@ fn reset_shared(s: &mut Session, call: &mut FnCall<'_>) -> Given {
         return void();
     };
     let target = target.as_str()?;
-    // Nothing is read ahead while a node recovers.
-    if target == "recovery_prefetch" {
-        return void();
-    }
     match fixed.into_iter().find(|kind| kind.name() == target) {
         Some(kind) => reset_kind(s, kind)?,
         None => {
@@ -343,6 +349,8 @@ fn reset_subscription(s: &mut Session, call: &mut FnCall<'_>) -> Given {
 fn have(s: &mut Session, call: &mut FnCall<'_>) -> Given {
     let kind = kind_of(call.arg_str(0)?)?;
     let (database, object) = (call.arg_oid(1)?, call.arg_i64(2)?.cast_unsigned());
-    let found = kind.is_fixed() || fetch(s, Key { kind, database, object })?.is_some();
+    let key = Key { kind, database, object };
+    gather_scans(s);
+    let found = kind.is_fixed() || of(s).pending.has(&key) || fetch(s, key)?.is_some();
     Ok(Some(Datum::Bool(found)))
 }

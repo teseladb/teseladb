@@ -39,6 +39,7 @@ pub mod snapshot;
 pub mod throttle;
 pub mod tscache;
 pub mod view;
+pub mod written;
 
 /// First byte of the stored value of a version that only serves the history of its key (014): no
 /// scan returns it and it is not live data.

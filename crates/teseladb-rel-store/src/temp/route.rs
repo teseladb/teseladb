@@ -208,6 +208,13 @@ impl Kv for Routed {
         self.ranges.borrow_mut().lock(keys, at, mode, wait)
     }
 
+    fn unlock(&mut self, key: &[u8], at: ReadAt) -> SqlResult<()> {
+        if self.is_own(key) {
+            return Ok(());
+        }
+        self.ranges.borrow_mut().unlock(key, at)
+    }
+
     fn wait_for(&mut self, at: ReadAt, txn: u64, wait: WaitPolicy) -> SqlResult<bool> {
         self.ranges.borrow_mut().wait_for(at, txn, wait)
     }
@@ -246,6 +253,13 @@ impl Kv for Routed {
             return self.local.borrow_mut().stats(span);
         }
         self.ranges.borrow_mut().stats(span)
+    }
+
+    fn about(&mut self, span: &Span) -> SqlResult<SpanStats> {
+        if self.is_own(&span.start) {
+            return self.local.borrow_mut().stats(span);
+        }
+        self.ranges.borrow_mut().about(span)
     }
 
     fn parts(&mut self, span: &Span) -> SqlResult<Vec<KvPart>> {

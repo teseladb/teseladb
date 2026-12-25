@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use teseladb_rel_catalog::access_method::builtin_method;
 use teseladb_rel_core::ids::{
     pg_amop, pg_amproc, pg_cast, pg_opclass, pg_operator, pg_proc, pg_type,
 };
@@ -51,6 +52,8 @@ pub(crate) fn operator_function(s: &mut Session, operator: Oid) -> SqlResult<Oid
 struct Place {
     family: Oid,
     method: Oid,
+    /// Whether the method orders, as the B-tree and those with its handler do.
+    ordered: bool,
     strategy: i16,
     left: Oid,
     right: Oid,
@@ -66,9 +69,11 @@ fn places_for(s: &mut Session, operator: Oid, purpose: u8) -> SqlResult<Vec<Plac
     let rows = s.catalog().list(s, CacheId::Amopopid, &keys)?;
     rows.iter()
         .map(|row| {
+            let method = row.oid(pg_amop::AMOPMETHOD)?;
             Ok(Place {
                 family: row.oid(pg_amop::AMOPFAMILY)?,
-                method: row.oid(pg_amop::AMOPMETHOD)?,
+                method,
+                ordered: builtin_method(s, method)? == Some(BTREE),
                 strategy: row.need(pg_amop::AMOPSTRATEGY)?.as_i16()?,
                 left: row.oid(pg_amop::AMOPLEFTTYPE)?,
                 right: row.oid(pg_amop::AMOPRIGHTTYPE)?,
@@ -110,7 +115,7 @@ pub(crate) fn sort_function(s: &mut Session, operator: Oid) -> SqlResult<(Oid, b
     let found = places(s, operator)?;
     let place = found
         .iter()
-        .find(|p| p.method == BTREE && matches!(p.strategy, LESS | GREATER) && p.left == p.right)
+        .find(|p| p.ordered && matches!(p.strategy, LESS | GREATER) && p.left == p.right)
         .ok_or_else(|| {
             SqlError::internal(format!("operator {operator} is not a valid ordering operator"))
         })?;
@@ -122,7 +127,7 @@ pub(crate) fn equality_of(s: &mut Session, operator: Oid) -> SqlResult<Oid> {
     let missing = || {
         SqlError::internal(format!("missing equality operator for ordering operator {operator}"))
     };
-    for place in places(s, operator)?.iter().filter(|p| p.method == BTREE) {
+    for place in places(s, operator)?.iter().filter(|p| p.ordered) {
         let keys = [place.family.into(), place.left.into(), place.right.into(), EQUAL.into()];
         if let Some(row) = s.lookup(CacheId::Amopstrategy, &keys)? {
             let equality = row.oid(pg_amop::AMOPOPR)?;
@@ -196,7 +201,7 @@ pub(crate) fn same_side_operators(s: &mut Session, operator: Oid) -> SqlResult<(
 /// The default class of operators of a type for a method: its family and the type it was declared for.
 fn default_class(s: &mut Session, oid: Oid, method: Oid) -> SqlResult<Option<(Oid, Oid)>> {
     let filter = [(pg_opclass::OPCMETHOD, method.into()), (pg_opclass::OPCDEFAULT, true.into())];
-    let classes = s.catalog().scan(s, pg_opclass::OPERATOR_CLASS_RELATION_ID, &filter)?;
+    let classes = s.catalog().known(s, pg_opclass::OPERATOR_CLASS_RELATION_ID, &filter)?;
     let of = |wanted: Oid| {
         classes
             .iter()
@@ -220,13 +225,13 @@ fn default_class(s: &mut Session, oid: Oid, method: Oid) -> SqlResult<Option<(Oi
         return of(general);
     }
     // A type that is another one with the same bytes uses its class; a preferred type goes first.
-    let casts = s.catalog().scan(
+    let casts = s.catalog().known(
         s,
         pg_cast::CAST_RELATION_ID,
         &[(pg_cast::CASTSOURCE, oid.into()), (pg_cast::CASTMETHOD, b'b'.into())],
     )?;
     let mut found = None;
-    for cast in casts {
+    for cast in casts.iter() {
         if cast.char(pg_cast::CASTCONTEXT)? != b'i' {
             continue;
         }

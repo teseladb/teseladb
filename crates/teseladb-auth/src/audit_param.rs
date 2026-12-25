@@ -429,6 +429,18 @@ pub fn embedding_model_use(
     d.with("texts", Value::Int32(i32::try_from(texts).unwrap_or(i32::MAX)))
 }
 
+/// `setClusterParameter` (013 FR-031): the parameter, the value it had and the one it has.
+#[must_use]
+pub fn cluster_parameter(name: &str, previous: Document, value: Document) -> Document {
+    Document::new().with("name", name).with("previous", previous).with("value", value)
+}
+
+/// `auditConfigure` (013 FR-031): the filter a node had and the one it has.
+#[must_use]
+pub fn audit_configure(previous: Document, filter: Document) -> Document {
+    Document::new().with("previous", previous).with("filter", filter)
+}
+
 /// `shutdown`: nothing.
 pub fn shutdown() -> Document {
     Document::new()

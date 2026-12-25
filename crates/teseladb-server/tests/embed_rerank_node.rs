@@ -1,13 +1,13 @@
-//! 026 T325 and T327 (FR-086, FR-087, FR-088, `contracts/rerank.md`) on a node: a cross encoder imported with its
-//! tokenizer inside its model file (`contracts/model-catalog.md`, «Tensores de cada ejecutor») scores with the
-//! tokenizer the node reads from that file.
-//!
-//! - `$rerank` gives the documents in the order of the model's score, each with its score in `{$meta: "score"}`.
-//! - `rerank()` of the SQL gives the same score for each row, and refuses a model the catalog does not have.
+//! 026 T325 and T327 (FR-086, FR-087, FR-088) on a node: a cross encoder imported with its tokenizer inside its model file
+//! (`contracts/model-catalog.md`) scores the rows of `tesela_rerank` with the tokenizer the node reads from that file, and
+//! a model the catalog does not have or that is no cross encoder is refused.
 //!
 //! The ids each pair should get are written by hand from the vocabulary of the test tokenizer, so that the node's
 //! reading of the file is checked against the tokenizer the import read, not against itself.
 
+#[cfg(target_os = "linux")]
+#[path = "common/admin.rs"]
+mod admin;
 #[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
 mod common;
@@ -26,14 +26,10 @@ mod onnx;
 #[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
+#[cfg(target_os = "linux")]
+#[path = "common/rel_client.rs"]
+mod rel_client;
 
-#[cfg(target_os = "linux")]
-use std::time::{Duration, Instant};
-
-#[cfg(target_os = "linux")]
-use teseladb_bson::{Document, Value};
-#[cfg(target_os = "linux")]
-use teseladb_embed::weights::model_file::ModelFile;
 #[cfg(target_os = "linux")]
 use teseladb_server::inference_pool::PoolOpts;
 #[cfg(target_os = "linux")]
@@ -41,37 +37,22 @@ use teseladb_server::node::NodeConfig;
 #[cfg(target_os = "linux")]
 use teseladb_server::node_versions::inference;
 #[cfg(target_os = "linux")]
-use teseladb_server::procs::{NodeArgs, NodeProc, start_self};
-#[cfg(target_os = "linux")]
-use teseladb_wire::commands::embedding_models::{
-    LIST_EMBEDDING_MODELS, LOAD_EMBEDDING_MODEL, MODELS_DB,
-};
+use teseladb_server::procs::{NodeArgs, start_self};
 
 #[cfg(target_os = "linux")]
-use teseladb_wire::error::{EMBEDDING_MODEL_KIND_MISMATCH, EMBEDDING_MODEL_NOT_FOUND};
-
-#[cfg(target_os = "linux")]
-use common::Client;
+use admin::Admin;
 #[cfg(target_os = "linux")]
 use graph_model::{CLS, SEP};
+#[cfg(target_os = "linux")]
+use rel_client::Client;
 
 #[cfg(target_os = "linux")]
 fn main() {
     procs::main(
-        &[
-            (
-                "rerank_scores_with_the_tokenizer_of_the_model_file",
-                rerank_scores_with_the_tokenizer_of_the_model_file,
-            ),
-            (
-                "sql_rerank_scores_each_row_with_the_cross_encoder",
-                sql_rerank_scores_each_row_with_the_cross_encoder,
-            ),
-            (
-                "rerank_checks_its_model_before_reading_documents",
-                rerank_checks_its_model_before_reading_documents,
-            ),
-        ],
+        &[(
+            "a_cross_encoder_scores_each_row_with_the_tokenizer_of_its_file",
+            a_cross_encoder_scores_each_row_with_the_tokenizer_of_its_file,
+        )],
         &[("two", |a| config(a, 2))],
     );
 }
@@ -85,12 +66,6 @@ const MEMORY: u64 = 64 * 1024 * 1024;
 /// The cross encoder of the tests.
 #[cfg(target_os = "linux")]
 const MODEL: &str = "acme/cross";
-/// Bytes of each portion of a load.
-#[cfg(target_os = "linux")]
-const PORTION: usize = 4096;
-/// How long a node may take to settle.
-#[cfg(target_os = "linux")]
-const SETTLE: Duration = Duration::from_secs(60);
 /// The query of the tests: `hola mundo`.
 #[cfg(target_os = "linux")]
 const QUERY: &str = "Hola mundo";
@@ -120,59 +95,6 @@ fn config(a: &NodeArgs, threads: u32) -> NodeConfig {
     }
 }
 
-/// Sends the model file by portions and waits until it is `READY`.
-#[cfg(target_os = "linux")]
-fn load(c: &mut Client, file: &[u8]) {
-    let parsed = ModelFile::parse(file).expect("a model file");
-    let memory = parsed
-        .descriptor()
-        .parameter(teseladb_embed::executor::PARAM_MEMORY_BYTES)
-        .and_then(teseladb_embed::weights::descriptor::ParamValue::as_uint)
-        .expect("declared");
-    let sha = file[file.len() - 32..].to_vec();
-    let mut at = 0;
-    while at < file.len() {
-        let end = (at + PORTION).min(file.len());
-        let portion = Document::new()
-            .with(LOAD_EMBEDDING_MODEL, MODEL)
-            .with("offset", Value::Int64(at as i64))
-            .with("totalBytes", Value::Int64(file.len() as i64))
-            .with("sha256", Value::Binary { subtype: 0, bytes: sha.clone() })
-            .with("memoryBytes", Value::Int64(memory as i64))
-            .with("data", Value::Binary { subtype: 0, bytes: file[at..end].to_vec() });
-        let r = c.run(MODELS_DB, portion);
-        assert!(common::ok(&r), "{r:?}");
-        at = end;
-    }
-    let end = Instant::now() + SETTLE;
-    loop {
-        let r = c.run(MODELS_DB, Document::new().with(LIST_EMBEDDING_MODELS, 1));
-        let ready = matches!(r.get("models"), Some(Value::Array(ms)) if ms.iter().any(|m| matches!(m,
-            Value::Document(d) if d.get("state") == Some(&Value::from("READY")))));
-        if ready {
-            return;
-        }
-        assert!(Instant::now() < end, "the model READY: {r:?}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// A node with the cross encoder `READY` and the documents of [`TEXTS`] in `db.c`.
-#[cfg(target_os = "linux")]
-fn setup() -> (NodeProc, Client) {
-    let node = start_self("two", &[], None, &[]);
-    assert!(node.wait_ready(common::READY));
-    let mut c = Client::new(&node);
-    load(&mut c, &graph_model::cross_file(MODEL));
-    let docs: Vec<Value> = TEXTS
-        .iter()
-        .map(|(id, t, _)| Value::Document(Document::new().with("_id", *id).with("t", *t)))
-        .collect();
-    let r = c.run("db", Document::new().with("insert", "c").with("documents", Value::Array(docs)));
-    assert!(common::ok(&r), "{r:?}");
-    (node, c)
-}
-
 /// The score of the text of `ids` against the query, as the pair `[CLS] query [SEP] text [SEP]`.
 #[cfg(target_os = "linux")]
 fn expected(ids: &[u32]) -> f64 {
@@ -190,144 +112,34 @@ fn close(got: f64, want: f64) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn number(v: Option<&Value>) -> f64 {
-    match v {
-        Some(Value::Double(d)) => *d,
-        other => panic!("not a score: {other:?}"),
+fn a_cross_encoder_scores_each_row_with_the_tokenizer_of_its_file() {
+    let node = start_self("two", &[], None, &[]);
+    assert!(node.wait_ready(common::READY));
+    let admin = Admin::of(node.admin_addr());
+    admin.load(MODEL, &graph_model::cross_file(MODEL));
+    // A model that is `READY` and no cross encoder.
+    admin.load(embed::MODEL, &embed::static_file());
+    let mut c = Client::new(node.rel_addrs()[0]);
+    c.values("create extension tesela_search");
+    c.values("create table c (id int primary key, t text)");
+    for (id, text, _) in TEXTS {
+        c.values(&format!("insert into c values ({id}, '{text}')"));
     }
-}
-
-#[cfg(target_os = "linux")]
-fn rerank_scores_with_the_tokenizer_of_the_model_file() {
-    let (node, mut c) = setup();
-    let stage = Document::new().with(
-        "$rerank",
-        Document::new()
-            .with("query", Document::new().with("text", QUERY))
-            .with("path", "t")
-            .with("numDocsToRerank", 10)
-            .with("model", MODEL),
-    );
-    let project = Document::new().with(
-        "$project",
-        Document::new().with("_id", 1).with("s", Document::new().with("$meta", "score")),
-    );
-    let pipeline = Value::Array(vec![Value::Document(stage), Value::Document(project)]);
-    let r = c.run(
-        "db",
-        Document::new()
-            .with("aggregate", "c")
-            .with("pipeline", pipeline)
-            .with("cursor", Document::new())
-            .with("maxTimeMS", 60_000),
-    );
-    assert!(common::ok(&r), "{r:?}");
-    let got: Vec<(i32, f64)> = common::batch(&r, "firstBatch")
-        .iter()
-        .map(|d| match d {
-            Value::Document(d) => match d.get("_id") {
-                Some(Value::Int32(id)) => (*id, number(d.get("s"))),
-                other => panic!("{other:?}"),
-            },
-            other => panic!("{other:?}"),
-        })
-        .collect();
-    // Highest score first; two equal scores keep the order the documents came in.
-    let mut want: Vec<(i32, f64)> = TEXTS.iter().map(|(id, _, ids)| (*id, expected(ids))).collect();
-    want.sort_by(|a, b| b.1.total_cmp(&a.1));
-    assert_eq!(got.len(), want.len(), "{r:?}");
-    for ((gid, gs), (wid, ws)) in got.iter().zip(&want) {
-        assert_eq!(gid, wid, "{got:?} against {want:?}");
-        assert!(close(*gs, *ws), "{gid}: {gs} against {ws}");
+    let score = format!("tesela_rerank('{MODEL}', '{QUERY}', t)");
+    let scores = c.values(&format!("select {score} from c order by id"));
+    assert_eq!(scores.len(), TEXTS.len());
+    for (got, (id, _, ids)) in scores.iter().zip(TEXTS) {
+        assert!(close(got.parse().unwrap(), expected(ids)), "{id}: {got} and {}", expected(ids));
     }
-    node.stop();
-}
-
-/// The reply of `sql` over database `db`.
-#[cfg(target_os = "linux")]
-fn run_sql(c: &mut Client, sql: &str) -> Document {
-    let cmd = Document::new().with("sql", sql).with("batchSize", 1000).with("maxTimeMS", 60_000);
-    c.run("db", cmd)
-}
-
-#[cfg(target_os = "linux")]
-fn sql_rerank_scores_each_row_with_the_cross_encoder() {
-    let (node, mut c) = setup();
-    assert!(node.wait_sql_ready(common::READY), "the SQL gates of the node never opened");
-    let sql = format!("SELECT _id, rerank('{MODEL}', '{QUERY}', t) AS s FROM c ORDER BY _id");
-    let r = run_sql(&mut c, &sql);
-    assert!(common::ok(&r), "{r:?}");
-    let rows = common::batch(&r, "firstBatch");
-    assert_eq!(rows.len(), TEXTS.len(), "{r:?}");
-    for (row, (id, _, ids)) in rows.iter().zip(TEXTS) {
-        let Value::Document(row) = row else { panic!("{row:?}") };
-        // The SQL reads the `_id` of the documents as a BIGINT.
-        assert_eq!(row.get("_id"), Some(&Value::Int64(i64::from(id))), "{r:?}");
-        let s = number(row.get("s"));
-        assert!(close(s, expected(ids)), "{id}: {s} against {}", expected(ids));
-    }
-    // A constant text gives the same score.
-    let r = run_sql(&mut c, &format!("SELECT rerank('{MODEL}', '{QUERY}', 'perro') AS s"));
-    assert!(common::ok(&r), "{r:?}");
-    let first = common::batch(&r, "firstBatch");
-    let Some(Value::Document(row)) = first.first() else { panic!("{r:?}") };
-    assert!(close(number(row.get("s")), expected(&[9])), "{r:?}");
-    // A model neither the catalog nor a provider of the tenant has.
-    let r = run_sql(&mut c, "SELECT rerank('acme/none', 'hola', 'perro') AS s");
-    assert_eq!(r.get("code"), Some(&Value::Int32(EMBEDDING_MODEL_NOT_FOUND.code)), "{r:?}");
-    // F003: a `READY` model of the catalog that is not a cross encoder. The binary of the tests carries no table of the
-    // default model, so its alias names no model here: the unit tests of `embed_rerank` resolve the alias.
-    embed::load(&mut c, &embed::static_file());
-    let other = embed::MODEL;
-    let r = run_sql(&mut c, &format!("SELECT rerank('{other}', 'hola', 'perro') AS s"));
-    assert_eq!(r.get("code"), Some(&Value::Int32(EMBEDDING_MODEL_KIND_MISMATCH.code)), "{r:?}");
-    // The model is checked when the statement is planned: a statement over no row refuses it too.
-    for (model, code) in
-        [(other, EMBEDDING_MODEL_KIND_MISMATCH), ("acme/none", EMBEDDING_MODEL_NOT_FOUND)]
-    {
-        let sql = format!("SELECT rerank('{model}', 'hola', t) AS s FROM c WHERE _id < 0");
-        let r = run_sql(&mut c, &sql);
-        assert_eq!(r.get("code"), Some(&Value::Int32(code.code)), "{model}: {r:?}");
-    }
-    node.stop();
-}
-
-/// F003: `$rerank` checks its model when the pipeline is planned, before it reads any document: a static model of the
-/// catalog (not a cross encoder) and a model the tenant does not have are refused also when no document has text in
-/// `path`, or when no document reaches the stage.
-#[cfg(target_os = "linux")]
-fn rerank_checks_its_model_before_reading_documents() {
-    let (node, mut c) = setup();
-    embed::load(&mut c, &embed::static_file());
-    let other = embed::MODEL;
-    let cases = [
-        (other, "none", EMBEDDING_MODEL_KIND_MISMATCH),
-        (other, "t", EMBEDDING_MODEL_KIND_MISMATCH),
-        ("acme/none", "none", EMBEDDING_MODEL_NOT_FOUND),
-    ];
-    for (model, path, code) in cases {
-        for first in [Document::new(), Document::new().with("_id", -1)] {
-            let stage = Document::new().with(
-                "$rerank",
-                Document::new()
-                    .with("query", Document::new().with("text", QUERY))
-                    .with("path", path)
-                    .with("numDocsToRerank", 10)
-                    .with("model", model),
-            );
-            let matched = Document::new().with("$match", first.clone());
-            let pipeline = Value::Array(vec![Value::Document(matched), Value::Document(stage)]);
-            let r = c.run(
-                "db",
-                Document::new()
-                    .with("aggregate", "c")
-                    .with("pipeline", pipeline)
-                    .with("cursor", Document::new())
-                    .with("maxTimeMS", 60_000),
-            );
-            let shown = format!("{model} over {path} after {first:?}: {r:?}");
-            assert_eq!(r.get("code"), Some(&Value::Int32(code.code)), "{shown}");
-        }
+    let mut best = TEXTS.map(|(id, _, ids)| (id.to_string(), expected(ids)));
+    best.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let ordered = c.values(&format!("select id from c order by {score} desc, id"));
+    assert_eq!(ordered, best.map(|(id, _)| id));
+    let constant = c.values(&format!("select tesela_rerank('{MODEL}', '{QUERY}', 'perro')"));
+    assert!(close(constant[0].parse().unwrap(), expected(&[9])), "{constant:?}");
+    for (model, state) in [("acme/none", "42704"), (embed::MODEL, "42809")] {
+        let text = format!("select tesela_rerank('{model}', 'hola', t) from c");
+        assert_eq!(c.failure(&text), state, "{model}");
     }
     node.stop();
 }

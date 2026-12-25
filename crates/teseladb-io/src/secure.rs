@@ -121,7 +121,15 @@ fn entropy() -> io::Result<[u8; ENTROPY_LEN]> {
 }
 
 fn tls_error(e: teseladb_tls::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("TLS: {e:?}"))
+    io::Error::new(io::ErrorKind::InvalidData, e)
+}
+
+/// Whether a connection failed because the other side's certificate is not of the CA this one trusts: asking again does
+/// not change it.
+#[must_use]
+pub fn distrusted(e: &io::Error) -> bool {
+    let cause = e.get_ref().and_then(|e| e.downcast_ref::<teseladb_tls::Error>());
+    matches!(cause, Some(teseladb_tls::Error::Certificate(_)))
 }
 
 /// How a peer connection's bytes travel.
@@ -222,7 +230,14 @@ impl Channel {
             // What came before the peer's `close_notify` is still delivered; the next read
             // finds the end.
             if !open && plain.len() == before {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "TLS read"));
+                let closed = matches!(self, Channel::Tls(c) if c.peer_closed());
+                return Err(match closed {
+                    true => io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the other node closed the connection before it answered",
+                    ),
+                    false => io::Error::new(io::ErrorKind::InvalidData, "TLS read"),
+                });
             }
         }
         Ok(())

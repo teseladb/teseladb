@@ -1,9 +1,9 @@
 //! The writes and the locks of a transaction, and how it waits for the others (033 FR-004, `spec/tla/RowLocks.tla`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use teseladb_range::host::{Reply, TxnOp};
-use teseladb_range::intents::{IntentOp, Push, record_key};
+use teseladb_range::intents::{IntentOp, Push, TxnId, record_key};
 use teseladb_range::rows::sequence::{Options, State};
 use teseladb_range::rows::{
     Expect, Holder, LockMode, Refusal, RowEnd, RowOp, RowReply, RowWrite, Writer,
@@ -129,6 +129,7 @@ impl Client {
     /// Writes a batch, all or none, a key once at most. `snapshots` are the orders the open snapshots see up to.
     pub fn write(&mut self, puts: &[Put], snapshots: &[u32], waits: Waits) -> SqlResult<Written> {
         let written = self.write_all(puts, snapshots, waits);
+        let written = written.and_then(|written| self.go_on().map(|()| written));
         // Of one that failed nobody knows what it left.
         self.wrote |= written.is_err();
         self.unproved |= matches!(written, Ok(Written::Done(_)));
@@ -137,14 +138,20 @@ impl Client {
 
     fn write_all(&mut self, puts: &[Put], snapshots: &[u32], waits: Waits) -> SqlResult<Written> {
         let xid = self.xid()?;
-        let order = self.orders.take()?;
-        let name = Name::new(xid, order);
+        let mut order = self.orders.take()?;
         puts.iter().for_each(|p| self.touch(&p.key, order));
         self.attempting()?;
         let mut left: Vec<usize> = (0..puts.len()).collect();
-        let mut written = false;
+        // Those that are not sent until the ones before them are written.
+        let mut later: Vec<usize> = Vec::new();
+        // The last place that was written.
+        let mut last: Option<usize> = None;
         let mut since = BTreeMap::new();
         for _ in 0..TRIES {
+            let name = Name::new(xid, order);
+            if left.is_empty() {
+                left = std::mem::take(&mut later);
+            }
             if left.is_empty() {
                 return Ok(Written::Done(name));
             }
@@ -166,7 +173,7 @@ impl Client {
             for (p, answer) in parts.into_iter().zip(answers) {
                 match self.part(&left[p.clone()], &keys[p.start], answer)? {
                     Part::Done => {
-                        written = true;
+                        last = last.max(left[p].last().copied());
                         self.wrote = true;
                         continue;
                     }
@@ -188,23 +195,43 @@ impl Client {
                     // It waits for whoever writes the key too, whose lock lets a weaker one through.
                     let mode = puts[at].mode.max(LockMode::NoKeyUpdate);
                     if waits.block {
+                        if self.cleaned((key, &keys), &holders)? > 0 {
+                            continue;
+                        }
+                        if last.is_some_and(|last| last > at) {
+                            // It waits without what comes after the key: whoever has the key may be going for that.
+                            order = self.write_again(puts, order)?;
+                            (left, later) = ((0..=at).collect(), (at + 1..puts.len()).collect());
+                            last = None;
+                            continue;
+                        }
                         self.wait_turn(key, mode, &holders, waits, &mut since)?;
                         continue;
                     }
                     // Whoever is in the way may have ended without anyone taking its locks away.
-                    if self.freed(key, mode)? {
+                    if self.freed((key, &keys), &holders, &mut BTreeSet::new())? {
                         continue;
                     }
                     Written::Blocked { at }
                 }
             };
             // The other ranges may have written their part.
-            if let Some(gone) = self.orders.undo_from(order).filter(|_| written) {
+            if let Some(gone) = self.orders.undo_from(order).filter(|_| last.is_some()) {
                 self.take_away(gone)?;
             }
             return Ok(why);
         }
         Err(failed(&teseladb_range::host::RangeError::Timeout))
+    }
+
+    /// Undoes what was written of a batch, as going back to a savepoint does, and gives the order to send it again with.
+    fn write_again(&mut self, puts: &[Put], order: u32) -> SqlResult<u32> {
+        if let Some(gone) = self.orders.undo_from(order) {
+            self.take_away(gone)?;
+        }
+        let order = self.orders.take()?;
+        puts.iter().for_each(|p| self.touch(&p.key, order));
+        Ok(order)
     }
 
     /// Reads the answer of a range to a part of a batch, whose writes have these places.
@@ -249,6 +276,7 @@ impl Client {
     /// Locks keys, each on its own: whether it holds each one. Only without waiting can one be left out.
     pub fn lock(&mut self, keys: &[Vec<u8>], mode: LockMode, waits: Waits) -> SqlResult<Vec<bool>> {
         let got = self.lock_all(keys, mode, waits);
+        let got = got.and_then(|got| self.go_on().map(|()| got));
         self.settled(got)
     }
 
@@ -273,7 +301,7 @@ impl Client {
             });
             let answers = self.cluster.send(asks.collect())?;
             let mut rest = Vec::new();
-            let mut blocked: Option<(usize, Vec<Holder>)> = None;
+            let mut blocked: Vec<(usize, Vec<Holder>)> = Vec::new();
             for (p, answer) in parts.into_iter().zip(answers) {
                 let refused = match answer {
                     Ok(Reply::Rows(r)) => match *r {
@@ -292,25 +320,28 @@ impl Client {
                 for (at, holders) in refused {
                     let at = usize::try_from(at).ok().and_then(|at| left[p.clone()].get(at));
                     let at = *at.ok_or_else(|| SqlError::internal("a lock nobody asked for"))?;
-                    rest.push(at);
-                    blocked = blocked.or(Some((at, holders)));
+                    blocked.push((at, holders));
                 }
             }
-            if !waits.block && blocked.is_some() {
+            if waits.block {
+                if let Some((at, holders)) = blocked.first() {
+                    let key = &keys[*at];
+                    if self.cleaned((key, &sorted), holders)? == 0 {
+                        self.wait_turn(key, mode, holders, waits, &mut since)?;
+                    }
+                }
+                rest.extend(blocked.into_iter().map(|(at, _)| at));
+            } else {
                 // Those in the way may have ended without anyone taking their locks away.
-                let mut freed = Vec::new();
-                for at in rest {
-                    match self.freed(&keys[at], mode)? {
-                        true => freed.push(at),
+                let mut ended = BTreeSet::new();
+                for (at, holders) in blocked {
+                    match self.freed((&keys[at], &sorted), &holders, &mut ended)? {
+                        true => rest.push(at),
                         false => got[at] = false,
                     }
                 }
-                left = freed;
-                continue;
             }
-            if let Some((at, holders)) = blocked {
-                self.wait_turn(&keys[at], mode, &holders, waits, &mut since)?;
-            }
+            rest.sort_by(|a, b| keys[*a].cmp(&keys[*b]));
             left = rest;
         }
         Err(failed(&teseladb_range::host::RangeError::Timeout))
@@ -331,21 +362,41 @@ impl Client {
         self.release_keys(id, &end, &[key.to_vec()])
     }
 
-    /// Whether a key that others held is free once what those that ended left in it is taken away.
-    fn freed(&mut self, key: &[u8], mode: LockMode) -> SqlResult<bool> {
-        let id = self.own()?.id;
-        let end = [key, &[0]].concat();
-        let (keys, _) = self.peek((key, &end), 1)?;
-        let Some(p) = keys.first() else { return Ok(false) };
-        let others = p.locks.iter().filter(|l| l.txn != id && l.mode.conflicts(mode));
-        let holders = others.map(|l| Holder { txn: l.txn, mode: l.mode, ts: p.ts });
-        let holders: Vec<Holder> = holders.collect();
-        Ok(!holders.is_empty() && self.cleaned(key, &holders)? == holders.len())
+    /// Releases the last thing it took of a key.
+    pub fn unlock_last(&mut self, key: &[u8]) -> SqlResult<()> {
+        match self.keys.get(key).copied() {
+            Some(order) => self.unlock(key, order, None),
+            None => Ok(()),
+        }
     }
 
-    /// Takes away what those that ended left in a key, and gives how many they were. One that has said nothing for too
-    /// long is undone.
-    pub(super) fn cleaned(&mut self, key: &[u8], holders: &[Holder]) -> SqlResult<usize> {
+    /// Whether a key may be asked for again: all that held it have ended, and what they left in it and in the rest of its
+    /// batch is taken away. `ended` keeps those of the batch.
+    fn freed(
+        &mut self,
+        keys: (&[u8], &[Vec<u8>]),
+        holders: &[Holder],
+        ended: &mut BTreeSet<TxnId>,
+    ) -> SqlResult<bool> {
+        for h in holders {
+            if ended.contains(&h.txn) {
+                continue;
+            }
+            if self.cleaned(keys, std::slice::from_ref(h))? == 0 {
+                return Ok(false);
+            }
+            ended.insert(h.txn);
+        }
+        Ok(true)
+    }
+
+    /// Takes away what those that hold a key and ended left in it and in the rest of its batch, whose keys are in their
+    /// order, and gives how many they were. One that has said nothing for too long is undone.
+    pub(super) fn cleaned(
+        &mut self,
+        (key, batch): (&[u8], &[Vec<u8>]),
+        holders: &[Holder],
+    ) -> SqlResult<usize> {
         let mut ended = 0;
         for h in holders {
             let push = Push::AbortIfAbandoned { intent_ts: h.ts };
@@ -353,10 +404,12 @@ impl Client {
             match self.one(record_key(h.txn), op)? {
                 Ok(Reply::Record(r)) if r.status.is_final() => {
                     self.learn(&r);
-                    self.clean(&r, vec![key.to_vec()]);
+                    self.clean(&r, batch.to_vec());
                     ended += 1;
                 }
-                Ok(Reply::Record(r)) => ended += usize::from(self.without_attempts(key, r)?),
+                Ok(Reply::Record(r)) => {
+                    ended += usize::from(self.without_attempts((key, batch), r)?)
+                }
                 Ok(other) => return Err(unexpected(&other)),
                 Err(e) => return Err(failed(&e)),
             }

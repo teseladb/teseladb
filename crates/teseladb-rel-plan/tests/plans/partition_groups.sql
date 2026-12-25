@@ -174,3 +174,12 @@ select a, sum(b) from g1 group by a
 set enable_partitionwise_aggregate = on;
 set enable_hashagg = off;
 select x, y, count(*) from g2 group by x, y order by y, x
+%%
+set enable_partitionwise_aggregate = on; set max_parallel_workers_per_gather = 2; set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0;
+select n.a, sum(n.b), count(*) from n1 n group by n.a having avg(n.b) < 3 order by 1, 2, 3
+%%
+set enable_partitionwise_aggregate = on; set max_parallel_workers_per_gather = 2; set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0;
+select n.a, sum(n.b), count(*) from n1 n group by n.a, n.b, n.c having avg(n.b) > 7 order by 1, 2, 3
+%%
+set enable_partitionwise_aggregate = on; set max_parallel_workers_per_gather = 2; set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0;
+select a, sum(b), avg(b), count(*) from g1 group by a having avg(b) < 7 order by 1, 2, 3

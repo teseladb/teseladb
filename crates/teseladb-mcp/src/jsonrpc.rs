@@ -26,7 +26,7 @@ pub const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 const VERSION: &str = "2.0";
 
 /// A request identifier.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Id {
     /// An integer.
     Number(i64),

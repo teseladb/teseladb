@@ -2,9 +2,10 @@
 //! libpq/pqmq.c of the reference that write them (see NOTICE).
 
 use teseladb_rel_core::bytes::ByteReader;
-use teseladb_rel_core::error::{ErrorFields, Severity, SqlState};
+use teseladb_rel_core::error::{ErrorFields, Place, Severity, SqlState};
+use teseladb_rel_core::ids::pg_type;
 use teseladb_rel_core::usage::{BlockUsage, Usage};
-use teseladb_rel_core::{Oid, Row, SqlError, SqlResult};
+use teseladb_rel_core::{Attribute, Oid, Row, Session, SqlError, SqlResult, TupleDesc, record};
 use teseladb_rel_nodes::instrument::{
     AggReport, Detail, Facts, HashReport, Measure, MemoizeReport, NodeReport, SortGroups,
     SortMethod, SortReport, Space,
@@ -36,7 +37,7 @@ macro_rules! numbers {
     };
 }
 
-numbers!(u8 u32 i32 u64);
+numbers!(u8 u16 u32 i32 u64);
 
 macro_rules! structs {
     ($($type:ident { $($field:ident),* })*) => {
@@ -64,7 +65,19 @@ structs! {
     Facts { filtered, second, searches, kept, detail }
     NodeReport { loops, rows, startup, total, usage, facts, workers }
     ErrorFields {
-        detail, hint, context, position, internal_position, internal_query, schema, table, column, data_type, constraint
+        detail, hint, context, position, internal_position, internal_query, schema, table, column, data_type, constraint,
+        place, running
+    }
+}
+
+/// The place is told by its name: its address is of no use in another node.
+impl Wire for Place {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.file_and_line().map(|(file, line)| (file.to_owned(), line)).put(out);
+    }
+    fn get(r: &mut ByteReader<'_>) -> SqlResult<Place> {
+        let place: Option<(String, u32)> = Wire::get(r)?;
+        Ok(place.map_or(Place::Unknown, |(file, line)| Place::There(file, line)))
     }
 }
 
@@ -145,6 +158,50 @@ impl<T: Wire> Wire for Option<T> {
     fn get(r: &mut ByteReader<'_>) -> SqlResult<Option<T>> {
         if bool::get(r)? { T::get(r).map(Some) } else { Ok(None) }
     }
+}
+
+/// A `record` type: what tells it from the others.
+impl Wire for TupleDesc {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.type_mod.put(out);
+        (self.len() as u32).put(out);
+        for a in &self.attributes {
+            a.name.to_string().put(out);
+            a.type_oid.put(out);
+            a.type_mod.put(out);
+            a.collation.put(out);
+            a.dimensions.cast_unsigned().put(out);
+            a.dropped.put(out);
+        }
+    }
+    fn get(r: &mut ByteReader<'_>) -> SqlResult<TupleDesc> {
+        let type_mod = Wire::get(r)?;
+        let mut attributes = Vec::new();
+        for _ in 0..r.u32()? {
+            let name = String::get(r)?;
+            let mut a = Attribute::new(name, Wire::get(r)?, Wire::get(r)?, Wire::get(r)?);
+            a.dimensions = r.u16()?.cast_signed();
+            a.dropped = Wire::get(r)?;
+            attributes.push(a);
+        }
+        Ok(TupleDesc { attributes, type_oid: pg_type::RECORDOID, type_mod })
+    }
+}
+
+/// The `record` types a session knows of after the `told` ones, for one that has to read their values.
+pub(crate) fn put_records(s: &mut Session, told: &mut usize, out: &mut Vec<u8>) {
+    let new = record::known_after(s, *told);
+    *told += new.len();
+    (new.len() as u32).put(out);
+    new.iter().for_each(|desc| desc.put(out));
+}
+
+/// Takes what [`put_records`] wrote.
+pub(crate) fn learn_records(s: &mut Session, r: &mut ByteReader<'_>) -> SqlResult<()> {
+    for _ in 0..r.u32()? {
+        record::learn(s, Wire::get(r)?);
+    }
+    Ok(())
 }
 
 /// Values with their variants.
@@ -252,6 +309,8 @@ pub(crate) struct Fragment {
     pub shared: Vec<u8>,
     /// The role and that of the connection.
     pub users: (Oid, Oid),
+    /// Who its client proved to be.
+    pub system_user: Option<String>,
     pub settings: Vec<(String, String)>,
     /// How many rows will be asked for at most.
     pub bound: Option<u64>,
@@ -260,10 +319,13 @@ pub(crate) struct Fragment {
     pub part: (u32, u32),
     /// How the rows of some tables are given out.
     pub divisions: Vec<(Oid, Vec<u8>)>,
+    /// The number of its first `record` type, and those the statement knows of.
+    pub records: (i32, Vec<TupleDesc>),
 }
 
 structs! {
-    Fragment { stmt, param_types, params, given, shared, users, settings, bound, measure, part, divisions }
+    Fragment { stmt, param_types, params, given, shared, users, system_user, settings, bound, measure, part, divisions,
+        records }
 }
 
 /// What a frame is, in its first byte.
@@ -291,6 +353,7 @@ pub(crate) fn whole<T: Wire>(bytes: &[u8]) -> SqlResult<T> {
 #[cfg(test)]
 mod tests {
     use teseladb_rel_core::states;
+    use teseladb_rel_testkit::Kit;
 
     use super::*;
 
@@ -303,10 +366,58 @@ mod tests {
         for severity in all {
             let error = SqlError { severity, ..error.clone() };
             let bytes = frame(ERROR, &error);
-            assert_eq!(whole::<SqlError>(&bytes[1..]), Ok(error));
+            let read = whole::<SqlError>(&bytes[1..]).unwrap();
+            assert_eq!(read.fields.place.file_and_line(), error.fields.place.file_and_line());
+            assert_eq!(read, error);
             assert!(whole::<SqlError>(&bytes[1..bytes.len() - 1]).is_err());
         }
         assert!(whole::<bool>(&[1, 1]).is_err());
+    }
+
+    #[test]
+    fn the_types_of_two_sessions_have_different_numbers() {
+        let of = |oid| {
+            let column = Attribute { dimensions: 2, ..Attribute::new("ñ", oid, 7, Oid(100)) };
+            TupleDesc::new(vec![
+                column,
+                Attribute { dropped: true, ..Attribute::new("", oid, -1, oid) },
+            ])
+        };
+        let (mut one, mut other) = (Kit::new(&[]).session, Kit::new(&[]).session);
+        let (mut told, mut back) = (0, 1);
+        let tell = |from: &mut Session, told: &mut usize, to: &mut Session| {
+            let mut out = Vec::new();
+            put_records(from, told, &mut out);
+            let mut r = ByteReader::new(&out);
+            learn_records(to, &mut r).unwrap();
+            assert_eq!(r.position(), out.len());
+            assert!(learn_records(to, &mut ByteReader::new(&out[..out.len() - 1])).is_err());
+        };
+        assert_eq!(record::bless(&mut one, &of(pg_type::TEXTOID)).type_mod, 0);
+        let firsts = [record::reserve_numbers(&mut one), record::reserve_numbers(&mut one)];
+        assert!(0 < firsts[0] && firsts[0] < firsts[1], "{firsts:?}");
+        // What it had before is not of this work.
+        record::bless(&mut other, &of(pg_type::INT4OID));
+        let known = record::known_after(&mut one, 0).iter().map(|desc| (**desc).clone()).collect();
+        record::begin(&mut other, firsts[0], known);
+        // What it was told of keeps its number, and what it makes has one of its own.
+        assert_eq!(record::bless(&mut other, &of(pg_type::TEXTOID)).type_mod, 0);
+        let new = record::bless(&mut other, &of(pg_type::BOOLOID));
+        assert_eq!(new.type_mod, firsts[0]);
+        assert_eq!(record::bless(&mut one, &of(pg_type::INT8OID)).type_mod, 1);
+        tell(&mut other, &mut back, &mut one);
+        tell(&mut one, &mut told, &mut other);
+        assert_eq!((told, back), (3, 2));
+        assert_eq!(record::known_after(&mut other, 0).len(), 3);
+        let read = |s: &mut Session, number| record::row_type(s, pg_type::RECORDOID, number);
+        assert_eq!(read(&mut one, firsts[0]).unwrap(), new);
+        assert!(read(&mut one, firsts[1]).is_err());
+        // Said again, it is the same one.
+        record::learn(&mut one, (*new).clone());
+        assert_eq!(record::known_after(&mut one, 0).len(), 3);
+        // The next statement gives the same numbers to other sessions.
+        record::learn(&mut one, TupleDesc { type_mod: firsts[0], ..of(pg_type::INT2OID) });
+        assert_ne!(read(&mut one, firsts[0]).unwrap(), new);
     }
 
     #[test]

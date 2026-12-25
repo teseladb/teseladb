@@ -284,6 +284,9 @@ impl HashJoin {
         }
         self.writer.queue(file, bytes);
         self.parts[index].build_file = Some(file);
+        if let Some(told) = &self.told {
+            told.runs.set(told.runs.get() + 1);
+        }
         self.parts[index].probe_file = Some(env.new_spill_file());
         Ok(true)
     }

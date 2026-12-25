@@ -6,18 +6,19 @@ use std::rc::Rc;
 use teseladb_names::rel::PRODUCT_LOWER;
 use teseladb_rel_core::{Oid, SqlResult, states};
 use teseladb_rel_session::ask::{self, Asker, Statement, Values};
-use teseladb_rel_session::start::{Of, Site};
-use teseladb_sqlwire::rel::hba::Rule;
+use teseladb_rel_session::start::{Of, Proof, Site};
+use teseladb_sqlwire::rel::auth::{CertNames, Given};
+use teseladb_sqlwire::rel::hba::{self, Rule};
 
 use crate::Deaf;
 use crate::statements::Client;
 
-/// A node whose rules let nobody in, which does not count for who proved who it is.
-struct Closed;
+/// A node with some rules, a directory with one password and an issuer whose tokens say of whom they are.
+struct Ruled(&'static str);
 
-impl Site for Closed {
+impl Site for Ruled {
     fn rules(&self) -> Vec<Rule> {
-        Vec::new()
+        hba::parse(self.0, "rules").unwrap()
     }
     fn connections(&self, _: Of) -> SqlResult<i64> {
         Ok(1)
@@ -34,11 +35,11 @@ impl Site for Closed {
     fn interfaces(&self) -> Vec<(IpAddr, u8)> {
         Vec::new()
     }
-    fn check_directory(&self, _: &Rule, _: &str, _: &str) -> SqlResult<bool> {
-        Ok(false)
+    fn check_directory(&self, _: &Rule, _: &str, password: &str) -> SqlResult<bool> {
+        Ok(password == "of the directory")
     }
-    fn check_token(&self, _: &Rule, _: &str, _: &str) -> SqlResult<bool> {
-        Ok(false)
+    fn check_token(&self, rule: &Rule, user: &str, token: &str) -> SqlResult<bool> {
+        Ok(!rule.has_map() && token == format!("of {user}"))
     }
 }
 
@@ -103,6 +104,30 @@ fn the_rows_come_in_batches_while_the_statement_goes_on() {
 }
 
 #[test]
+fn who_leaves_the_rows_for_later_is_idle_in_its_transaction() {
+    let text = "select g from generate_series(1, 5) g";
+    let mut c = Client::new();
+    run(&mut c, text, &[], 2).unwrap();
+    assert_eq!(ask::idle_limit(&mut c.session), None);
+
+    let mut c = Client::new();
+    run(&mut c, "set idle_in_transaction_session_timeout = '1min'", &[], 1).unwrap();
+    run(&mut c, "set idle_session_timeout = '1s'", &[], 1).unwrap();
+    let mut of = run(&mut c, text, &[], 2).unwrap();
+    assert_eq!(ask::idle_limit(&mut c.session), Some(60_000_000));
+    assert_eq!(next(&mut c, &mut of, 3, usize::MAX), ["1", "2", "3"]);
+    assert_eq!(ask::idle_limit(&mut c.session), Some(60_000_000));
+
+    // Its transaction ends before.
+    let mut c = Client::new();
+    run(&mut c, "set idle_in_transaction_session_timeout = '1h'", &[], 1).unwrap();
+    run(&mut c, "set transaction_timeout = '1min'", &[], 1).unwrap();
+    run(&mut c, text, &[], 2).unwrap();
+    let left = ask::idle_limit(&mut c.session).unwrap();
+    assert!((1..=60_000_000).contains(&left), "{left}");
+}
+
+#[test]
 fn an_error_undoes_the_statement_and_the_session_goes_on() {
     let mut c = Client::new();
     run(&mut c, "create table asked (a int primary key)", &[], 1).unwrap();
@@ -137,22 +162,29 @@ fn a_copy_has_no_answer_here() {
 }
 
 #[test]
-fn who_proved_who_it_is_starts_as_its_role() {
+fn who_asks_starts_as_its_role() {
     let mut c = Client::new();
     c.send("create role reader login");
     c.send("create role nobody");
     let enter = |user: &str, database: &str| {
         let mut c = c.another();
-        let key = c.nodes.0[0].borrow_mut().enter(3, [7; 32], Deaf);
+        let key = c.nodes.0[0].borrow_mut().enter(3, [7; 32], Deaf::default());
         let asker = Asker {
             user: user.into(),
             database: database.into(),
             settings: vec![("default_transaction_read_only".into(), "on".into())],
             address: Some((IpAddr::V4(Ipv4Addr::LOCALHOST), 9)),
-            encrypted: false,
+            ..Asker::default()
         };
         let port = Rc::clone(&c.port);
-        ask::enter(&mut c.session, &|| port.sent.take(), &Closed, key, asker).map(|()| c)
+        ask::enter(
+            &mut c.session,
+            &|| port.sent.take(),
+            &Ruled("host all all all trust"),
+            key,
+            asker,
+        )
+        .map(|_| c)
     };
     let mut reader = enter("reader", PRODUCT_LOWER).unwrap();
     let text = "select current_user, inet_client_addr(), current_setting('transaction_read_only')";
@@ -169,6 +201,44 @@ fn who_proved_who_it_is_starts_as_its_role() {
     }
 }
 
+/// Who asks from an address over TLS.
+fn asks(user: &str, database: &str, address: &str) -> Asker {
+    Asker {
+        user: user.into(),
+        database: database.into(),
+        address: Some((address.parse().unwrap(), 9)),
+        encrypted: true,
+        ..Asker::default()
+    }
+}
+
+/// With a certificate for a name.
+fn certified(name: &str) -> Asker {
+    let names = CertNames { common: Some(name.into()), whole: Some(format!("CN={name},O=x")) };
+    Asker { certificate: Some(names), ..asks(name, PRODUCT_LOWER, HERE) }
+}
+
+fn password(text: &str) -> Given {
+    Given::Password(text.into())
+}
+
+const HERE: &str = "10.1.2.3";
+const THERE: &str = "192.0.2.1";
+
+/// Whether the rules let somebody in, or why not.
+fn proves(
+    c: &mut Client,
+    rules: &'static str,
+    asker: &Asker,
+    given: &Given,
+) -> Result<Proof, String> {
+    let proved = ask::proves(&mut c.session, &Ruled(rules), asker, given, PRODUCT_LOWER).unwrap();
+    proved.map_err(|e| match e.fields.detail {
+        Some(detail) => format!("{}: {detail}", e.message),
+        None => e.message,
+    })
+}
+
 #[test]
 fn a_password_proves_only_a_role_that_can_start_a_session() {
     let mut c = Client::new();
@@ -181,18 +251,162 @@ fn a_password_proves_only_a_role_that_can_start_a_session() {
     ] {
         c.send(text);
     }
-    let mut proves = |role, password| ask::proves(&mut c.session, role, password).unwrap();
-    assert!(proves("ana", "hers") && proves("soon", "hers"));
-    let refused = [
-        ("ana", "his"),
-        ("ana", ""),
-        ("shut", "hers"),
-        ("late", "hers"),
-        ("bare", ""),
-        ("nobody", "hers"),
-        ("nobody", ""),
-    ];
-    for (role, password) in refused {
-        assert!(!proves(role, password), "{role} {password}");
+    let failed = |role: &str| format!("password authentication failed for user \"{role}\"");
+    for method in ["scram-sha-256", "password", "md5"] {
+        let rules: &'static str = format!("host all all all {method}").leak();
+        let mut proves = |role: &str, given: &str| {
+            let asker = asks(role, PRODUCT_LOWER, HERE);
+            proves(&mut c, rules, &asker, &password(given)).map(drop)
+        };
+        assert_eq!((proves("ana", "hers"), proves("soon", "hers")), (Ok(()), Ok(())), "{method}");
+        for (role, given, why) in [
+            ("ana", "his", ""),
+            ("ana", "", ""),
+            ("late", "hers", ": User \"late\" has an expired password."),
+            ("bare", "", ": User \"bare\" has no password assigned."),
+            ("nobody", "hers", ": Role \"nobody\" does not exist."),
+        ] {
+            assert_eq!(proves(role, given), Err(failed(role) + why), "{method}");
+        }
+        assert_eq!(proves("shut", "hers"), Err("role \"shut\" is not permitted to log in".into()));
     }
+}
+
+#[test]
+fn the_first_rule_that_fits_says_which_credential_is_good() {
+    const RULES: &str = "hostssl all boss 10.0.0.0/8 scram-sha-256
+host all boss all reject
+hostssl all cared all cert
+hostssl all whole all cert clientname=DN
+hostssl all mapped all cert map=people
+hostssl all paired all scram-sha-256 clientcert=verify-full
+hostssl all walker all oauth issuer=\"https://i\" scope=\"s\"
+hostssl all tracked all oauth issuer=\"https://i\" scope=\"s\" map=people
+host all listed all ldap ldapserver=s ldapprefix=p
+host all open all trust
+hostssl kept keeper all scram-sha-256
+";
+    let mut c = Client::new();
+    for name in [
+        "boss", "cared", "whole", "mapped", "paired", "walker", "tracked", "listed", "open",
+        "keeper",
+    ] {
+        let more = if name == "boss" { "superuser" } else { "" };
+        c.send(&format!("create role {name} login {more} password 'known'"));
+    }
+    let known = password("known");
+    let token = |of: &str| Given::Token(format!("of {of}"));
+    let other = |line: i32, name: &str| {
+        Err(format!("line {line} of pg_hba.conf asks user \"{name}\" for another credential"))
+    };
+    let at = |name: &str| asks(name, PRODUCT_LOWER, HERE);
+    let mut proves = |asker: &Asker, given: &Given| proves(&mut c, RULES, asker, given).map(drop);
+
+    assert_eq!(proves(&at("boss"), &known), Ok(()));
+    let out = "pg_hba.conf rejects connection for host \"192.0.2.1\", user \"boss\", database";
+    let refused = proves(&asks("boss", PRODUCT_LOWER, THERE), &known).unwrap_err();
+    assert!(refused.starts_with(out), "{refused}");
+    // The first rule is only for encrypted connections.
+    let refused = proves(&Asker { encrypted: false, ..at("boss") }, &known).unwrap_err();
+    assert!(refused.contains("rejects") && refused.ends_with("no encryption"), "{refused}");
+    let refused = proves(&at("stranger"), &known).unwrap_err();
+    assert!(refused.starts_with("no pg_hba.conf entry for host"), "{refused}");
+
+    assert_eq!(proves(&certified("cared"), &Given::Certificate), Ok(()));
+    let bad = |name: &str| Err(format!("certificate authentication failed for user \"{name}\""));
+    for name in ["mapped", "whole"] {
+        assert_eq!(proves(&certified(name), &Given::Certificate), bad(name));
+    }
+    let of_another = Asker { user: "cared".into(), ..certified("ana") };
+    assert_eq!(proves(&of_another, &Given::Certificate), bad("cared"));
+    assert_eq!(proves(&certified("cared"), &known), other(3, "cared"));
+    let none = "connection requires a valid client certificate";
+    assert_eq!(proves(&at("cared"), &known), Err(none.into()));
+    assert_eq!(proves(&certified("paired"), &known), Ok(()));
+    assert_eq!(proves(&at("paired"), &known), Err(none.into()));
+    assert_eq!(proves(&certified("paired"), &Given::Certificate), other(6, "paired"));
+
+    assert_eq!(proves(&at("walker"), &token("walker")), Ok(()));
+    let failed = Err("OAuth bearer authentication failed for user \"walker\"".to_owned());
+    assert_eq!(proves(&at("walker"), &token("ana")), failed);
+    assert_eq!(proves(&at("walker"), &known), other(7, "walker"));
+    let failed = Err("OAuth bearer authentication failed for user \"tracked\"".to_owned());
+    assert_eq!(proves(&at("tracked"), &token("tracked")), failed);
+    assert_eq!(proves(&at("boss"), &token("boss")), other(1, "boss"));
+
+    assert_eq!(proves(&at("listed"), &password("of the directory")), Ok(()));
+    let failed = Err("LDAP authentication failed for user \"listed\"".to_owned());
+    assert_eq!(proves(&at("listed"), &known), failed);
+    assert_eq!(proves(&at("listed"), &password("")), other(9, "listed"));
+    // What comes with a credential is not let in without looking at it.
+    assert_eq!(proves(&at("open"), &known), other(10, "open"));
+    let refused = proves(&at("keeper"), &known).unwrap_err();
+    assert!(refused.starts_with("no pg_hba.conf entry for host"), "{refused}");
+}
+
+#[test]
+fn who_names_no_database_needs_the_rule_of_one_of_them() {
+    const RULES: &str = "host kept keeper all scram-sha-256\nhost shut lost all scram-sha-256\n";
+    let mut c = Client::new();
+    for text in [
+        "create role keeper login password 'known'",
+        "create role lost login password 'known'",
+        "create database shut allow_connections false",
+        "create database kept",
+    ] {
+        c.send(text);
+    }
+    let known = password("known");
+    let anywhere = |name: &str| asks(name, "", HERE);
+    let proof = proves(&mut c, RULES, &anywhere("keeper"), &known).unwrap();
+    assert!(proves(&mut c, RULES, &anywhere("keeper"), &password("other")).is_err());
+    assert!(proves(&mut c, RULES, &anywhere("lost"), &known).is_err());
+    // The statement still has to be in a database whose rule takes it.
+    let enter = |rules: &'static str, database: &str, proof: Option<&Proof>| {
+        let mut c = c.another();
+        let key = c.nodes.0[0].borrow_mut().enter(3, [7; 32], Deaf::default());
+        let asker = Asker { proof: proof.cloned(), ..asks("keeper", database, HERE) };
+        let port = Rc::clone(&c.port);
+        let entered = ask::enter(&mut c.session, &|| port.sent.take(), &Ruled(rules), key, asker);
+        entered.map(drop).map_err(|e| (e.code, e.message))
+    };
+    assert_eq!(enter(RULES, "kept", Some(&proof)), Ok(()));
+    let code = states::INVALID_AUTHORIZATION_SPECIFICATION;
+    let (state, why) = enter(RULES, PRODUCT_LOWER, Some(&proof)).unwrap_err();
+    assert!(state == code && why.starts_with("no pg_hba.conf entry"), "{why}");
+    let asks = |line: i32| {
+        let why = format!("line {line} of pg_hba.conf asks for a credential that did not come");
+        Err((code, why))
+    };
+    assert_eq!(enter(RULES, "kept", None), asks(1));
+    // Every rule that asks for the password of the role asks for the same.
+    assert_eq!(
+        enter("local all all trust\nhost all all all password", "kept", Some(&proof)),
+        Ok(())
+    );
+    let of_directory = "host all all all ldap ldapserver=s ldapprefix=p";
+    assert_eq!(enter(of_directory, "kept", Some(&proof)), asks(1));
+    assert_eq!(enter("host all all all trust", "kept", Some(&proof)), asks(1));
+    assert_eq!(enter("host all all all trust", "kept", None), Ok(()));
+}
+
+/// As the reference: the statement has its table, and what others do with the rest does not wait for it.
+#[test]
+fn a_statement_with_rows_left_holds_back_only_who_changes_its_table() {
+    let mut c = Client::new();
+    run(&mut c, "create table kept (n int)", &[], 1).unwrap();
+    run(&mut c, "insert into kept select generate_series(1, 9)", &[], 1).unwrap();
+    let mut of = run(&mut c, "select n from kept", &[], 2).unwrap();
+    assert_eq!(next(&mut c, &mut of, 2, usize::MAX), ["1", "2"]);
+    let mut other = c.another();
+    other.send("set lock_timeout = '1s'; set statement_timeout = '3s'");
+    let change = "alter table kept add m int";
+    assert!(other.send(change).contains("ERROR: canceling statement due to lock timeout"));
+    for name in ["one", "two", "three"] {
+        assert_eq!(other.send(&format!("create schema {name}")), "[CREATE SCHEMA]\n");
+        assert_eq!(other.send(&format!("create role {name}")), "[CREATE ROLE]\n");
+    }
+    assert_eq!(next(&mut c, &mut of, 9, usize::MAX), ["3", "4", "5", "6", "7", "8", "9"]);
+    assert!(of.is_over());
+    assert_eq!(other.send(change), "[ALTER TABLE]\n");
 }

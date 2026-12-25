@@ -6,7 +6,7 @@ use teseladb_rel_catalog::object::ObjectAddress;
 use teseladb_rel_core::{Oid, Session, SqlResult};
 use teseladb_rel_nodes::OnCommitAction;
 
-use super::truncate::{check_foreign_keys, empty};
+use super::truncate::{check_foreign_keys, empty_at_commit};
 
 /// A temporary table with something to do when a transaction ends: to go, or else to be left empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +58,7 @@ pub fn before_commit(s: &mut Session) -> SqlResult<()> {
     if !stay.is_empty() {
         check_foreign_keys(s, &stay, true)?;
         for table in stay {
-            empty(s, table)?;
+            empty_at_commit(s, table)?;
         }
     }
     let gone: Vec<_> = of(true).map(|t| ObjectAddress::new(PgClass::CATALOG, t)).collect();

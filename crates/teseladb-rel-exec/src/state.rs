@@ -81,6 +81,11 @@ impl Slot {
         Slot::new(Row(vec![None; columns]))
     }
 
+    /// Its values, to write others over them when nobody else has the row and it is of no table.
+    pub fn alone(&mut self) -> Option<&mut Vec<Option<Datum>>> {
+        Rc::get_mut(&mut self.0).filter(|data| data.system.is_none()).map(|data| &mut data.row.0)
+    }
+
     /// Another row in the same place of the table.
     pub fn moved(&self, row: Row) -> Slot {
         Slot(Rc::new(SlotData { row, system: self.0.system.clone() }))

@@ -4,6 +4,7 @@
 use std::rc::Rc;
 
 use teseladb_rel_core::ids::pg_type as t;
+use teseladb_rel_core::session::SystemUser;
 use teseladb_rel_core::{Oid, PgFn, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::exchange::{Arrival, Carrier, Team, WINDOW};
 use teseladb_rel_nodes::instrument::Detail;
@@ -345,6 +346,26 @@ fn an_error_of_a_worker_is_that_of_the_statement() {
     kit.session.guc.set("debug_parallel_query", "regress");
     let error = rows(&mut kit, parallel(&tables, tree(), 0)).unwrap_err();
     assert!(error.fields.context.is_empty());
+}
+
+#[test]
+fn the_workers_know_who_the_client_proved_to_be() {
+    let (mut kit, _, tables) = ready(3);
+    let knows: fn() -> Kit = || {
+        with(&[("int4pl", |s, call| match s.slot::<SystemUser>().0.as_deref() {
+            Some("cert:ana") => Ok(Some(call.arg_i32(0)?.into())),
+            other => Err(SqlError::internal(format!("{other:?}"))),
+        })])
+        .0
+    };
+    let crew = Crew::hire(&mut kit, knows, 3);
+    kit.session.guc.set("parallel_leader_participation", "off");
+    kit.session.slot::<SystemUser>().0 = Some("cert:ana".to_owned());
+    let list = vec![op(PLUS, var(OUTER, 1), int(1))];
+    let plan = Plan { lefttree: Some(part(vec![])), ..plan(list) };
+    let tree = gather(ResultPlan { plan, ..ResultPlan::default() }.into());
+    assert_eq!(sorted(&mut kit, parallel(&tables, tree, 0)).len(), ROWS as usize);
+    assert_eq!(crew.failed(), 0);
 }
 
 #[test]

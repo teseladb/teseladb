@@ -1,21 +1,26 @@
-//! Diagnostic and administration commands on running nodes (006 FR-020, FR-023):
-//! `setClusterParameter` replicated through Group 0 and read on every node, `currentOp` with the
-//! client's address, `killOp` and `maxTimeMS` checked by the node.
+//! What a node says and does for whoever administers it (006 FR-020, FR-023): a parameter of the cluster set on one node
+//! holds on every one, and a session sees the statements of the others with where they come from, and stops them.
 
 #[cfg(target_os = "linux")]
 mod common;
 #[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
+#[cfg(target_os = "linux")]
+#[path = "common/ranges.rs"]
+mod ranges;
+#[cfg(target_os = "linux")]
+#[path = "common/rel_client.rs"]
+mod rel_client;
 
 #[cfg(target_os = "linux")]
-use common::{Client, READY, batch, config, docs, ok, until};
+use common::{READY, config, local, until};
 #[cfg(target_os = "linux")]
-use teseladb_bson::{Document, Value};
+use rel_client::Client;
 #[cfg(target_os = "linux")]
 use teseladb_io::engine::disk::DiskPlace;
 #[cfg(target_os = "linux")]
-use teseladb_server::node::Node;
+use teseladb_server::node::{Node, NodeConfig};
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -26,90 +31,56 @@ fn main() {
                 a_cluster_parameter_set_on_one_node_is_read_on_every_node,
             ),
             (
-                "current_op_shows_the_running_command_and_kill_op_takes_numbers",
-                current_op_shows_the_running_command_and_kill_op_takes_numbers,
-            ),
-            (
-                "rotate_certificates_on_a_node_without_tls_has_nothing_to_load",
-                rotate_certificates_on_a_node_without_tls_has_nothing_to_load,
+                "a_running_statement_shows_its_client_and_can_be_cancelled",
+                a_running_statement_shows_its_client_and_can_be_cancelled,
             ),
         ],
-        &[("node", |a| config(a.join.clone()))],
+        &[("node", |a| with_admin(a.join.clone()))],
     );
 }
 
 #[cfg(target_os = "linux")]
-fn parameter(r: &Document) -> Option<Value> {
-    let Some(Value::Array(list)) = r.get("clusterParameters") else { return None };
-    let Some(Value::Document(p)) = list.first() else { return None };
-    p.get("readOperations").cloned()
+fn with_admin(join: Vec<String>) -> NodeConfig {
+    NodeConfig { admin_listen: Some(local()), ..config(join) }
 }
 
 #[cfg(target_os = "linux")]
 fn a_cluster_parameter_set_on_one_node_is_read_on_every_node() {
+    const NAME: &str = "teselaLoadSplitOpsPerSecond";
     let first = teseladb_server::procs::start_self("node", &[], None, &[]);
     assert!(first.wait_ready(READY));
     let seed = vec![first.peer_addr().to_string()];
     let other = teseladb_server::procs::start_self("node", &seed, None, &[]);
     assert!(other.wait_ready(READY));
-    let mut a = Client::new(&first);
-    let get = Document::new().with("getClusterParameter", "defaultMaxTimeMS");
-    assert_eq!(parameter(&a.run("admin", get.clone())), Some(Value::Int64(0)));
-    let set = Document::new().with(
-        "setClusterParameter",
-        Document::new().with("defaultMaxTimeMS", Document::new().with("readOperations", 250)),
-    );
-    let r = a.run("admin", set);
-    assert!(ok(&r), "{r:?}");
-    let mut b = Client::new(&other);
+    let [a, b] = [&first, &other].map(|n| n.admin_addr().unwrap().to_string());
+    let (code, _, err) = ranges::admin(&a, &["config", "set", NAME, r#"{"opsPerSecond": 987}"#]);
+    assert_eq!(code, 0, "{err}");
     until("the parameter on the other node", || {
-        (parameter(&b.run("admin", get.clone())) == Some(Value::Int64(250))).then_some(())
+        let (code, out, _) = ranges::admin(&b, &["config", "get", NAME]);
+        (code == 0 && out.contains("987")).then_some(())
     });
-    // Without authentication every client may bypass the default (measured on 9.0.4).
-    let r = a.run("db", Document::new().with("insert", "c").with("documents", docs(0..3)));
-    assert!(ok(&r), "{r:?}");
-    let r = a.run("db", Document::new().with("find", "c"));
-    assert_eq!(batch(&r, "firstBatch").len(), 3, "{r:?}");
-    // The other node holds no replica of the range (one replica below three nodes): its reads
-    // go to the range's leader.
-    let r = b.run("db", Document::new().with("find", "c"));
-    assert_eq!(batch(&r, "firstBatch").len(), 3, "{r:?}");
+    // The other node holds no replica of the range (one replica below three nodes): its reads go to the range's leader.
+    Client::of(&first).run("create table c as select generate_series(0, 2) id");
+    assert_eq!(Client::of(&other).one("select count(*) from c"), "3");
     assert!(other.stop().success());
     assert!(first.stop().success());
 }
 
 #[cfg(target_os = "linux")]
-fn current_op_shows_the_running_command_and_kill_op_takes_numbers() {
+fn a_running_statement_shows_its_client_and_can_be_cancelled() {
+    const SHOWN: &str = "select pid, host(client_addr), client_port > 0 from pg_stat_activity \
+                         where state = 'active' and query like '%pg_sleep%' and pid <> pg_backend_pid()";
     let node = Node::start(config(Vec::new()), DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
-    let mut c = Client::new(&node);
-    let r = c.run("admin", Document::new().with("currentOp", 1).with("command.currentOp", 1));
-    let Some(Value::Array(ops)) = r.get("inprog") else { panic!("{r:?}") };
-    assert_eq!(ops.len(), 1, "{r:?}");
-    let Value::Document(op) = &ops[0] else { panic!() };
-    let Some(Value::String(client)) = op.get("client_s") else { panic!("{op:?}") };
-    assert!(client.starts_with("127.0.0.1:"), "{client}");
-    assert_eq!(op.get("ns"), Some(&Value::from("admin.$cmd")));
-    // Named as a reference router names a shard's operation (DV-031, D-102), which `killOp` takes.
-    let Some(Value::String(shard)) = op.get("shard") else { panic!("{op:?}") };
-    let Some(Value::String(opid)) = op.get("opid") else { panic!("{op:?}") };
-    assert!(opid.starts_with(&format!("{shard}:")), "{opid}");
-    let r = c.run("admin", Document::new().with("killOp", 1).with("op", opid.as_str()));
-    assert_eq!(r.get("shard"), Some(&Value::from(shard.as_str())), "{r:?}");
-    let r = c.run("admin", Document::new().with("killOp", 1).with("op", 12345));
-    assert!(ok(&r), "{r:?}");
-    let r = c.run("db", Document::new().with("find", "c").with("maxTimeMS", -1));
-    assert_eq!(r.get("code"), Some(&Value::Int32(2)), "{r:?}");
-    node.stop();
-}
-
-#[cfg(target_os = "linux")]
-fn rotate_certificates_on_a_node_without_tls_has_nothing_to_load() {
-    let node = Node::start(config(Vec::new()), DiskPlace::Memory, None).unwrap();
-    assert!(node.wait_ready(READY));
-    let mut c = Client::new(&node);
-    let r = c.run("admin", Document::new().with("rotateCertificates", 1));
-    assert!(ok(&r), "{r:?}");
+    let (mut busy, mut c) = (Client::of(&node), Client::of(&node));
+    busy.send("select pg_sleep(60)");
+    let shown = until("the statement", || c.rows(SHOWN).into_iter().next());
+    assert_eq!(shown[1..], ["127.0.0.1", "t"]);
+    assert_eq!(c.one(&format!("select pg_cancel_backend({})", shown[0])), "t");
+    assert!(busy.rows_to_come().unwrap_err().starts_with("57014"));
+    // The session goes on, and a process that is not there is said to be none.
+    assert_eq!(busy.one("select 1"), "1");
+    assert_eq!(c.one("select pg_cancel_backend(2147483647)"), "f");
     node.stop();
 }
 

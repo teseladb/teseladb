@@ -54,24 +54,26 @@ IDLE_MAX=${FINAL_IDLE_MAX:-0.25}
 DATA=${FINAL_DATA_DIR:-$CARGO_TARGET_DIR/final-phase-data}
 
 # Fuzzing targets: `crate:test file[:test name]` (`lib` is the crate's own tests). The pending ones
-# are those of plan step 1 (013 federated, OCSP and configuration, 016 T009, 019 T034, 025 T211); the
+# are those of plan step 1 (013 federated, OCSP and configuration, 016 T009, 019 T034, 025 T211) and of 029 to 034; the
 # others already ran their 24 h and come back with FINAL_FUZZ_ALL=1. The targets of 026 (embed, infer and the
 # inference frames of teseladb-io) run their 24 h in 026 T376, outside this script.
 FUZZ_PENDING="teseladb-auth:fuzz_federated teseladb-auth:fuzz_config teseladb-x509:fuzz_ocsp
-teseladb-server:forward_fuzz teseladb-js:fuzz teseladb-http:fuzz teseladb-http:fuzz_server
+teseladb-server:forward_fuzz teseladb-http:fuzz teseladb-http:fuzz_server
 teseladb-mcp:fuzz teseladb-rest:fuzz
 teseladb-sqlparse:parse_fuzz teseladb-sqlwire:messages_fuzz teseladb-sqlwire:start_fuzz
 teseladb-sqlwire:connection_fuzz teseladb-sqlwire:flight_fuzz teseladb-parquet:format_fuzz
 teseladb-parquet:reader_fuzz teseladb-columns:ipc_fuzz teseladb-sqlexec:exchange_fuzz
 teseladb-sqlexec:fragment_fuzz teseladb-io:sql_frames_fuzz
-teseladb-sql:syntax_fuzz teseladb-sql:vars_fuzz teseladb-sqlwire:placeholders_fuzz teseladb-sqlwire:negotiation_fuzz
+teseladb-sqlwire:placeholders_fuzz teseladb-sqlwire:negotiation_fuzz
 teseladb-auth:throttle_fuzz teseladb-tls:alpn_fuzz teseladb-meta:archive_fuzz teseladb-meta:restore_fuzz
 teseladb-range:counts_fuzz teseladb-server:lib:flight_auth::fuzz teseladb-server:lib:backup::fuzz
 teseladb-sqlexec:stage_spec_fuzz teseladb-sqlexec:exchange_marks_fuzz teseladb-sqlexec:counters_fuzz teseladb-server:sql_filters_fuzz
-teseladb-parquet:sealed_chunks_fuzz teseladb-sql:archive_nans_fuzz
+teseladb-parquet:sealed_chunks_fuzz
 teseladb-server:store_response_fuzz teseladb-auth:throttle_ipv6_fuzz
-teseladb-sqlwire:bind_formats_fuzz"
-FUZZ_DONE="teseladb-wire:fuzz teseladb-io:peer:frames_survive_mutated_bytes teseladb-x509:fuzz
+teseladb-sqlwire:bind_formats_fuzz teseladb-sqlwire:rel_client
+teseladb-rel-parse:parse_fuzz teseladb-rel-types:input_fuzz teseladb-rel-data:input_fuzz teseladb-rel-txn:fuzz
+teseladb-rel-store:statistics_fuzz teseladb-rel-store:lib:damaged_bytes_are_not_a_division"
+FUZZ_DONE="teseladb-io:peer:frames_survive_mutated_bytes teseladb-x509:fuzz
 teseladb-tls:fuzz teseladb-auth:fuzz teseladb-server:lib:tokens_and_sealed_answers_survive_mutations
 teseladb-embed:lib:fuzz:: teseladb-infer:lib:fuzz:: teseladb-io:infer_frames_fuzz"
 
@@ -98,11 +100,9 @@ phase_table() {
   while IFS= read -r w; do
     for p in none light default heavy; do
       s=$SEEDS
-      # 011 T042 and 015 T018: 5,000 seeds of search, vector and special-collections; 025 T213: of the SQL
-      # family (scripts/sql-phase-close.sh T213 reads their logs).
+      # 5,000 seeds of search and vector (011 T042) and of non-voting (025 T213).
       case "$w/$p" in
-        search/default | vector/default | special-collections/default) s=$TASK_SEEDS ;;
-        sql/default | sql-exchange/default | sql-archive/default | non-voting/default) s=$TASK_SEEDS ;;
+        search/default | vector/default | non-voting/default) s=$TASK_SEEDS ;;
       esac
       row 3 "sim-$w-$p" "$(est_sim "$s" "$p")" "\"$SIM\" --workload $w --plan $p --seeds $s --jobs $JOBS"
     done
@@ -143,17 +143,9 @@ perf_rows() {
   bench perf-txn-readers 150 1 "$REPEATS" txn-readers                     # 008 T014
   bench perf-lsm-compression 600 10 "$REPEATS" lsm-compression            # 004 T037
   bench perf-follower-read 150 1 "$REPEATS" follower-read                 # 007 T026
-  bench perf-rest 150 1 "$REPEATS" rest                                   # 019 T033
-  bench perf-timeseries 150 5 "$REPEATS" timeseries --concurrency 16      # 015 T015
-  bench perf-index-build-load 10800 30 "$REPEATS_LONG" index-build-load --records 10000000 # 009 T014
   bench perf-group-large 21600 150 "$REPEATS_LONG" group-large --records 52428800          # 010 T027
-  bench perf-vector-search 7200 20 "$REPEATS_LONG" vector-search --records 1000000         # 011 T032
-  bench perf-fle-query 28800 20 "$REPEATS_LONG" fle-query --records 1000000                # 017 T011
+  bench perf-vector-sql 7200 20 "$REPEATS_LONG" vector-sql --records 1000000               # 011 T032
   bench perf-cores-curve 3600 5 "$REPEATS_LONG" cores-curve --max-cores 16                 # 012 T015
-  # 018 T006 once its scenario is in the benchmark.
-  if grep -q '"reshard"' tools/teseladb-bench/src/scenarios/mod.rs; then
-    bench perf-reshard 21600 300 "$REPEATS_LONG" reshard --records 104857600
-  fi
 }
 
 # --- helpers the phases call (they run with PHASE_DIR set to the phase's folder) ---

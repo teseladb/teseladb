@@ -93,9 +93,9 @@ impl Refusals {
 /// The range `cmd` changes, if it changes one.
 fn range_of(cmd: &Group0Command) -> Option<GroupId> {
     match cmd {
-        Group0Command::SetReplicas { group, .. } | Group0Command::SetLeaderHint { group, .. } => {
-            Some(*group)
-        }
+        Group0Command::SetReplicas { group, .. }
+        | Group0Command::SetLeaderHint { group, .. }
+        | Group0Command::SplitRange { group, .. } => Some(*group),
         _ => None,
     }
 }

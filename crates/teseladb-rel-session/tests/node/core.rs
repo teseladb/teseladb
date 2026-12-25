@@ -17,6 +17,9 @@ use teseladb_sqlwire::rel::frame::Message;
 use crate::cluster::TestCluster;
 use crate::{Nodes, ROOT};
 
+/// What others do at a turn of a client.
+type AtTurn = Rc<dyn Fn(&Mute)>;
+
 /// A client that says nothing.
 pub struct Mute {
     now: Cell<i64>,
@@ -26,10 +29,16 @@ pub struct Mute {
     pub sent: RefCell<Vec<u8>>,
     /// What the client says while a statement runs, and when.
     pub coming: RefCell<VecDeque<(i64, Coming)>>,
+    /// What others do while it does not take what it is sent.
+    pub when_sent: RefCell<Option<Box<dyn FnOnce()>>>,
     /// The settings of its cluster.
     pub settings: RefCell<Vec<(String, String)>>,
     /// What was left in the log.
     pub logged: RefCell<Vec<String>>,
+    /// The context of what was left in the log.
+    pub contexts: RefCell<Vec<String>>,
+    /// What others do each time it gives them its turn.
+    pub at_turn: RefCell<Option<AtTurn>>,
 }
 
 /// What comes at a time.
@@ -51,8 +60,11 @@ impl Mute {
             backend,
             sent: RefCell::default(),
             coming: RefCell::default(),
+            when_sent: RefCell::default(),
             settings: RefCell::default(),
             logged: RefCell::default(),
+            contexts: RefCell::default(),
+            at_turn: RefCell::default(),
         })
     }
 
@@ -68,9 +80,16 @@ impl Port for Mute {
     }
     fn send(&self, bytes: &mut Vec<u8>) -> SqlResult<()> {
         self.sent.borrow_mut().append(bytes);
+        if let Some(run) = self.when_sent.take() {
+            run();
+        }
         Ok(())
     }
     fn receive(&self) -> SqlResult<Option<Message>> {
+        // What others do before the client says something.
+        while matches!(self.coming.borrow().front(), Some((_, Coming::Run(_)))) {
+            self.sleep(1);
+        }
         match self.arrived()? {
             Arrived::Message(message) => Ok(Some(message)),
             _ => Ok(None),
@@ -105,12 +124,18 @@ impl Port for Mute {
             run();
         }
     }
-    fn turn(&self) {}
+    fn turn(&self) {
+        let run = self.at_turn.borrow().clone();
+        if let Some(run) = run {
+            run(self);
+        }
+    }
     fn stack_left(&self) -> usize {
         1 << 20
     }
     fn log(&self, message: &SqlError) {
         self.logged.borrow_mut().push(message.message.to_string());
+        self.contexts.borrow_mut().extend(message.fields.context.iter().cloned());
     }
     fn settings(&self, _: Moment) -> Vec<(String, String)> {
         self.settings.borrow().clone()

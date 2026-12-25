@@ -12,6 +12,9 @@
 //!   and a node that joins prepares the model before it announces its copy.
 
 #[cfg(target_os = "linux")]
+#[path = "common/admin.rs"]
+mod admin;
+#[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
 mod common;
 #[cfg(target_os = "linux")]
@@ -34,7 +37,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use teseladb_bson::{Document, Value};
+use admin::{Admin, array, declared_memory, int, missing_on, ok, refused, settle, sha, text};
 #[cfg(target_os = "linux")]
 use teseladb_embed::encoder::graph_model::{GraphModel, graph_weights};
 #[cfg(target_os = "linux")]
@@ -61,8 +64,6 @@ use teseladb_infer::tensor::{TensorError, TensorShape};
 #[cfg(target_os = "linux")]
 use teseladb_meta::embedding_models::NodeInference;
 #[cfg(target_os = "linux")]
-use teseladb_server::admin_http::{Method, request};
-#[cfg(target_os = "linux")]
 use teseladb_server::embed_prepare::{self, ModelBytes, NodeCpu};
 #[cfg(target_os = "linux")]
 use teseladb_server::node::NodeConfig;
@@ -70,15 +71,6 @@ use teseladb_server::node::NodeConfig;
 use teseladb_server::node_versions::inference;
 #[cfg(target_os = "linux")]
 use teseladb_server::procs::{NodeArgs, NodeProc, spawn_self, start_self};
-#[cfg(target_os = "linux")]
-use teseladb_wire::commands::embedding_models::{
-    LIST_EMBEDDING_MODELS, LOAD_EMBEDDING_MODEL, MODELS_DB, WEIGHTS_COLL,
-};
-#[cfg(target_os = "linux")]
-use teseladb_wire::error::EMBEDDING_MODEL_REJECTED;
-
-#[cfg(target_os = "linux")]
-use common::Client;
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -136,12 +128,6 @@ const TIGHT_BOUND: u64 = 64;
 /// The name of the test model.
 #[cfg(target_os = "linux")]
 const MODEL: &str = "acme/graph";
-/// Bytes of each portion of a load.
-#[cfg(target_os = "linux")]
-const PORTION: usize = 1024;
-/// How long a node takes to make its copy, prepare it and announce it.
-#[cfg(target_os = "linux")]
-const SETTLE: Duration = Duration::from_secs(60);
 /// The file in a node's data directory that makes the recipe `one` announce the operator set before the binary's.
 #[cfg(target_os = "linux")]
 const OLDER_FLAG: &str = "announce-older-operator-set";
@@ -216,133 +202,24 @@ fn with_parameter(file: &[u8], key: &str, value: ParamValue<'static>) -> Vec<u8>
     write_model(&d, m.graph(), &tensors).expect("the file written again")
 }
 
-/// The SHA-256 of a model file: its closing digest.
+/// The state of [`MODEL`], if it is in the catalog.
 #[cfg(target_os = "linux")]
-fn sha(file: &[u8]) -> [u8; 32] {
-    file[file.len() - 32..].try_into().unwrap()
-}
-
-/// The memory the descriptor of `file` declares.
-#[cfg(target_os = "linux")]
-fn declared(file: &[u8]) -> u64 {
-    let m = ModelFile::parse(file).unwrap();
-    m.descriptor().parameter(executor::PARAM_MEMORY_BYTES).and_then(ParamValue::as_uint).unwrap()
-}
-
-/// Sends `file` by portions under `name`, and gives back the last answer or the first refusal.
-#[cfg(target_os = "linux")]
-fn load(c: &mut Client, name: &str, file: &[u8]) -> Document {
-    let mut at = 0;
-    loop {
-        let end = (at + PORTION).min(file.len());
-        let portion = Document::new()
-            .with(LOAD_EMBEDDING_MODEL, name)
-            .with("offset", Value::Int64(at as i64))
-            .with("totalBytes", Value::Int64(file.len() as i64))
-            .with("sha256", Value::Binary { subtype: 0, bytes: sha(file).to_vec() })
-            .with("memoryBytes", Value::Int64(declared(file) as i64))
-            .with("data", Value::Binary { subtype: 0, bytes: file[at..end].to_vec() });
-        let r = c.run(MODELS_DB, portion);
-        if !common::ok(&r) || end >= file.len() {
-            return r;
-        }
-        at = end;
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn list(c: &mut Client) -> Document {
-    let r = c.run(MODELS_DB, Document::new().with(LIST_EMBEDDING_MODELS, 1));
-    assert!(common::ok(&r), "{r:?}");
-    r
-}
-
-#[cfg(target_os = "linux")]
-fn array(d: &Document, field: &str) -> Vec<Document> {
-    match d.get(field) {
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(|v| match v {
-                Value::Document(d) => Some(d.clone()),
-                _ => None,
-            })
-            .collect(),
-        other => panic!("{field}: {other:?} in {d:?}"),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn int(d: &Document, field: &str) -> i64 {
-    match d.get(field) {
-        Some(Value::Int64(v)) => *v,
-        Some(Value::Int32(v)) => i64::from(*v),
-        other => panic!("{field}: {other:?} in {d:?}"),
-    }
-}
-
-/// The entry of model `name` in the list, if it is there.
-#[cfg(target_os = "linux")]
-fn model(c: &mut Client, name: &str) -> Option<Document> {
-    array(&list(c), "models").into_iter().find(|m| m.get("name") == Some(&Value::from(name)))
-}
-
-#[cfg(target_os = "linux")]
-fn state(c: &mut Client) -> Option<String> {
-    model(c, MODEL).and_then(|m| match m.get("state") {
-        Some(Value::String(s)) => Some(s.clone()),
-        _ => None,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn missing_on(c: &mut Client) -> Vec<i64> {
-    let m = model(c, MODEL).expect("the model");
-    match m.get("missingOn") {
-        Some(Value::Array(a)) => a
-            .iter()
-            .map(|v| match v {
-                Value::Int64(n) => *n,
-                Value::Int32(n) => i64::from(*n),
-                other => panic!("{other:?}"),
-            })
-            .collect(),
-        other => panic!("missingOn: {other:?}"),
-    }
+fn state(c: &Admin) -> Option<String> {
+    c.model(MODEL).map(|m| text(&m, "state").to_owned())
 }
 
 /// The memory of models node `id` announces it has left.
 #[cfg(target_os = "linux")]
-fn free_memory(c: &mut Client, id: u64) -> Option<i64> {
-    array(&list(c), "nodes")
-        .into_iter()
-        .find(|n| int(n, "nodeId") == id as i64)
-        .map(|n| int(&n, "freeModelMemoryBytes"))
-}
-
-#[cfg(target_os = "linux")]
-fn refused(r: &Document, words: &str) {
-    assert!(!common::ok(r), "accepted: {r:?}");
-    assert_eq!(r.get("code"), Some(&Value::Int32(EMBEDDING_MODEL_REJECTED.code)), "{r:?}");
-    let msg = match r.get("errmsg") {
-        Some(Value::String(s)) => s.clone(),
-        other => panic!("errmsg: {other:?}"),
-    };
-    assert!(msg.contains(words), "`{words}` in {msg}");
-}
-
-#[cfg(target_os = "linux")]
-fn settle(what: &str, mut f: impl FnMut() -> bool) {
-    let end = Instant::now() + SETTLE;
-    while !f() {
-        assert!(Instant::now() < end, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+fn free_memory(c: &Admin, id: u64) -> Option<i64> {
+    let nodes = array(&c.list(), "nodes");
+    let node = nodes.iter().find(|n| int(n, "nodeId") == id as i64);
+    node.map(|n| int(n, "freeModelMemoryBytes"))
 }
 
 /// The value of the series `name` of model [`MODEL`] in node `n`'s `/metrics`, if it is there.
 #[cfg(target_os = "linux")]
 fn model_series(n: &NodeProc, name: &str) -> Option<f64> {
-    let text = metrics(n);
+    let text = Admin::of(n.admin_addr()).metrics();
     let start = format!("{name}{{model=\"{MODEL}\"}} ");
     text.lines().find_map(|l| l.strip_prefix(&start)?.parse::<f64>().ok())
 }
@@ -351,15 +228,8 @@ fn model_series(n: &NodeProc, name: &str) -> Option<f64> {
 #[cfg(target_os = "linux")]
 fn series(n: &NodeProc, name: &str) -> Option<f64> {
     let start = format!("{name} ");
-    metrics(n).lines().find_map(|l| l.strip_prefix(&start)?.parse::<f64>().ok())
-}
-
-#[cfg(target_os = "linux")]
-fn metrics(n: &NodeProc) -> String {
-    let at = n.admin_addr().expect("an administration port").to_string();
-    let (code, body) = request(&at, Method::Get, "/metrics", b"").expect("/metrics");
-    assert_eq!(code, 200);
-    String::from_utf8(body).expect("text")
+    let text = Admin::of(n.admin_addr()).metrics();
+    text.lines().find_map(|l| l.strip_prefix(&start)?.parse::<f64>().ok())
 }
 
 /// The bytes the process `pid` keeps locked in memory (`VmLck` of `/proc/<pid>/status`).
@@ -383,31 +253,35 @@ fn a_graph_model_is_checked_and_prepared_off_the_reactors() {
     let d = data_dir("one");
     let n = start_self("one", &[], Some(&d.0), &[]);
     assert!(n.wait_ready(common::READY));
-    let mut c = Client::new(&n);
+    let c = Admin::of(n.admin_addr());
     let file = graph_model::graph_file(MODEL);
     // A file whose descriptor names an output the graph does not have fails the check of its interface, and leaves
     // neither an entry nor a load.
     let wrong = with_parameter(&file, executor::PARAM_OUTPUT, ParamValue::Text("no_such_output"));
-    refused(&load(&mut c, MODEL, &wrong), "no_such_output");
-    assert!(model(&mut c, MODEL).is_none(), "a refused file has no entry");
-    assert!(array(&list(&mut c), "loads").is_empty(), "nor a load");
+    refused(&c.send(MODEL, &wrong), "no_such_output");
+    assert!(c.model(MODEL).is_none(), "a refused file has no entry");
+    assert!(array(&c.list(), "loads").is_empty(), "nor a load");
     // A model whose descriptor bounds its memory below what it takes once prepared.
     let tight = with_parameter(&file, executor::PARAM_MEMORY_BYTES, ParamValue::UInt(TIGHT_BOUND));
-    refused(&load(&mut c, MODEL, &tight), &format!("bounds it to {TIGHT_BOUND}"));
-    assert!(model(&mut c, MODEL).is_none());
+    refused(&c.send(MODEL, &tight), &format!("bounds it to {TIGHT_BOUND}"));
+    assert!(c.model(MODEL).is_none());
     // The model itself: checked and prepared out of the reactors (both refuse to run on one), then READY.
-    let r = load(&mut c, MODEL, &file);
-    assert!(common::ok(&r), "{r:?}");
-    settle("the model READY", || state(&mut c).as_deref() == Some("READY"));
-    let m = model(&mut c, MODEL).unwrap();
-    assert_eq!(int(&m, "memoryBytes"), declared(&file) as i64, "a graph model declares its bound");
+    let r = c.send(MODEL, &file);
+    assert!(ok(&r), "{r:?}");
+    settle("the model READY", || state(&c).as_deref() == Some("READY"));
+    let m = c.model(MODEL).unwrap();
+    assert_eq!(
+        int(&m, "memoryBytes"),
+        declared_memory(&file) as i64,
+        "a graph model declares its bound"
+    );
     // Its time of preparation and its bytes, within the bound, counted in the memory of models.
     let seconds =
         model_series(&n, "teseladb_embed_model_prepare_seconds").expect("prepare seconds");
     assert!(seconds >= 0.0);
     let prepared = model_series(&n, "teseladb_embed_model_prepared_bytes").expect("prepared bytes");
-    assert!(prepared > 0.0 && prepared <= declared(&file) as f64, "{prepared}");
-    let free = free_memory(&mut c, n.node_id().0).expect("the node's memory of models");
+    assert!(prepared > 0.0 && prepared <= declared_memory(&file) as f64, "{prepared}");
+    let free = free_memory(&c, n.node_id().0).expect("the node's memory of models");
     assert_eq!(
         free,
         MEMORY as i64 - prepared as i64,
@@ -425,14 +299,13 @@ fn the_declared_memory_is_checked_on_every_node_before_the_first_portion() {
     assert!(one.wait_ready(common::READY));
     let small = start_self("small", &[one.peer_addr().to_string()], None, &[]);
     assert!(small.wait_ready(common::READY));
-    let mut c = Client::new(&one);
-    settle("both nodes announced", || array(&list(&mut c), "nodes").len() == 2);
+    let c = Admin::of(one.admin_addr());
+    settle("both nodes announced", || array(&c.list(), "nodes").len() == 2);
     let file = graph_model::graph_file(MODEL);
-    assert!(declared(&file) > SMALL_MEMORY);
-    refused(&load(&mut c, MODEL, &file), "memory");
-    let r = c.run(MODELS_DB, Document::new().with("count", WEIGHTS_COLL));
-    assert_eq!(int(&r, "n"), 0, "the first portion was not taken");
-    assert!(model(&mut c, MODEL).is_none());
+    assert!(declared_memory(&file) > SMALL_MEMORY);
+    refused(&c.send(MODEL, &file), "memory");
+    assert!(array(&c.list(), "loads").is_empty(), "the first portion was not taken");
+    assert!(c.model(MODEL).is_none());
     small.stop();
     one.stop();
 }
@@ -447,30 +320,26 @@ fn an_earlier_operator_set_keeps_the_model_from_ready_and_the_node_out() {
     assert!(n3.wait_ready(common::READY));
     let mut n2 = start_self("one", &seed, Some(&d2.0), &[]);
     assert!(n2.wait_ready(common::READY));
-    let mut c = Client::new(&n1);
-    settle("three nodes announced", || array(&list(&mut c), "nodes").len() == 3);
+    let c = Admin::of(n1.admin_addr());
+    settle("three nodes announced", || array(&c.list(), "nodes").len() == 3);
     // One node goes down, two keep Group 0's majority, and the model enters while it is away.
     n2.terminate();
     let file = graph_model::graph_file(MODEL);
-    let r = load(&mut c, MODEL, &file);
-    assert!(common::ok(&r), "{r:?}");
-    assert_eq!(state(&mut c).as_deref(), Some("REGISTERING"));
+    let r = c.send(MODEL, &file);
+    assert!(ok(&r), "{r:?}");
+    assert_eq!(state(&c).as_deref(), Some("REGISTERING"));
     // It comes back announcing the operator set before the model's: the model does not reach READY.
     std::fs::write(d2.0.join(OLDER_FLAG), b"").unwrap();
     n2.restart().unwrap();
     assert!(n2.wait_ready(common::READY));
     std::thread::sleep(Duration::from_secs(5));
-    assert_eq!(
-        state(&mut c).as_deref(),
-        Some("REGISTERING"),
-        "a node runs an earlier operator set"
-    );
+    assert_eq!(state(&c).as_deref(), Some("REGISTERING"), "a node runs an earlier operator set");
     // With this binary's operator set it does.
     n2.terminate();
     std::fs::remove_file(d2.0.join(OLDER_FLAG)).unwrap();
     n2.restart().unwrap();
     assert!(n2.wait_ready(common::READY));
-    settle("the model READY", || state(&mut c).as_deref() == Some("READY"));
+    settle("the model READY", || state(&c).as_deref() == Some("READY"));
     // A node of the earlier operator set does not join a cluster whose loaded model needs the later one.
     let began = Instant::now();
     let e = match spawn_self("older", &seed, None, &[]) {
@@ -493,16 +362,16 @@ fn a_joining_node_prepares_the_model_before_it_announces_it() {
     let (d1, d2) = (data_dir("join1"), data_dir("join2"));
     let n1 = start_self("one", &[], Some(&d1.0), &[]);
     assert!(n1.wait_ready(common::READY));
-    let mut c = Client::new(&n1);
+    let c = Admin::of(n1.admin_addr());
     let file = graph_model::graph_file(MODEL);
-    assert!(common::ok(&load(&mut c, MODEL, &file)));
-    settle("the model READY", || state(&mut c).as_deref() == Some("READY"));
+    assert!(ok(&c.send(MODEL, &file)));
+    settle("the model READY", || state(&c).as_deref() == Some("READY"));
     let n2 = start_self("one", &[n1.peer_addr().to_string()], Some(&d2.0), &[]);
     assert!(n2.wait_ready(common::READY));
     let id2 = n2.node_id().0 as i64;
-    settle("the new node announced", || array(&list(&mut c), "nodes").len() == 2);
+    settle("the new node announced", || array(&c.list(), "nodes").len() == 2);
     // From the moment it announces its copy, the node has the model prepared.
-    settle("the copy of the new node", || !missing_on(&mut c).contains(&id2));
+    settle("the copy of the new node", || !missing_on(&c.model(MODEL).unwrap()).contains(&id2));
     let prepared = model_series(&n2, "teseladb_embed_model_prepared_bytes");
     assert!(prepared.is_some_and(|b| b > 0.0), "announced before it was prepared: {prepared:?}");
     assert!(Path::new(&d2.0).join(teseladb_server::embed_models::COPIES_DIR).is_dir());
@@ -543,7 +412,7 @@ fn one_prepared_model_serves_eight_inference_threads() {
     assert!(Arc::ptr_eq(&first, &again), "one prepared model per process");
     let found = embed_prepare::prepared(&sha(&file)).expect("found by its SHA-256");
     assert!(Arc::ptr_eq(&first, &found));
-    assert!(first.prepared_bytes() > 0 && first.prepared_bytes() <= declared(&file));
+    assert!(first.prepared_bytes() > 0 && first.prepared_bytes() <= declared_memory(&file));
     let alone = embed_texts(&first);
     assert!(alone.iter().all(|t| t.result.is_ok()), "{alone:?}");
     let threads: Vec<_> = (0..THREADS)

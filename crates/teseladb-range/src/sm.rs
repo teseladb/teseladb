@@ -367,6 +367,8 @@ pub struct RangeSm {
     /// The last entry that wrote a key past the indexes (a multikey mark), noted before its
     /// versions are written (010 FR-037).
     multikey: Arc<AtomicU64>,
+    /// Where the node counts what its replicas write of each table of SQL.
+    written: Option<Arc<crate::written::Written>>,
     checksum: Option<(u64, Hlc)>,
     /// Born from a split and its `SplitGenesis` not applied when it was opened: its parent and
     /// the parent's `Split`.
@@ -753,6 +755,7 @@ impl RangeSm {
             // From what the range had applied when it was opened: opened again in the same
             // process, it never gives a planner a count it gave before a mark was written.
             multikey: Arc::new(AtomicU64::new(applied)),
+            written: None,
             checksum: None,
             born: s.born,
             from_split: s.from_split,
@@ -886,6 +889,11 @@ impl RangeSm {
     /// Tells the replica the core it runs on (007 FR-011).
     pub fn set_core(&mut self, core: u16) {
         self.core = Some(core);
+    }
+
+    /// Counts there what it writes of the tables of SQL from now on (032 FR-014).
+    pub fn count_in(&mut self, written: Arc<crate::written::Written>) {
+        self.written = Some(written);
     }
 
     /// The core the range moved to and the intent that moved it (007 FR-011), as the last
@@ -1750,9 +1758,7 @@ impl RangeState for RangeSm {
     }
 
     fn fenced(&self, key: &[u8]) -> bool {
-        // Faulty variant (018 T005): the range takes the writes of a resharding's critical
-        // section, so one that found the collection before it may land after the last catch-up.
-        crate::fence::covers(&self.fences, key) && !cfg!(teseladb_bug = "reshard_without_fence")
+        crate::fence::covers(&self.fences, key)
     }
 }
 
@@ -2044,6 +2050,9 @@ impl StateMachine for RangeSm {
         // snapshot carries them. One that carries none comes from a range without derived
         // writes, whose local keys hold none either.
         self.derived.reload(embed.unwrap_or_default());
+        if let Some(written) = &self.written {
+            written.everything();
+        }
         // A snapshot may bring records: the reaper reads the range again (H-040).
         self.txn_mark = applied;
         self.applied = applied;

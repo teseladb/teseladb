@@ -1,7 +1,7 @@
 //! A Kerberos 5 initiator for the GSSAPI tests (013 T036): a keytab in MIT's format and an
 //! `AP-REQ` made as MIT's initiator makes it (ticket, authenticator with the GSS-API checksum,
-//! subkey and sequence number), and the initiator's wrap tokens of RFC 4121. Shared by the
-//! acceptor's tests here and the `saslStart` tests of `teseladb-wire`.
+//! subkey and sequence number), and the initiator's wrap tokens of RFC 4121. For the
+//! acceptor's tests.
 
 use teseladb_auth::kerberos::{self, ServiceKey};
 pub use teseladb_crypto::kerberos::EncType;

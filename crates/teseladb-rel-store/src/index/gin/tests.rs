@@ -125,6 +125,35 @@ fn several_conditions_are_met_at_once() {
 }
 
 #[test]
+fn a_limit_leaves_out_some_rows_of_what_many_have() {
+    let mut db = Db::with(&MemoryKv::new(), functions());
+    teseladb_rel_types::prepare(&mut db.kit.session);
+    let t = db.table(&[("id", INT4OID), ("a", INT4ARRAYOID)], &["id"]);
+    let row = |i: i32| {
+        let few = (i % 100 == 0).then_some(Some(2));
+        let numbers: Vec<_> = [Some(1), Some(3)].into_iter().chain(few).collect();
+        vec![Some(i.into()), Some(ints(&numbers))]
+    };
+    db.rows(t, (1..=3000).map(row).collect());
+    let index = db.index_of((t, pg_am::GIN_AM_OID), &[2], &[INT4OID]).unwrap();
+    let contains = |numbers: &[Option<i32>]| vec![key(1, 2, ints(numbers))];
+    let mut found = |limit: &str, numbers: &[Option<i32>]| {
+        db.kit.session.guc.set("gin_fuzzy_search_limit", limit);
+        db.firsts(t, by(index, contains(numbers))).len()
+    };
+    assert_eq!(found("0", &[Some(1)]), 3000);
+    let few = found("50", &[Some(1)]);
+    assert!((10..=150).contains(&few), "{few}");
+    // Those of an element with a few rows are all given, also when others have many.
+    assert_eq!(found("50", &[Some(2)]), 30);
+    assert_eq!(found("50", &[Some(1), Some(2)]), 30);
+    // With two elements each one keeps more, and a row needs both.
+    let both = found("500", &[Some(1), Some(3)]);
+    assert!((150..=600).contains(&both), "{both}");
+    assert_eq!(found("5000", &[Some(1)]), 3000);
+}
+
+#[test]
 fn a_change_moves_the_entries_of_a_row() {
     let (mut db, t, index) = table();
     let nine = || vec![key(1, 2, ints(&[Some(9)]))];

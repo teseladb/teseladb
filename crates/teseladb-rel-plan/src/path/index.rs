@@ -350,9 +350,12 @@ pub(super) fn build_paths(
             }
             clauses.push(clause.clone());
         }
-        if clauses.is_empty() && !index.am.optional_key {
-            return Ok((result, skipped));
-        }
+    }
+    // A method that needs a condition takes it on any of its columns, and one that searches needs a search.
+    let searches = is_search(p, index, &clauses)?;
+    let lacks_search = matches!(index.extension, Some(ExtensionMethod::Search(_))) && !searches;
+    if lacks_search || clauses.is_empty() && !index.am.optional_key {
+        return Ok((result, skipped));
     }
     let mut outer = p.st[rel].lateral_relids.clone();
     for clause in &clauses {
@@ -363,7 +366,6 @@ pub(super) fn build_paths(
     let ordered =
         !of.only_bitmap && !index.sortopfamily.is_empty() && has_useful_keys(p.st, root, rel);
     let only = !of.only_bitmap && check_index_only(p, rel, index)?;
-    let searches = is_search(p, index, &clauses)?;
     let mut order = OrderBy::default();
     if !of.only_bitmap && !ordered && index.am.can_order_by_op && has_useful_keys(p.st, root, rel) {
         order = match_order(p, root, rel, index)?;

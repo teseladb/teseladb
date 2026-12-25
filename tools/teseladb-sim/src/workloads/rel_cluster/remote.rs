@@ -8,6 +8,7 @@ use teseladb_range::changed::{ChangedPage, Since};
 use teseladb_range::host::{RangeError, Reply};
 use teseladb_range::push::TxnView;
 use teseladb_range::pushdown::{self, Program, Room};
+use teseladb_rel_catalog::lease::Notices;
 use teseladb_rel_core::{Oid, SqlError, SqlResult, states};
 use teseladb_rel_session::node::{Activity, Answer as PeerAnswer, Ask as PeerAsk, Peers};
 use teseladb_rel_session::stat::table::Counted;
@@ -56,7 +57,7 @@ pub enum Question<R> {
     Erase(Vec<Vec<u8>>),
     /// Of every node that is alive, or something to tell them.
     Peers(Box<PeerAsk>),
-    /// How many times the node was told that the schema of a database is about to change.
+    /// What the node was told of the changes of the schema of a database.
     Changes(Oid),
     /// What the session tells of itself.
     Note(Box<Activity>),
@@ -80,7 +81,7 @@ pub enum Answered<P> {
     Locks(Vec<(Object, Owner, u8)>),
     Sessions(Vec<SessionView>),
     Peers(Vec<PeerAnswer>),
-    Count(u64),
+    Changes(Notices),
 }
 
 /// Who a session is.
@@ -170,6 +171,11 @@ impl<P, R> Remote<P, R> {
     /// From here on the transaction may commit.
     pub fn ending(&self) -> SqlResult<()> {
         self.tell(Question::Ending)
+    }
+
+    /// Whether the simulator closed the session: nothing answers it any more.
+    pub fn is_closed(&self) -> bool {
+        self.link.is_closed()
     }
 
     pub fn stack_left(&self) -> usize {
@@ -369,7 +375,13 @@ impl<P, R> Cluster for Remote<P, R> {
         ask!(self, Question::Sessions, Sessions)
     }
     fn sleep_ms(&self, ms: u64) -> SqlResult<()> {
-        self.tell(Question::Sleep(ms))
+        let slept = self.tell(Question::Sleep(ms));
+        if slept.is_err() {
+            // Nobody tells the time any more, and who waits for a moment has to see it come.
+            let last = self.last.get();
+            self.last.set(Hlc { physical: last.physical + ms, ..last });
+        }
+        slept
     }
 }
 
@@ -381,13 +393,19 @@ impl<P, R> Peers for Remote<P, R> {
         // A session that is closed tells nothing.
         let _ = self.ask(ask);
     }
-    fn changes(&self, database: Oid) -> u64 {
-        ask!(self, Question::Changes(database), Count).unwrap_or(0)
+    fn changes(&self, database: Oid) -> Notices {
+        // A session that is closed hears of nothing.
+        let unheard = Notices { since: None, ..Notices::default() };
+        ask!(self, Question::Changes(database), Changes).unwrap_or(unheard)
     }
     fn notified(&self, _: Oid) -> u64 {
         0
     }
     fn hear(&self, _: Oid, _: i32, _: Option<u64>) {}
+    fn round(&self) -> u64 {
+        // A simulated cluster has a few nodes.
+        0
+    }
     fn note(&self, _: i32, change: &mut dyn FnMut(&mut Activity)) {
         self.change(change);
     }

@@ -331,19 +331,18 @@ impl RowFormat {
     ) -> SqlResult<(Head, Row)> {
         let bad = || corrupted("a row");
         let view = RowView::open(bytes).ok_or_else(bad)?;
-        let mut cells = Vec::with_capacity(self.kinds.len());
-        view.cells(&self.kinds, &mut cells).ok_or_else(bad)?;
-        let mut values = Vec::with_capacity(cells.len());
-        for (i, (cell, column)) in cells.iter().zip(&self.columns).enumerate() {
-            if column.dropped || !wanted(i) {
-                values.push(None);
-                continue;
-            }
+        let mut values = Vec::with_capacity(self.kinds.len());
+        let read = |i: usize, cell: Cell<'_>| {
+            let column = &self.columns[i];
+            let is_out = column.dropped || !wanted(i);
             values.push(match cell {
+                _ if is_out => None,
                 Cell::Absent if i < view.columns => None,
-                cell => column.value(s, *cell, fetch)?,
+                cell => column.value(s, cell, fetch)?,
             });
-        }
+            SqlResult::Ok(())
+        };
+        view.each(&self.kinds, read).ok_or_else(bad)??;
         Ok((view.head, Row(values)))
     }
 

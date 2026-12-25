@@ -462,7 +462,6 @@ mod tests {
             params: vec!["split=10".into()],
             ports: Some(Ports {
                 peer: "127.0.0.1:3".parse().unwrap(),
-                clients: vec!["127.0.0.1:4".parse().unwrap()],
                 admin: None,
                 http: Vec::new(),
                 rel: vec!["127.0.0.1:5".parse().unwrap()],
@@ -480,7 +479,7 @@ mod tests {
 
     #[test]
     fn start_errors_come_back_with_their_kind() {
-        let e = NodeError::Io(io::Error::new(io::ErrorKind::AddrInUse, "clients' port: busy"));
+        let e = NodeError::Io(io::Error::new(io::ErrorKind::AddrInUse, "port of SQL: busy"));
         let line = error_line(&e);
         let rest = line.strip_prefix("error ").unwrap();
         let (kind, message) = rest.split_once(' ').unwrap();

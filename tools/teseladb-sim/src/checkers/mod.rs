@@ -1,17 +1,13 @@
-//! Checkers. Those of 002 (documents, transactions, indexes) are added with them.
+//! Checkers.
 
-pub mod changestream_delivery;
-pub mod doc_counts;
+pub mod changes_delivery;
 pub mod durability;
 pub mod embed;
-pub mod index_consistency;
 pub mod linearizable;
 pub mod liveness;
 pub mod raft_safety;
 pub mod search_results;
 pub mod snapshot_isolation;
-pub mod sql_equivalence;
-pub mod sql_resources;
 pub mod storage;
 
 /// A property that does not hold.

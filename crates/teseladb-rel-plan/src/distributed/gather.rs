@@ -68,6 +68,8 @@ pub fn gather_merge(
     }
     let workers = sub.parallel_workers;
     let mut new = path(p, rel, target, PathKind::GatherMerge { subpath, workers });
+    // The workers have none of their own.
+    new.parallel_safe = false;
     new.pathkeys = pathkeys;
     new.rows = rows.unwrap_or(p.st[rel].rows);
     // The session of the statement is one more.

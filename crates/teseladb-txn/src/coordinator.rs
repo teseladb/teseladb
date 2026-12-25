@@ -685,6 +685,19 @@ impl Coordinator {
         self.record_g.expect("the record was sent with the first write")
     }
 
+    /// Whether another node undid the transaction, as far as its record has said.
+    #[must_use]
+    pub fn is_undone(&self) -> bool {
+        self.doomed == Some(TxnError::NoSuchTransaction)
+    }
+
+    /// Whether another node may have undone it by `now` without its record saying so yet: what it reads then counts only
+    /// once a heartbeat is answered, since its writes may be gone (FR-007).
+    #[must_use]
+    pub fn in_doubt(&self, now: Nanos) -> bool {
+        self.record == RecordState::Created && self.heartbeat.in_doubt(now)
+    }
+
     /// Sends the heartbeat when it is due, the requests a range refused with `OutOfRange` where
     /// `route` puts their keys now, and resolutions that failed again; answers a commit whose mark
     /// the wall clock `wall_ms` has reached.
@@ -785,11 +798,13 @@ impl Coordinator {
         }
         match p {
             Pending::Begin => self.begin_done(r),
-            Pending::Heartbeat => {
-                if let Err(RangeError::NoSuchTransaction) = r {
+            Pending::Heartbeat => match r {
+                Ok(_) => self.heartbeat.taken(),
+                Err(RangeError::NoSuchTransaction) => {
                     self.doomed = Some(TxnError::NoSuchTransaction);
                 }
-            }
+                Err(_) => {}
+            },
             Pending::Intents(w) => self.intents_done(route, w, r),
             Pending::Push(w, owner) => self.push_done(w, owner, r),
             Pending::ResolveOther(w) => match r {

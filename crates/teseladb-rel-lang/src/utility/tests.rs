@@ -204,6 +204,15 @@ fn each_language_checks_its_functions() {
     let wrong = check(c, "x", Some("nolib"), None);
     let text = "could not access file \"nolib\": No such file or directory";
     assert_eq!(message(wrong), said("58P01", text));
+    for (file, shown) in
+        [("$libdir/x", "x"), ("$libdir/a/x", "$libdir/a/x"), ("$libdir/", ""), ("$other", "$other")]
+    {
+        let wrong = check(c, "x", Some(file), None);
+        let text = format!("could not access file \"{shown}\": No such file or directory");
+        assert_eq!(message(wrong), said("58P01", &text));
+    }
+    let wrong = check(c, "x", Some("$other/x"), None);
+    assert_eq!(message(wrong), said("42602", "invalid macro name in path: $other/x"));
     let wrong = check(c, "x", library, None);
     let text = "could not find function \"x\" in file \"$libdir/plpgsql\"";
     assert_eq!(message(wrong), said("42883", text));

@@ -39,11 +39,6 @@ impl Ttl {
 
     /// The latest date that has expired at cluster time `now_ms`.
     pub fn cutoff(&self, now_ms: i64) -> i64 {
-        // Faulty variant (009 T028): the seconds go the wrong way, and documents that have not
-        // expired yet go.
-        #[cfg(teseladb_bug = "ttl_deletes_live")]
-        return now_ms.saturating_add((self.seconds * MS_PER_SECOND) as i64);
-        #[cfg(not(teseladb_bug = "ttl_deletes_live"))]
         now_ms.saturating_sub((self.seconds * MS_PER_SECOND) as i64)
     }
 }

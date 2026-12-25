@@ -139,7 +139,7 @@ pub fn domain_has_constraints(s: &mut Session, type_oid: Oid) -> SqlResult<bool>
         }
         let filter = [(pg_constraint::CONTYPID, info.oid.into())];
         let catalog = s.catalog();
-        for row in catalog.scan(s, pg_constraint::CONSTRAINT_RELATION_ID, &filter)? {
+        for row in catalog.known(s, pg_constraint::CONSTRAINT_RELATION_ID, &filter)?.iter() {
             if row.char(pg_constraint::CONTYPE)? == pg_constraint::CONSTRAINT_CHECK {
                 return Ok(true);
             }

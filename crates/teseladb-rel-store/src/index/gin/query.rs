@@ -25,17 +25,59 @@ const NEAR: usize = 16;
 /// `MAX_MAYBE_ENTRIES`: the elements in doubt whose every answer is tried.
 const MOST_MAYBE: usize = 4;
 
+/// Which rows of an element stay when `gin_fuzzy_search_limit` leaves some out by chance.
+struct Chance {
+    state: u64,
+    kept: f64,
+}
+
+impl Chance {
+    /// `dropItem`, the other way round.
+    fn keeps(&mut self) -> bool {
+        // SplitMix64: a bit of the session's own chance for each row would be too much.
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut bits = self.state;
+        bits = (bits ^ bits >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        bits = (bits ^ bits >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (bits ^ bits >> 31) as f64 / u64::MAX as f64 <= self.kept
+    }
+}
+
 /// The rows of an element, in order.
 enum Rows {
     /// Read as they are needed.
-    Stream { prefix: Vec<u8>, cursor: Option<Box<dyn KvCursor>>, now: Option<Vec<u8>>, ended: bool },
+    Stream {
+        prefix: Vec<u8>,
+        cursor: Option<Box<dyn KvCursor>>,
+        now: Option<Vec<u8>>,
+        ended: bool,
+        chance: Option<Chance>,
+    },
     /// Those of several elements.
     List(Vec<Vec<u8>>, usize),
 }
 
 impl Rows {
     fn stream(prefix: Vec<u8>) -> Rows {
-        Rows::Stream { prefix, cursor: None, now: None, ended: false }
+        Rows::Stream { prefix, cursor: None, now: None, ended: false, chance: None }
+    }
+
+    /// About how many they are.
+    fn count(&self, reader: &Reader) -> SqlResult<u64> {
+        Ok(match self {
+            Rows::List(rows, _) => rows.len() as u64,
+            Rows::Stream { prefix, .. } => {
+                reader.kv.borrow_mut().stats(&Span::prefix(prefix.clone()))?.keys
+            }
+        })
+    }
+
+    /// Leaves some of them out.
+    fn thin(&mut self, mut by: Chance) {
+        match self {
+            Rows::List(rows, _) => rows.retain(|_| by.keeps()),
+            Rows::Stream { chance, .. } => *chance = Some(by),
+        }
     }
 
     /// The first row at or after another.
@@ -45,7 +87,7 @@ impl Rows {
                 *at += rows[*at..].partition_point(|r| r.as_slice() < target);
                 Ok(rows.get(*at).map(Vec::as_slice))
             }
-            Rows::Stream { prefix, cursor, now, ended } => {
+            Rows::Stream { prefix, cursor, now, ended, chance } => {
                 let mut steps = 0;
                 while !*ended && now.as_ref().is_none_or(|n| n.as_slice() < target) {
                     if cursor.is_none() || steps == NEAR {
@@ -62,7 +104,14 @@ impl Rows {
                     };
                     match next {
                         Some((key, value)) => {
-                            *now = Some(entry_row(&key[PART_LEN..], &value.bytes)?.0.to_vec());
+                            let row = entry_row(&key[PART_LEN..], &value.bytes)?.0;
+                            let left_out = row >= target
+                                && chance.as_mut().is_some_and(|chance| !chance.keeps());
+                            *now = (!left_out).then(|| row.to_vec());
+                            if left_out {
+                                // The next ones are near, and this one is not to be read again.
+                                steps = NEAR + 1;
+                            }
                         }
                         None => (*now, *ended) = (None, true),
                     }
@@ -183,16 +232,7 @@ impl Condition {
         }
         let mut order: Vec<(u64, usize)> = Vec::with_capacity(self.rows.len());
         for (i, rows) in self.rows.iter().enumerate() {
-            order.push((
-                match rows {
-                    _ if self.rows.len() == 1 => 0,
-                    Rows::List(rows, _) => rows.len() as u64,
-                    Rows::Stream { prefix, .. } => {
-                        reader.kv.borrow_mut().stats(&Span::prefix(prefix.clone()))?.keys
-                    }
-                },
-                i,
-            ));
+            order.push((if self.rows.len() == 1 { 0 } else { rows.count(reader)? }, i));
         }
         order.sort_unstable();
         let mut check = vec![Ternary::Maybe; self.rows.len()];
@@ -339,6 +379,29 @@ fn all_rows(
     collect(s, reader, within, |_, _, _| Ok(Some(true)))
 }
 
+/// What `startScan` does with `gin_fuzzy_search_limit`: when every element has many more rows than the limit, some of each
+/// one are left out, in the hope that about as many as the limit are found.
+fn thin(s: &mut Session, reader: &Reader, conditions: &mut [Condition]) -> SqlResult<()> {
+    let limit = s.guc.int("gin_fuzzy_search_limit", 0);
+    if limit <= 0 {
+        return Ok(());
+    }
+    let elements = conditions.iter().map(|c| c.rows.len()).sum::<usize>() as f64;
+    let limit = limit as f64;
+    let mut counts = Vec::new();
+    for rows in conditions.iter().flat_map(|c| &c.rows) {
+        let count = rows.count(reader)? as f64;
+        if count <= elements * limit {
+            return Ok(());
+        }
+        counts.push(count);
+    }
+    for (rows, count) in conditions.iter_mut().flat_map(|c| &mut c.rows).zip(counts) {
+        rows.thin(Chance { state: s.env().random(), kept: limit / (count / elements).floor() });
+    }
+    Ok(())
+}
+
 /// `ginNewScanKey`; `None` when no row can meet the conditions.
 fn conditions(
     s: &mut Session,
@@ -411,6 +474,7 @@ fn conditions(
         });
     }
     out.sort_by_key(|c| c.only_excludes);
+    thin(s, reader, &mut out)?;
     for condition in &mut out {
         condition.plan(s, reader, index)?;
     }

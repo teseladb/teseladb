@@ -4,15 +4,16 @@
 use teseladb_rel_core::{Datum, FnCall, Row, Session};
 
 use super::{Persistence, Slot};
-use crate::logical::node::{all as all_of, has_history, shared, sweep};
+use crate::logical::history::lost;
+use crate::logical::node::{all as all_of, shared, sweep};
 use crate::logical::{Value, rows, some_lsn, some_time};
 
 /// `pg_get_replication_slots`.
 pub(super) fn all(s: &mut Session, call: &mut FnCall<'_>) -> Value {
     sweep::<Slot>(s)?;
-    let now = shared(s)?.cluster.now();
     let slots = all_of::<Slot>(s)?;
-    rows(call, slots.iter().map(|slot| row(slot, has_history(now, slot.restart))).collect())
+    let gone = lost(&*shared(s)?, &slots)?;
+    rows(call, slots.iter().map(|slot| row(slot, !gone.contains(&slot.restart))).collect())
 }
 
 fn row(slot: &Slot, whole: bool) -> Row {

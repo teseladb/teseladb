@@ -16,7 +16,9 @@ use teseladb_meta::embedding_providers::{
     KeyUse, ProviderApi, ProviderChange, ProviderConfig, ProviderModel, SealedSecret, open_secret,
     seal_secret, secret_aad,
 };
-use teseladb_meta::group0::{Group0Error, Group0Result, Group0Sm, SNAPSHOT_VERSION};
+use teseladb_meta::group0::{
+    Group0Error, Group0Result, Group0Sm, SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_ENROLL_KEYS,
+};
 use teseladb_meta::indexes::{IndexCommand, SearchIndexKind, SearchModelPin};
 use teseladb_meta::node_versions::{FORMAT, key as node_key, restore_format};
 use teseladb_meta::tenants::qualified_db;
@@ -161,7 +163,10 @@ fn a_restore_with_providers_needs_every_node_to_read_format_29() {
     let Group0Command::RestoreCatalog { catalog, security, .. } = backup_of(&source()) else {
         unreachable!()
     };
-    assert_eq!(restore_format(&catalog, security.as_deref()), Some(SNAPSHOT_VERSION));
+    assert_eq!(
+        restore_format(&catalog, security.as_deref()),
+        Some(SNAPSHOT_VERSION_WITHOUT_ENROLL_KEYS)
+    );
 }
 
 #[test]

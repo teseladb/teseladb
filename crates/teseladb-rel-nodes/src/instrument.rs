@@ -54,6 +54,7 @@ pub struct Facts {
     /// How many times an index was searched.
     pub searches: u64,
     /// The plans of an `Append` or the tables of a `ModifyTable` that were not left out before running, by their place.
+    /// None of a `ModifyTable` when all were, though it opens the first one.
     pub kept: Option<Vec<usize>>,
     /// What only some nodes have.
     pub detail: Detail,

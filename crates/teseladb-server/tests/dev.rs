@@ -2,6 +2,8 @@
 //! three nodes join the cluster and the learners become voters.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -12,6 +14,7 @@ use teseladb_server::cli::DevOpts;
 use teseladb_server::dev;
 use teseladb_server::logic::Group0View;
 use teseladb_server::procs::NodeProc;
+use teseladb_server::rel::PORT_NAME;
 use teseladb_types::NodeId;
 
 const ASK: Duration = Duration::from_secs(1);
@@ -48,12 +51,8 @@ fn three_nodes_elect_a_group0_leader_in_less_than_a_second() {
     // three nodes in 80 ms. That wait is not the election, so it happens before the clock starts.
     assert!(Command::new(teseladb()).arg("--version").output().unwrap().status.success());
     let t = Instant::now();
-    let nodes = dev::start(
-        teseladb(),
-        &DevOpts { nodes: 3, cores: 1, port: 0, test_commands: false },
-        Some(7),
-    )
-    .expect("dev cluster");
+    let nodes = dev::start(teseladb(), &DevOpts { nodes: 3, cores: 1, port: 0 }, Some(7))
+        .expect("dev cluster");
     // SC-007: Group 0 has its leader within the second, the three nodes running. The nodes that joined learn of it as
     // they catch up, which the promise does not bound: a joiner is bootstrapped once the leader's entries or snapshot
     // reach it, after its process started (on a machine running other tests, past the second on 01-12-2026, the
@@ -92,12 +91,8 @@ fn three_nodes_elect_a_group0_leader_in_less_than_a_second() {
 
 #[test]
 fn group0_survives_the_loss_of_its_leader() {
-    let nodes = dev::start(
-        teseladb(),
-        &DevOpts { nodes: 3, cores: 2, port: 0, test_commands: false },
-        Some(11),
-    )
-    .expect("dev cluster");
+    let nodes = dev::start(teseladb(), &DevOpts { nodes: 3, cores: 2, port: 0 }, Some(11))
+        .expect("dev cluster");
     let ids: Vec<NodeId> = nodes.iter().map(|n| n.node_id()).collect();
     let v = wait_until(&nodes, Duration::from_secs(10), |v| v.iter().all(|x| x.voters == ids));
     assert!(v.iter().all(|x| x.voters == ids), "{v:?}");
@@ -115,137 +110,11 @@ fn group0_survives_the_loss_of_its_leader() {
 
 #[test]
 fn one_node_is_a_cluster_of_its_own() {
-    let nodes = dev::start(
-        teseladb(),
-        &DevOpts { nodes: 1, cores: 1, port: 0, test_commands: false },
-        None,
-    )
-    .expect("dev cluster");
+    let nodes = dev::start(teseladb(), &DevOpts { nodes: 1, cores: 1, port: 0 }, None)
+        .expect("dev cluster");
     let v = views(&nodes);
     assert!(v[0].bootstrapped);
     assert_eq!((v[0].role, v[0].voters.as_slice()), (Some(Role::Leader), &[NodeId(1)][..]));
-    nodes.into_iter().for_each(|n| assert!(n.stop().success()));
-}
-
-/// Each node announces its clients' address, so the dev cluster can present itself as a replica
-/// set over those addresses (018 FR-007, found measuring T017).
-#[test]
-fn the_nodes_announce_their_clients_address() {
-    use std::io::{Read, Write};
-    use teseladb_bson::{Document, RawDoc, Value};
-    use teseladb_wire::msg::{HEADER_LEN, OpMsg};
-    let _ports = PORTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (base, busy) = two_ports();
-    drop(busy);
-    let nodes = dev::start(
-        teseladb(),
-        &DevOpts { nodes: 1, cores: 1, port: base, test_commands: false },
-        None,
-    )
-    .expect("dev cluster");
-    let addr = nodes[0].client_addrs()[0];
-    let mut s = std::net::TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    let mut ask = |id: i32, cmd: Document| -> Document {
-        let bytes = OpMsg::encode(id, 0, 0, &cmd.with("$db", "admin").to_bytes().unwrap());
-        s.write_all(&bytes).unwrap();
-        let mut h = [0u8; HEADER_LEN];
-        s.read_exact(&mut h).unwrap();
-        let len = i32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
-        let mut rest = vec![0u8; len - HEADER_LEN];
-        s.read_exact(&mut rest).unwrap();
-        // flags (4) and the section kind (1), then the body.
-        Document::from(RawDoc::from_bytes(&rest[5..]).unwrap())
-    };
-    let set = Document::new().with(
-        "setClusterParameter",
-        Document::new().with(
-            "topologyPresentation",
-            Document::new().with("mode", "replicaset").with("setName", "dev"),
-        ),
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut id = 1;
-    loop {
-        let r = ask(id, set.clone());
-        id += 1;
-        if r.get("ok") == Some(&Value::Double(1.0)) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{r:?}");
-        thread::sleep(Duration::from_millis(50));
-    }
-    // The node applies the presentation at its next tick.
-    let me = Value::from(addr.to_string().as_str());
-    loop {
-        id += 1;
-        let hello = ask(id, Document::new().with("hello", 1));
-        if hello.get("me") == Some(&me) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{hello:?}");
-        thread::sleep(Duration::from_millis(20));
-    }
-    nodes.into_iter().for_each(|n| assert!(n.stop().success()));
-}
-
-/// One command `cmd` to the clients' port at `addr`, its reply.
-fn command(addr: std::net::SocketAddr, cmd: teseladb_bson::Document) -> teseladb_bson::Document {
-    use std::io::{Read, Write};
-    use teseladb_bson::{Document, RawDoc};
-    use teseladb_wire::msg::{HEADER_LEN, OpMsg};
-    let mut s = std::net::TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    let bytes = OpMsg::encode(1, 0, 0, &cmd.with("$db", "admin").to_bytes().unwrap());
-    s.write_all(&bytes).unwrap();
-    let mut h = [0u8; HEADER_LEN];
-    s.read_exact(&mut h).unwrap();
-    let len = i32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
-    let mut rest = vec![0u8; len - HEADER_LEN];
-    s.read_exact(&mut rest).unwrap();
-    // flags (4) and the section kind (1), then the body.
-    Document::from(RawDoc::from_bytes(&rest[5..]).unwrap())
-}
-
-/// Lane E2 (025 FR-056): `teseladb dev` announces its cluster once the SQL of every node runs statements, as a node
-/// that just joined keeps the gates of the SQL shut until it recorded its versions. Right after the wait, the first
-/// statement on each node runs, with no retry.
-#[test]
-fn every_node_of_the_dev_cluster_runs_sql_once_the_cluster_is_announced() {
-    use teseladb_bson::{Document, Value};
-    let nodes = dev::start(
-        teseladb(),
-        &DevOpts { nodes: 3, cores: 1, port: 0, test_commands: false },
-        Some(5),
-    )
-    .expect("dev cluster");
-    dev::wait_sql_ready(&nodes, dev::SQL_READY_TIMEOUT).expect("the SQL of every node");
-    for n in &nodes {
-        let r = command(n.client_addrs()[0], Document::new().with("sql", "SELECT 1 AS one"));
-        assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "node {}: {r:?}", n.node_id().0);
-        let status = command(n.client_addrs()[0], Document::new().with("serverStatus", 1));
-        let Some(Value::Document(sql)) = status.get("sql") else { panic!("{status:?}") };
-        assert_eq!(sql.get("ready"), Some(&Value::Boolean(true)), "node {}", n.node_id().0);
-    }
-    nodes.into_iter().for_each(|n| assert!(n.stop().success()));
-}
-
-/// A cluster whose SQL is not ready in time fails with the node it waited for; no time is no wait.
-#[test]
-fn a_cluster_whose_sql_is_not_ready_in_time_names_the_node() {
-    let nodes = dev::start(
-        teseladb(),
-        &DevOpts { nodes: 1, cores: 1, port: 0, test_commands: false },
-        None,
-    )
-    .expect("dev cluster");
-    match dev::wait_sql_ready(&nodes, Duration::ZERO) {
-        Err(e) => assert_eq!(
-            e.to_string(),
-            "the SQL of node 1 was not ready within 0ns: versions not all recorded"
-        ),
-        Ok(()) => panic!("ready in no time"),
-    }
     nodes.into_iter().for_each(|n| assert!(n.stop().success()));
 }
 
@@ -256,14 +125,14 @@ fn a_cluster_whose_sql_is_not_ready_in_time_names_the_node() {
 fn a_node_that_cannot_start_stops_the_cluster() {
     let _ports = PORTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (base, busy) = two_ports();
-    let o = |nodes| DevOpts { nodes, cores: 1, port: base, test_commands: false };
+    let o = |nodes| DevOpts { nodes, cores: 1, port: base };
     let alone = dev::start(teseladb(), &o(1), Some(3)).expect("the first node alone starts on P");
     alone.into_iter().for_each(|n| assert!(n.stop().success()));
     match dev::start(teseladb(), &o(2), Some(3)) {
         Err(teseladb_server::node::NodeError::Io(e)) => {
             assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
             // The error names the port that could not be opened, so its owner knows which one.
-            let want = format!("clients' port 127.0.0.1:{}: ", base + 1);
+            let want = format!("{PORT_NAME} 127.0.0.1:{}: ", base + 1);
             assert!(e.to_string().starts_with(&want), "{e}");
         }
         Err(e) => panic!("{e}"),
@@ -312,7 +181,7 @@ fn ports_in_a_row(n: u16) -> (u16, Vec<std::net::TcpListener>) {
 /// A first node that does not create the cluster in time is stopped and the cluster fails.
 #[test]
 fn a_first_node_not_ready_in_time_fails_the_cluster() {
-    let o = DevOpts { nodes: 2, cores: 1, port: 0, test_commands: false };
+    let o = DevOpts { nodes: 2, cores: 1, port: 0 };
     match dev::start_within(teseladb(), &o, Some(3), Duration::ZERO) {
         Err(e) => assert_eq!(e.to_string(), "the first node did not create the cluster"),
         Ok(_) => panic!("ready in no time"),
@@ -359,12 +228,12 @@ fn the_nodes_go_when_the_development_cluster_stops_or_dies() {
             out.read_line(&mut line).unwrap();
             assert!(line.starts_with(&format!("ready node_id={k} ")), "{line}");
         }
-        // The log names each node's clients' port; the rest of it is drained.
+        // The log names each node's port of SQL; the rest of it is drained.
         let mut err = BufReader::new(dev.stderr.take().unwrap()).lines().map_while(Result::ok);
         let ports: Vec<String> = err
             .by_ref()
             .filter_map(|l| {
-                let at = l.split("clients' port node_id=").nth(1)?;
+                let at = l.split("port of SQL node_id=").nth(1)?;
                 Some(at.split("addr=").nth(1)?.trim().to_owned())
             })
             .take(2)

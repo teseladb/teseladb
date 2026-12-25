@@ -9,7 +9,9 @@ use teseladb_rel_catalog::acl::{
 };
 use teseladb_rel_catalog::bootstrap::BOOTSTRAP_SUPERUSER;
 use teseladb_rel_catalog::dependency::update_acl;
-use teseladb_rel_catalog::forms::{Form, PgAttribute, PgClass, PgLanguage, PgParameterAcl, PgType};
+use teseladb_rel_catalog::forms::{
+    Form, PgAttribute, PgClass, PgDatabase, PgLanguage, PgParameterAcl, PgType,
+};
 use teseladb_rel_catalog::increment;
 use teseladb_rel_catalog::lsyscache::get_attnum;
 use teseladb_rel_catalog::object::{ObjectAddress, property};
@@ -18,7 +20,7 @@ use teseladb_rel_core::error::Severity;
 use teseladb_rel_core::functions::F_ARRAY_SUBSCRIPT_HANDLER;
 use teseladb_rel_core::ids::pg_class::*;
 use teseladb_rel_core::ids::{
-    pg_attribute, pg_database, pg_foreign_data_wrapper, pg_foreign_server, pg_language,
+    pg_attribute, pg_class, pg_database, pg_foreign_data_wrapper, pg_foreign_server, pg_language,
     pg_largeobject, pg_largeobject_metadata, pg_namespace, pg_parameter_acl, pg_proc,
     pg_tablespace, pg_type,
 };
@@ -27,7 +29,7 @@ use teseladb_rel_lang::event_trigger::{collect_grant, supports_kind};
 use teseladb_rel_nodes::{ACL_SELECT, GrantStmt, ObjectType};
 
 use super::{Change, initial, invalid, objects, privilege, rights, written};
-use crate::rows::{class, column, erase, forms, save};
+use crate::rows::{column, erase, forms, save};
 
 /// `GRANT` and `REVOKE` of the privileges of objects.
 pub fn grant(s: &mut Session, stmt: &GrantStmt) -> SqlResult<()> {
@@ -200,7 +202,14 @@ fn object(s: &mut Session, change: &Change<'_>, catalog: Oid, oid: Oid) -> SqlRe
     let large = change.kind == ObjectType::ObjectLargeobject;
     let known = property(catalog)
         .ok_or_else(|| SqlError::internal(format!("unrecognized class ID: {catalog}")))?;
-    let row = object_row(s, catalog, oid)?.ok_or_else(|| {
+    let row = if catalog == PgDatabase::CATALOG {
+        // The start of a session changes it in place.
+        let service = s.catalog();
+        service.locked(s, catalog, &[(pg_database::OID, oid.into())])?
+    } else {
+        object_row(s, catalog, oid)?
+    };
+    let row = row.ok_or_else(|| {
         SqlError::internal(if large {
             format!("could not find tuple for large object {oid}")
         } else {
@@ -291,7 +300,11 @@ fn warning(text: String) -> SqlError {
 
 /// The privileges of a relation and of its columns: `ExecGrant_Relation`.
 fn relation(s: &mut Session, change: &Change<'_>, oid: Oid) -> SqlResult<()> {
-    let form = class(s, oid)?;
+    // Nothing keeps others from making an index of the table meanwhile, which changes its row in place.
+    let service = s.catalog();
+    let row = service.locked(s, PgClass::CATALOG, &[(pg_class::OID, oid.into())])?;
+    let lost = || SqlError::internal(format!("cache lookup failed for relation {oid}"));
+    let form = PgClass::of(&*row.ok_or_else(lost)?)?;
     let name = &form.relname;
     let wrong = |text: String| Err(SqlError::new(states::WRONG_OBJECT_TYPE, text));
     let sequence = form.relkind == RELKIND_SEQUENCE;

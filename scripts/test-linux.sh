@@ -141,6 +141,13 @@ fi
 
 # --dns 127.0.0.1: the container's resolver asks loopback, where engine_blocking's test of a slow
 # lookup (023 T033) runs a DNS server that never answers; nothing else resolves names off the host.
+# Every node reserves its asynchronous requests of the kernel's count, which all the containers share: with the default
+# (65536) two runs at once leave none, and a node ends as it starts. It stays raised until Docker's kernel restarts,
+# since another run may count on it.
+AIO_MAX=1048576
+docker run --rm --privileged "$IMAGE" sh -c \
+  "[ \"\$(cat /proc/sys/fs/aio-max-nr)\" -ge $AIO_MAX ] || echo $AIO_MAX > /proc/sys/fs/aio-max-nr"
+
 docker run --rm -i --privileged --dns 127.0.0.1 ${cpuset[@]+"${cpuset[@]}"} \
   --tmpfs /full:rw,size=1m --ulimit memlock=-1 -e TESELADB_FULL_DIR=/full \
   ${passed_env[@]+"${passed_env[@]}"} -e MODE="$mode" -e FREE_GIB="$FREE_GIB" -e TEST_FILTER="$filter" \
@@ -151,6 +158,12 @@ docker run --rm -i --privileged --dns 127.0.0.1 ${cpuset[@]+"${cpuset[@]}"} \
   -v "$REGISTRY:/cargo-home/registry" -v "$VOLUME:/target" -v "$PWD:$PWD" -w "$PWD" "$IMAGE" \
   bash -s -- "${args[@]}" <<'SH'
 set -uo pipefail
+# Every test program links the whole server, and GNU ld took over seven minutes of CPU for each (25-12-2026). The linker
+# that comes with the Rust toolchain does it instead, put in the place of `ld` because a flag of rustc would build
+# every crate again.
+lld=$(rustc --print sysroot)/lib/rustlib/$TARGET/bin/gcc-ld/ld.lld
+[[ -x $lld ]] || { echo "test-linux: the toolchain has no $lld" >&2; exit 1; }
+ln -sf "$lld" /usr/bin/ld
 case $MODE in
   lints)
     exec cargo clippy --offline --target "$TARGET" --all-targets "$@" -- -D warnings ;;

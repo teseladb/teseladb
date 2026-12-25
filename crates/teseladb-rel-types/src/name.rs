@@ -1,6 +1,7 @@
 //! Translated from utils/adt/name.c of the reference (see NOTICE): `name` (029 FR-004, FR-012).
 
 use teseladb_rel_core::ids::pg_authid::ROLNAME;
+use teseladb_rel_core::session::SystemUser;
 use teseladb_rel_core::{CacheId, Datum, FnTable, Oid, Session, SqlError, states};
 
 use crate::encoding;
@@ -36,5 +37,6 @@ pub(crate) fn register(table: &mut FnTable) {
         ),
         ("current_user", |s, _| role(s, s.user)),
         ("session_user", |s, _| role(s, s.session_user)),
+        ("system_user", |s, _| Ok(s.slot::<SystemUser>().0.as_deref().map(Datum::text))),
     ]);
 }

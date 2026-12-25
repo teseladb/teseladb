@@ -17,7 +17,7 @@ use crate::rows::sequence::{self, Options, State};
 use crate::rows::wait_queue::WaitQueue;
 use crate::rows::{
     Change, Current, Holder, LockMode, Peeked, Refusal, RowOp, RowReply, Span, holders, lock,
-    release, write,
+    release, taken_as_free, write,
 };
 
 /// How long one that waits sleeps at most before it looks at its row again: whoever goes before it may have gone away
@@ -325,7 +325,7 @@ impl RangeHost {
                 let mut changes = Vec::with_capacity(writes.len());
                 for (at, (w, c)) in (0u32..).zip(writes.iter().zip(&rows)) {
                     let held = self.in_the_way(g, &w.key, c, (by.txn, w.mode));
-                    if !held.is_empty() {
+                    if !held.is_empty() && !taken_as_free(w) {
                         return Ok(Next::Answer(RowReply::Refused(at, Refusal::Held(held))));
                     }
                     match write(c, by, w) {

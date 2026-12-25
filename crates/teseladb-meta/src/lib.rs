@@ -37,6 +37,7 @@ pub mod request;
 pub mod security;
 pub mod security_log;
 pub mod sql_schema;
+pub mod table_zones;
 pub mod tenant_quota;
 pub mod tenants;
 pub mod zones;

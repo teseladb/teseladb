@@ -265,11 +265,6 @@ pub(super) fn has_written(s: &mut Session) -> SqlResult<bool> {
     Ok(written)
 }
 
-/// Whether the history of the tables goes back to a position.
-pub(super) fn has_history(now: Hlc, from: Lsn) -> bool {
-    teseladb_range::gc::threshold(now.physical).is_none_or(|oldest| position(oldest) < from)
-}
-
 /// Changes the slots.
 pub(super) fn slots<T>(
     s: &mut Session,

@@ -19,7 +19,7 @@ use teseladb_rel_store::kv::{
 };
 
 use crate::client::{Client, Mark, Name, Put, Value, Waits, Wants, Written, dependencies};
-use crate::port::Cluster;
+use crate::port::{Cluster, Held};
 use crate::service::{Given, Timeouts};
 use changes::Changes;
 use columns::{Pieces, Worked};
@@ -48,7 +48,7 @@ fn mode(lock: RowLock) -> LockMode {
 }
 
 fn found(v: Value) -> KvValue {
-    KvValue { bytes: Rc::from(v.bytes), version: Version(v.name.0), pending: v.pending }
+    KvValue { bytes: v.bytes, version: Version(v.name.0), pending: v.pending }
 }
 
 /// The interval of one key.
@@ -67,6 +67,12 @@ impl TxnKv {
         TxnKv { cluster, client, given, timeouts }
     }
 
+    /// How much a span holds for this transaction.
+    fn held(&self, span: &Span) -> SqlResult<Held> {
+        let view = self.client.borrow().view(None);
+        self.cluster.held((&span.start, &span.end), &view)
+    }
+
     fn waits(&self, wait: WaitPolicy) -> Waits {
         self.timeouts.get().waits(wait)
     }
@@ -82,10 +88,37 @@ impl TxnKv {
         Ok(read.is_none_or(|v| v.name != now.name))
     }
 
+    /// Whether the transaction holds one of some keys, or could not commit if another one wrote it.
+    fn concerns(&self, puts: &[Put]) -> bool {
+        let (client, given) = (self.client.borrow(), self.given.borrow());
+        let read = given.first.as_ref().filter(|_| given.validated);
+        puts.iter().any(|p| client.has_touched(&p.key) || read.is_some_and(|m| m.has_read(&p.key)))
+    }
+
+    /// Writes a batch in a transaction of its own, which has ended when this one goes on.
+    fn write_apart(&self, puts: &[Put], waits: Waits) -> SqlResult<Written> {
+        let mut client = Client::within(&self.client);
+        let written = client.write(puts, &[], waits).and_then(|written| {
+            if matches!(written, Written::Done(_)) {
+                client.commit(None, false)?;
+            }
+            Ok(written)
+        });
+        // Nothing is left to undo once it committed; of a failure, the first error is the one that counts.
+        let undone = client.abort();
+        let written = written?;
+        undone.map(|()| written)
+    }
+
     /// The mark of a read: the one of a snapshot, which moves with it, or one of before.
     fn mark(&self, at: ReadAt) -> Rc<Mark> {
         self.given.borrow().mark(at.mark).unwrap_or_else(|| Mark::of(at.mark))
     }
+}
+
+fn stats_of(held: Held) -> SpanStats {
+    let Held { leaders, here, keys, bytes, .. } = held;
+    SpanStats { leaders, here, keys, bytes }
 }
 
 impl Kv for TxnKv {
@@ -120,6 +153,7 @@ impl Kv for TxnKv {
             at,
             backward: opts.direction == Direction::Backward,
             page,
+            to_the_end: asked == 0,
             left,
             rows: VecDeque::new(),
         }))
@@ -174,7 +208,10 @@ impl Kv for TxnKv {
         };
         let puts: Vec<Put> = batch.ops.into_iter().map(put).collect();
         let (orders, waits) = (self.given.borrow().orders(), self.waits(batch.wait));
-        let written = self.client.borrow_mut().write(&puts, &orders, waits)?;
+        let written = match batch.apart && !self.concerns(&puts) {
+            true => self.write_apart(&puts, waits)?,
+            false => self.client.borrow_mut().write(&puts, &orders, waits)?,
+        };
         Ok(match written {
             Written::Done(name) => KvWrite::Done(Version(name.0)),
             Written::Exists { at, value } if self.missed(&puts[at].key, &value)? => {
@@ -198,6 +235,10 @@ impl Kv for TxnKv {
         let got = self.client.borrow_mut().lock(keys, mode(lock), self.waits(wait))?;
         let outcome = |held| if held { LockOutcome::Locked } else { LockOutcome::Blocked };
         Ok(got.into_iter().map(outcome).collect())
+    }
+
+    fn unlock(&mut self, key: &[u8], _: ReadAt) -> SqlResult<()> {
+        self.client.borrow_mut().unlock_last(key)
     }
 
     fn wait_for(&mut self, _: ReadAt, txn: u64, wait: WaitPolicy) -> SqlResult<bool> {
@@ -232,9 +273,25 @@ impl Kv for TxnKv {
     }
 
     fn stats(&mut self, span: &Span) -> SqlResult<SpanStats> {
-        let view = self.client.borrow().view(None);
-        let held = self.cluster.held((&span.start, &span.end), &view)?;
-        Ok(SpanStats { leaders: held.leaders, keys: held.keys, bytes: held.bytes })
+        let held = self.held(span)?;
+        Ok(stats_of(held))
+    }
+
+    fn about(&mut self, span: &Span) -> SqlResult<SpanStats> {
+        let ends = (span.start.as_slice(), span.end.as_slice());
+        let Some(sizes) = self.cluster.sizes() else { return self.stats(span) };
+        // Asked before it is measured: what is written meanwhile makes it doubtful, and never better known than it is.
+        let Some(writes) = self.cluster.writes(ends)? else { return self.stats(span) };
+        let by = self.client.borrow().whose_in(ends);
+        if let Some((keys, bytes)) = sizes.get(ends, by.as_ref(), writes) {
+            let (leaders, here) = self.cluster.leaders(ends)?;
+            return Ok(SpanStats { leaders, here, keys, bytes });
+        }
+        let held = self.held(span)?;
+        if !held.is_cut {
+            sizes.keep(ends, by, writes, (held.keys, held.bytes));
+        }
+        Ok(stats_of(held))
     }
 
     fn parts(&mut self, span: &Span) -> SqlResult<Vec<KvPart>> {
@@ -254,6 +311,8 @@ struct Cursor {
     at: ReadAt,
     backward: bool,
     page: usize,
+    /// Whether all of it is going to be read, as far as is known.
+    to_the_end: bool,
     left: Option<Span>,
     rows: VecDeque<(Vec<u8>, Value)>,
 }
@@ -265,7 +324,15 @@ impl Cursor {
         let ends = (span.start.as_slice(), span.end.as_slice());
         if self.at.see == See::Snapshot {
             let order = Some(self.at.order);
-            let (rows, next) = client.scan(&self.mark, order, ends, self.page, self.backward)?;
+            // One more than the page says whether there is anything after it, which would be another request.
+            let (page, more) = (self.page, usize::from(self.to_the_end));
+            let (mut rows, mut next) =
+                client.scan(&self.mark, order, ends, page + more, self.backward)?;
+            if rows.len() > page
+                && let Some((key, _)) = rows.pop()
+            {
+                next = Some(if self.backward { [key.as_slice(), &[0]].concat() } else { key });
+            }
             self.rows.extend(rows);
             self.left = next.map(|k| match self.backward {
                 true => Span { start: span.start, end: k },

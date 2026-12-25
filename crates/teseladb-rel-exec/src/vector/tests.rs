@@ -6,6 +6,7 @@ use teseladb_rel_core::array::Array as SqlArray;
 use teseladb_rel_core::ids::{pg_aggregate, pg_collation, pg_language, pg_proc, pg_type as t};
 use teseladb_rel_core::relation::Storage;
 use teseladb_rel_core::{Datum, FnTable, Oid, Row, SqlResult, functions as f, states};
+use teseladb_rel_nodes::instrument::{Detail, NodeReport, SortMethod};
 use teseladb_rel_nodes::pipeline::Collect;
 use teseladb_rel_nodes::{
     Agg, AggStrategy, Aggref, Append, Bitmapset, BoolExpr, BoolExprType, BoolTestType, BooleanTest,
@@ -609,6 +610,11 @@ fn what_each_node_did_and_what_went_to_disk() {
         assert_eq!(columns.facts.filtered, rows.facts.filtered, "{id}");
     }
     assert_eq!(counts(&report.nodes[&0]), counts(&by_rows.nodes[&0]));
+    let tables = report.nodes.values().filter_map(|node| match &node.facts.detail {
+        Detail::Hash(table) => Some((table.first_batches, table.batches, table.peak > 0)),
+        _ => None,
+    });
+    assert_eq!(tables.collect::<Vec<_>>(), [(1, 1, true)]);
 
     let tables = [table(kit, "many", ROWS)];
     let read = [NAME, ID];
@@ -616,11 +622,20 @@ fn what_each_node_did_and_what_went_to_disk() {
     let tree = sorted(child, &read, &[(1, 664, false), (2, 97, false)]);
     let before = kit.temp_bytes();
     let columns = by_columns(tree, 100).unwrap();
-    answer(kit, statement(&tables, columns.clone(), 0)).unwrap();
-    assert_eq!(kit.temp_bytes(), before);
+    let sort = |kit: &mut Kit| {
+        let report = measured(kit, statement(&tables, columns.clone(), 0), COUNTS);
+        let of = |node: &NodeReport| match &node.facts.detail {
+            Detail::Sort(sort) => Some((sort.method, sort.space.on_disk, sort.space.bytes > 0)),
+            _ => None,
+        };
+        let sorts: Vec<_> = report.nodes.values().filter_map(of).collect();
+        (sorts, kit.temp_bytes() - before)
+    };
+    assert_eq!(sort(kit), (vec![(SortMethod::Quick, false, true)], 0));
     kit.session.guc.set("work_mem", "64");
-    answer(kit, statement(&tables, columns, 0)).unwrap();
-    assert!(kit.temp_bytes() > before);
+    let (sorts, written) = sort(kit);
+    assert_eq!(sorts, [(SortMethod::ExternalMerge, true, true)]);
+    assert!(written > 0);
 }
 
 #[test]
@@ -638,7 +653,8 @@ fn a_part_that_runs_again_with_another_value() {
     node(&mut child);
     let mut inner = grouped(child, &[], vec![count.into()], vec![]);
     node(&mut inner);
-    let mut tree = |inner: Node| {
+    let mut tree = |inner: Node, store: bool| {
+        kit.session.slot::<ByColumns>().0 = store;
         let paramval = Some(Box::new(Var {
             varno: OUTER,
             varattno: 1,
@@ -651,11 +667,22 @@ fn a_part_that_runs_again_with_another_value() {
         let join = Join { plan, ..Default::default() };
         let tree =
             NestLoop { join, nest_params: vec![NestLoopParam { paramno: 0, paramval }.into()] };
-        answer(kit, statement(&tables, tree.into(), 1)).unwrap()
+        let stmt = statement(&tables, tree.into(), 1);
+        (answer(kit, stmt.clone()).unwrap(), measured(kit, stmt, COUNTS))
     };
-    let expected = tree(inner.clone());
+    let (expected, by_rows) = tree(inner.clone(), false);
     assert_eq!(expected[29], "Some(29),Some(29i8)");
-    assert_eq!(tree(by_columns(inner, 100).unwrap()), expected);
+    for store in [false, true] {
+        let (answer, report) = tree(by_columns(inner.clone(), 100).unwrap(), store);
+        assert_eq!(answer, expected);
+        // The groups and the table count all the turns; the node over them comes before.
+        for id in [2, 3] {
+            let (rows, columns) = (&by_rows.nodes[&id], &report.nodes[&(id + 1)]);
+            assert_eq!(counts(rows).1, 30);
+            assert_eq!(counts(columns), counts(rows), "{id} {store}");
+            assert_eq!(columns.facts.filtered, rows.facts.filtered, "{id} {store}");
+        }
+    }
 }
 
 #[test]

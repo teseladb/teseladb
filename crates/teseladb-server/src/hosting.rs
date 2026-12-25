@@ -16,7 +16,9 @@
 //! before it would embed again every document the leaders already embedded.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
+use teseladb_range::written::Written;
 use teseladb_types::GroupId;
 
 use crate::published::Published;
@@ -56,9 +58,25 @@ pub struct Hosting(
     Published<Table>,
     Published<BTreeSet<GroupId>>,
     Published<BTreeMap<GroupId, MergedAway>>,
+    Arc<Written>,
 );
 
 impl Hosting {
+    /// The table of a node with so many cores.
+    pub fn of_cores(cores: u16) -> Hosting {
+        Hosting(
+            Published::default(),
+            Published::default(),
+            Published::default(),
+            Arc::new(Written::new(usize::from(cores))),
+        )
+    }
+
+    /// Where the replicas of the node count what they write of the tables of SQL (032 FR-014).
+    pub fn written(&self) -> &Arc<Written> {
+        &self.3
+    }
+
     /// A replica of range `g` went, absorbed by another range, with `kept` of its log.
     pub fn merged(&self, g: GroupId, kept: MergedAway) {
         self.2.update(|m| {
@@ -82,6 +100,8 @@ impl Hosting {
 
     /// Core `core` holds range `g`.
     pub fn add(&self, g: GroupId, core: u16) {
+        // What was written while the node did not have it was not counted.
+        self.3.everything();
         self.0.update(|t| (t.entry(g).or_default().insert(core), ()));
     }
 

@@ -11,6 +11,7 @@ use teseladb_rel_nodes::{
     INNER_VAR, LockClauseStrength, ModifyTable, Node, OnConflictAction, WCOKind,
 };
 
+use super::changes::Settled;
 use super::describe::of_table;
 use super::merge::condition;
 use super::recheck::{Locked, concurrent, lock_row, one_snapshot};
@@ -193,6 +194,34 @@ impl Writer {
         let row = columns.row(&target.rel, &old.row, &values);
         let id = place(&old)?;
         self.update(s, es, at, plan, (id, old, row)).map(Some)
+    }
+
+    /// What a new row does to the row with its key, as the statement sees it. That nobody has changed it is for the write to say.
+    pub(super) fn settle_conflict(
+        &mut self,
+        s: &mut Session,
+        es: &Rc<EState>,
+        at: usize,
+        excluded: &SlotData,
+        (id, old): (RowId, Option<Slot>),
+    ) -> SqlResult<Settled> {
+        let Some(old) = old.filter(|_| !self.wrote(es, at, &id)) else { return Ok(Settled::Alone) };
+        if place(&old)? != id {
+            return Ok(Settled::Alone);
+        }
+        let target = &mut self.targets[at];
+        target.check_views(s, es, WCOKind::WcoRlsConflictCheck, &old)?;
+        target.check_views(s, es, WCOKind::WcoViewConflictCheck, &old)?;
+        let Some(conflict) = &mut target.conflict else { return Ok(Settled::Alone) };
+        let cx = Context::new(es).joined(None, Some(excluded)).scan(&old);
+        // A row that is left as it is stays locked all the same.
+        if !passes(&mut conflict.condition, s, &cx)? {
+            return Ok(Settled::Alone);
+        }
+        let Some((values, columns)) = &mut conflict.set else { return Ok(Settled::Alone) };
+        let values: Row = values.row(s, &cx)?;
+        let row = columns.row(&target.rel, &old.row, &values);
+        self.settle_change(s, es, at, (id, old, row))
     }
 
     /// The row with the key, locked if it has to be; `None` when it is not there any more.

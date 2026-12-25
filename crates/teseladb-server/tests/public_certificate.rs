@@ -1,25 +1,26 @@
 //! The public certificate of a node (013 T054, FR-037, D-142): `--tlsPublicCertificateKeyFile`
 //! serves its chain to a client that asks by SNI for one of its DNS names, and the usual identity
 //! to any other; the configuration file names it `net.tls.publicCertificateKeyFile`, a bad file
-//! names the option, and `rotateCertificates` reads it again.
+//! names the option, and a rotation reads it again.
 #![cfg(target_os = "linux")]
 
-#[path = "common/port_engine.rs"]
-mod port_engine;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+mod common;
+mod started;
+
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+
+use common::{READY, config, open_port};
+use started::rel_client::SqlPort;
+use started::tls_to;
 
 use teseladb_crypto::ec::NamedCurve;
+use teseladb_io::engine::disk::DiskPlace;
 use teseladb_server::certs::Certificates;
 use teseladb_server::cli::{Command, TLS_PUBLIC_CERTIFICATE_KEY_FILE, TlsOpts, parse, parse_with};
-use teseladb_server::client_listener::{ClientConfig, ClientListener, NodeState};
+use teseladb_server::node::{Node, NodeConfig};
 use teseladb_server::pki::{self, Pki, PkiParams};
+use teseladb_server::rel::RelPortConfig;
 use teseladb_server::tls_port::{self, TlsMode, TlsPort};
-use teseladb_tls::{Connection, ENTROPY_LEN, Error, Trust};
-use teseladb_wire::dispatch::{ClusterTime, NodeInfo, Topology};
 use teseladb_x509::ext::GeneralName;
 use teseladb_x509::generate::{self, CertificateParams};
 use teseladb_x509::{Certificate, Name, PrivateKey, oid, pem};
@@ -30,20 +31,6 @@ const PROJECTS: &str = "*.projects.test";
 const PROJECT_HOST: &str = "abc123.projects.test";
 /// The node's own name in its PKI certificate.
 const NODE_HOST: &str = "localhost";
-
-struct Fixed;
-
-impl NodeState for Fixed {
-    fn info(&self) -> NodeInfo {
-        NodeInfo {
-            topology: Topology { process_id: [4; 12], counter: 0 },
-            cluster_time: ClusterTime { time: 5, increment: 1 },
-            now_ms: 1,
-            keys: None,
-            replica_set: None,
-        }
-    }
-}
 
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
@@ -106,36 +93,19 @@ fn write(path: &Path, p: &Public) {
     std::fs::write(path, text).unwrap();
 }
 
-fn listener(port: TlsPort) -> ClientListener {
-    let cfg = ClientConfig {
-        addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
-        tls: port,
-        ..ClientConfig::new(Vec::new())
-    };
-    port_engine::spawn_port(&cfg, Arc::new(Fixed)).unwrap()
+/// A node whose port of SQL has the certificates of `port`.
+fn listener(port: TlsPort) -> Node {
+    let rel = RelPortConfig { tls: Some(port), ..open_port() };
+    let cfg = NodeConfig { rel: Some(rel), ..config(Vec::new()) };
+    let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    node
 }
 
 /// The leaf the server sends to a client that asks for `host` and trusts `anchor`, or the error
 /// that stopped the handshake.
-fn served(l: &ClientListener, anchor: &Certificate, host: &str) -> Result<Certificate, Error> {
-    let cc = teseladb_tls::ClientConfig::new(Trust::anchors(vec![anchor.clone()]));
-    let mut c =
-        Connection::client(Arc::new(cc), Some(host), now() * 1000, &[9; ENTROPY_LEN], None)?;
-    let mut s = TcpStream::connect(l.addrs()[0]).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut buf = vec![0u8; 65536];
-    while c.is_handshaking() {
-        let out = c.take_output();
-        if !out.is_empty() {
-            s.write_all(&out).map_err(|_| Error::Closed)?;
-        }
-        let n = s.read(&mut buf).map_err(|_| Error::Closed)?;
-        if n == 0 {
-            return Err(Error::Closed);
-        }
-        c.feed(&buf[..n])?;
-    }
-    Ok(c.peer_certificates()[0].clone())
+fn served(l: &Node, anchor: &Certificate, host: &str) -> Result<Certificate, String> {
+    tls_to(l.sql_port(), anchor, host, None).map(|s| s.peer_certificates()[0].clone())
 }
 
 fn opts(file: &Path) -> TlsOpts {
@@ -182,7 +152,7 @@ fn the_public_chain_goes_to_its_names_and_the_node_chain_to_the_rest() {
     // A name two labels below the wildcard is not covered: the node chain, which the public CA
     // did not sign.
     assert!(served(&l, &p.ca, "a.abc123.projects.test").is_err());
-    // The HTTP port shares the clients' port, and with it the public certificate.
+    // The HTTP port shares the TLS of the port of SQL, and with it the public certificate.
     let http = port.with_alpn(&[b"http/1.1".to_vec()]);
     assert_eq!(http.config().unwrap().sni.len(), 1);
     l.stop();
@@ -255,14 +225,14 @@ fn a_bad_public_file_names_the_option() {
 
 /// A cluster that starts before its first public certificate (021 FR-064): the node starts with
 /// the file absent or empty, serves the usual identity to every name, and serves the chain by SNI
-/// once `rotateCertificates` reads it (013 T057).
+/// once a rotation reads it (013 T057).
 #[test]
 fn a_node_starts_before_its_public_file_and_serves_it_after_a_rotation() {
     let d = dir("later");
     let node = node_pki(&d);
     let file = d.join("public.pem");
     let o = opts(&file);
-    // Absent, then empty: the node starts either way, with both the clients' port and the administration port, which
+    // Absent, then empty: the node starts either way, with both the port of SQL and the administration port, which
     // has no use for the public certificate.
     assert!(tls_port::build_at_start(&o, &node).is_ok());
     assert!(tls_port::admin(&o, &node).is_ok());

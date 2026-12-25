@@ -1,7 +1,7 @@
 //! A connection of the relational layer (036 FR-001, FR-009, FR-011): what its client sends and is sent, and the session
 //! that answers it. Its messages run one by one in engine threads of its shard; between them it is only a task that waits.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -16,26 +16,28 @@ use teseladb::engine::core::reactor::internal_misc::run_in_background;
 use teseladb::engine::net::api::ConnectedSocket;
 use teseladb_io::engine::wait::Waiter;
 use teseladb_rel_core::remote::Network;
-use teseladb_rel_core::{Env, Session, Severity, SqlError, SqlResult, states};
-use teseladb_rel_nodes::explain::{Explaining, MemoryUse};
+use teseladb_rel_core::{Env, Session, Severity, SqlError, SqlResult, SqlState, states};
+use teseladb_rel_nodes::explain::Explaining;
+use teseladb_rel_parse::lexer::without_values;
 use teseladb_rel_session::channel::{self, Arrived, Channel, Moment, Port, Stop};
 use teseladb_rel_session::dispatch::{self, Flow};
-use teseladb_rel_session::logical::apply;
-use teseladb_rel_session::logical::workers::Job;
 use teseladb_rel_session::start::{Client, Login, Progress};
 use teseladb_rel_session::stat::{self, server};
 use teseladb_rel_session::wiring::Core;
-use teseladb_rel_session::{notify, remote};
+use teseladb_rel_session::{crew, notify, remote};
 use teseladb_rel_txn::service::Txns;
 use teseladb_sqlwire::rel::cancel::CancelKey;
 use teseladb_sqlwire::rel::frame::{Frames, Message};
 use teseladb_sqlwire::rel::start::Startup;
 
+use super::audit::Trail;
 use super::cluster::NodeCluster;
+use super::crew::Boxes;
 use super::listener::shut;
+use super::models::NodeModels;
 use super::outside;
 use super::side::{RUNNING, Side};
-use super::site::{NodeFacts, NodeSite};
+use super::site::{NodeFacts, NodeSite, memory_use};
 use super::{dial, now, random};
 use crate::shard_port::packet;
 use crate::sql_thread;
@@ -86,6 +88,9 @@ pub(super) struct Conn {
     room: Pin<Rc<ConditionVariable>>,
     channel: RefCell<Weak<Channel>>,
     session: RefCell<Option<(Session, Rc<Txns>)>>,
+    /// What it leaves in the audit, in a node that has one.
+    trail: OnceCell<Rc<Trail>>,
+    models: OnceCell<Rc<RefCell<NodeModels>>>,
     /// Tells the statement in course that one of those it waits for ended.
     loose: Waiter,
 }
@@ -186,6 +191,8 @@ impl Conn {
             room: Rc::pin(ConditionVariable::new()),
             channel: RefCell::default(),
             session: RefCell::default(),
+            trail: OnceCell::new(),
+            models: OnceCell::new(),
             loose: Waiter::default(),
         })
     }
@@ -261,6 +268,7 @@ impl Conn {
             }
         }
         self.news.signal();
+        self.side.node.crews.rouse(self.backend());
     }
 
     /// The node stops.
@@ -324,12 +332,17 @@ impl Conn {
         }));
     }
 
-    /// The message that runs waits for some time or until something comes. Others run meanwhile.
-    fn idle(&self, time: Duration) {
+    /// The message that runs waits for something. Others run meanwhile.
+    pub(super) fn aside<T>(&self, wait: impl FnOnce() -> T) {
         self.side.running.set(self.side.running.get().saturating_sub(1));
         self.side.places.signal();
-        let _ = sql_thread::wait(self.news.as_ref().wait_for(time));
+        wait();
         self.side.running.set(self.side.running.get() + 1);
+    }
+
+    /// It waits for some time or until something comes.
+    fn idle(&self, time: Duration) {
+        self.aside(|| sql_thread::wait(self.news.as_ref().wait_for(time)));
     }
 
     /// The next message, if it came whole.
@@ -377,7 +390,7 @@ impl Conn {
         run: impl FnOnce(&mut Session) -> T + 'static,
     ) -> Result<Option<T>, ExceptionPtr> {
         let conn = self.clone();
-        sql_thread::run(crate::sql::group::known(), move || conn.hold(run)).await
+        sql_thread::run(crate::sql_group::known(), move || conn.hold(run)).await
     }
 
     /// Runs something with the session in the engine thread of whoever calls it.
@@ -402,9 +415,15 @@ impl Conn {
         until: Instant,
     ) -> Result<(), ExceptionPtr> {
         let number = self.side.node.sessions().number(self.backend()).unwrap_or_default();
+        let remote = client.address.map(|address| (address, client.port).into());
+        let names = (startup.user.as_str(), startup.database.as_str());
+        let log = self.side.node.handle.audit.as_ref();
+        if let Some(trail) = Trail::new(log, names, (client.server, remote), random()) {
+            let _ = self.trail.set(Rc::new(trail));
+        }
         let conn = self.clone();
         let cluster = Rc::new(NodeCluster::of_session(&self.side, self, number));
-        let opened = sql_thread::run(crate::sql::group::known(), move || conn.open(&core, cluster));
+        let opened = sql_thread::run(crate::sql_group::known(), move || conn.open(&core, cluster));
         let result = match opened.await {
             Ok(Ok(())) => self.converse(key, startup, client, until).await,
             Ok(Err(e)) => {
@@ -424,26 +443,33 @@ impl Conn {
         let network = Rc::new(dial::Network::new(self.side.clone(), self.news.clone()));
         *session.slot::<Network>() = Network(Some(Rc::new(remote::Client(network))));
         session.slot::<Explaining>().memory = memory_use;
+        crew::attach(&mut session, Rc::new(Boxes::of(self)));
+        let models = NodeModels::install(
+            &mut session,
+            self.side.node.handle.clone(),
+            self.side.node.tokens.clone(),
+        );
+        let _ = self.models.set(models);
         let channel = channel::of(&mut session)?;
         self.channel.replace(Rc::downgrade(&channel));
         self.session.replace(Some((session, txns)));
         Ok(())
     }
 
-    /// Does the work of a worker of a subscription, from its start to its end.
-    pub(super) async fn work(self: &Rc<Self>, job: Job) -> Result<(), ExceptionPtr> {
+    /// Does the work of a session without a client, from its start to its end.
+    pub(super) async fn work(
+        self: &Rc<Self>,
+        run: impl FnOnce(&mut Session, &Rc<Conn>) + 'static,
+    ) -> Result<(), ExceptionPtr> {
         // It gives its place while it waits, as a message does.
         let _place = Place::take(&self.side, true).await?;
         let number = self.side.node.sessions().number(self.backend()).unwrap_or_default();
         let conn = self.clone();
-        let done = sql_thread::run(crate::sql::group::known(), move || {
+        let done = sql_thread::run(crate::sql_group::known(), move || {
             let cluster = Rc::new(NodeCluster::of_session(&conn.side, &conn, number));
-            let opened = conn.side.core().and_then(|core| conn.open(&core, cluster));
-            if let Err(e) = opened {
-                outside::log(&e);
-            }
-            if let Some((s, _)) = conn.session.borrow_mut().as_mut() {
-                apply::run(s, &job);
+            match conn.side.core().and_then(|core| conn.open(&core, cluster)) {
+                Ok(()) => drop(conn.hold(|s| run(s, &conn))),
+                Err(e) => outside::log(&e),
             }
         });
         let done = done.await;
@@ -458,7 +484,7 @@ impl Conn {
         self.room.signal();
         // The session and its connection have each other: the session goes here.
         let conn = self.clone();
-        let ended = sql_thread::run(crate::sql::group::known(), move || {
+        let ended = sql_thread::run(crate::sql_group::known(), move || {
             let session = loop {
                 match conn.session.try_borrow_mut() {
                     Ok(mut session) => break session.take(),
@@ -471,6 +497,9 @@ impl Conn {
                 }
                 if conn.socket.is_some() || conn.kept.is_some() {
                     stat::disconnected(&mut s, conn.abandoned.get());
+                }
+                if let Some(trail) = conn.trail.get() {
+                    trail.left();
                 }
             }
             conn.side.leave(&conn, number);
@@ -486,11 +515,13 @@ impl Conn {
         until: Instant,
     ) -> Result<(), ExceptionPtr> {
         let login = Rc::new(RefCell::new(Login::new(startup, key)));
-        let site = Rc::new(NodeSite { side: self.side.clone(), conn: self.clone() });
+        let site =
+            Rc::new(NodeSite { side: self.side.clone(), conn: self.clone(), resource: None });
         let (l, w, conn) = (login.clone(), site.clone(), self.clone());
         let begun = self.with_session(move |s| {
-            let went = l.borrow_mut().begin(s, &*w, client);
-            conn.after_login(s, went)
+            let mut login = l.borrow_mut();
+            let went = login.begin(s, &*w, client);
+            conn.after_login(s, &login, went)
         });
         let mut then = begun.await?.unwrap_or(Then::End);
         loop {
@@ -520,8 +551,9 @@ impl Conn {
                 Came::Message(m) if proves => {
                     let (l, w) = (login.clone(), site.clone());
                     let answered = self.with_session(move |s| {
-                        let went = l.borrow_mut().answer(s, &*w, &m);
-                        conn.after_login(s, went)
+                        let mut login = l.borrow_mut();
+                        let went = login.answer(s, &*w, &m);
+                        conn.after_login(s, &login, went)
                     });
                     answered.await?.unwrap_or(Then::End)
                 }
@@ -536,8 +568,11 @@ impl Conn {
                         let message = "canceling authentication due to timeout";
                         SqlError::message(Severity::Fatal, states::QUERY_CANCELED, message)
                     });
-                    self.tell(late).await?;
-                    Then::End
+                    let place = Place::take(&self.side, true).await?;
+                    let told = self.with_session(move |s| after(dispatch::waited(s, &late), s));
+                    let told = told.await;
+                    drop(place);
+                    told?.unwrap_or(Then::End)
                 }
                 Came::Wrong(e) => {
                     self.tell(e).await?;
@@ -558,6 +593,11 @@ impl Conn {
         }
     }
 
+    /// Whether the values of the clients do not go to the log of the node (013 FR-027).
+    fn hides_values(&self) -> bool {
+        self.side.node.handle.hide_values
+    }
+
     fn is_in_transaction(&self) -> bool {
         let sessions = self.side.node.sessions();
         sessions.activity(self.backend()).is_some_and(|a| a.transaction != 0)
@@ -568,7 +608,15 @@ impl Conn {
         self.with_session(move |s| say(s, &e)).await.map(drop)
     }
 
-    fn after_login(&self, s: &mut Session, went: SqlResult<Progress>) -> Then {
+    fn after_login(&self, s: &mut Session, login: &Login, went: SqlResult<Progress>) -> Then {
+        let ended = !matches!(went, Ok(Progress::Wait));
+        // Without a rule for it, the client was not asked for anything.
+        if let Some(trail) = self.trail.get().filter(|_| ended) {
+            trail.authenticated(login.method().unwrap_or("none"), went.is_ok());
+        }
+        if matches!(went, Ok(Progress::Ready)) {
+            self.entered(s, login.is_superuser(), self.trail.get().cloned());
+        }
         match went {
             Ok(Progress::Wait) => Then::Login,
             Ok(Progress::Ready) => {
@@ -582,23 +630,31 @@ impl Conn {
         }
     }
 
+    /// The client proved who it is, and its session is in a database.
+    pub(super) fn entered(&self, s: &mut Session, superuser: bool, trail: Option<Rc<Trail>>) {
+        if let Some(models) = self.models.get() {
+            models.borrow_mut().belong(superuser, trail);
+            models.borrow_mut().renew(s.guc.int("statement_timeout", 0));
+        }
+    }
+
     fn handle(&self, s: &mut Session, message: &Message) -> Then {
+        if let Some(models) = self.models.get() {
+            models.borrow_mut().renew(s.guc.int("statement_timeout", 0));
+        }
         if let Ok(channel) = channel::of(s) {
             channel.forget_cancel();
         }
         self.watches.set(s.guc.int("client_connection_check_interval", 0) > 0);
-        match dispatch::handle(s, message) {
-            Flow::Next => Then::Idle(limit(s)),
-            Flow::End => Then::End,
-        }
+        after(dispatch::handle(s, message), s)
     }
 }
 
-/// The memory of the core: a session runs in one, and the plans are made without giving it to others. It is counted by pages, so
-/// what is in use and what was taken are the same.
-fn memory_use(_: &mut Session) -> SqlResult<MemoryUse> {
-    let bytes = teseladb::engine::core::memory::stats().allocated_memory() as u64;
-    Ok(MemoryUse { used: bytes, allocated: bytes })
+fn after(flow: Flow, s: &mut Session) -> Then {
+    match flow {
+        Flow::Next => Then::Idle(limit(s)),
+        Flow::End => Then::End,
+    }
 }
 
 /// How long the session may wait for its client.
@@ -686,7 +742,29 @@ impl Port for Conn {
     }
 
     fn log(&self, message: &SqlError) {
-        outside::log(message);
+        if self.hides_values() {
+            outside::log(&outside::hidden(message));
+        } else {
+            outside::log(message);
+        }
+    }
+
+    fn log_statement(&self, message: &SqlError, statement: &str) {
+        if self.hides_values() {
+            outside::log_with(&outside::hidden(message), Some(&without_values(statement)));
+        } else {
+            outside::log_with(message, Some(statement));
+        }
+    }
+
+    fn audits(&self) -> bool {
+        self.trail.get().is_some()
+    }
+
+    fn audit(&self, statement: &str, failed: Option<SqlState>) {
+        if let Some(trail) = self.trail.get() {
+            trail.statement(statement, failed);
+        }
     }
 
     fn settings(&self, at: Moment) -> Vec<(String, String)> {

@@ -101,3 +101,24 @@ fn loads_add_up_and_frames_round_trip() {
     }
     assert!(NodeFrame::decode(&mut Decoder::new(&[9])).is_err());
 }
+
+/// A heartbeat that a busy machine sends or reads late makes the node's clock look behind. The one that came on time
+/// says what it reads, until as many as the table keeps say otherwise.
+#[test]
+fn a_late_heartbeat_does_not_move_the_nodes_clock() {
+    let voters = [n(1), n(2), n(3)];
+    let mut l = Liveness::start(voters, Nanos::ZERO);
+    let mut beat = |at: u64, skew: i64| {
+        l.heartbeat(n(3), Nanos::from_millis(at), NodeLoad::default(), sample(3, 0));
+        l.heartbeat(n(2), Nanos::from_millis(at), NodeLoad::default(), sample(2, skew));
+        l.clock_reports(n(1), &voters).into_iter().find(|(node, _)| *node == n(2)).map(|(_, o)| o)
+    };
+    assert_eq!(beat(0, 0), Some(0));
+    for at in [500, 1_000, 1_500] {
+        assert_eq!(beat(at, -400), Some(0), "late at {at} ms");
+    }
+    assert_eq!(beat(2_000, -400), Some(-400), "every heartbeat kept says it: it is the clock");
+    assert_eq!(beat(2_500, 1), Some(1), "one on time says it is back");
+    // After a silence nothing of before it counts.
+    assert_eq!(beat(8_000, -300), Some(-300));
+}

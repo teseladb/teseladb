@@ -156,4 +156,8 @@ impl Store for Shared {
     fn placement(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Placement> {
         self.inner.placement(s, rel)
     }
+
+    fn about(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Placement> {
+        self.inner.about(s, rel)
+    }
 }

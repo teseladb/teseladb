@@ -8,14 +8,17 @@ mod common;
 #[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
+#[cfg(target_os = "linux")]
+#[path = "common/rel_client.rs"]
+mod rel_client;
 
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-use common::{Client, ok, until};
+use common::{config, until};
 #[cfg(target_os = "linux")]
-use teseladb_bson::{Document, Value};
+use rel_client::Client;
 #[cfg(target_os = "linux")]
 use teseladb_server::node::NodeConfig;
 #[cfg(target_os = "linux")]
@@ -37,44 +40,18 @@ fn main() {
     );
 }
 
-/// The clients' port on a free port the node announces as its host.
-#[cfg(target_os = "linux")]
-fn config(join: Vec<String>) -> NodeConfig {
-    use teseladb_server::client_listener::ClientConfig;
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    NodeConfig {
-        client: Some(ClientConfig { addrs: vec![addr], ..ClientConfig::new(Vec::new()) }),
-        native_addr: addr.to_string(),
-        ..common::config(join)
-    }
-}
-
 #[cfg(target_os = "linux")]
 const ASK: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
-const WRITES: i32 = 10;
+const WRITES: usize = 10;
 
-/// An insert of document `i` with a majority, through whichever of `nodes` takes it first.
+/// An insert of row `i`, through whichever of `nodes` takes it first.
 #[cfg(target_os = "linux")]
-fn insert(nodes: &[&NodeProc], i: i32) {
-    until(&format!("the write of {i} with a majority"), || {
-        nodes.iter().find_map(|n| {
-            let mut c = Client::new(n);
-            let doc = Value::Document(Document::new().with("_id", i));
-            let cmd = Document::new()
-                .with("insert", "c")
-                .with("documents", Value::Array(vec![doc]))
-                .with(
-                    "writeConcern",
-                    Document::new().with("w", "majority").with("wtimeout", 10_000),
-                );
-            let r = c.run("db", cmd);
-            let n_ok = matches!(r.get("n"), Some(Value::Int32(1)));
-            // A retry of a write that committed before its answer was lost finds the key taken.
-            let dup = matches!(r.get("writeErrors"), Some(Value::Array(e)) if !e.is_empty());
-            (ok(&r) && (n_ok || dup) && r.get("writeConcernError").is_none()).then_some(())
-        })
+fn insert(nodes: &[&NodeProc], i: usize) {
+    until(&format!("the write of {i}"), || {
+        // A retry of a write that committed before its answer was lost finds the key taken.
+        let text = format!("insert into c values ({i}) on conflict do nothing");
+        nodes.iter().find_map(|n| Client::of(*n).attempt(&text).ok()).map(drop)
     });
 }
 
@@ -98,6 +75,7 @@ fn writes_with_a_majority_commit_once_the_non_voting_node_and_a_voter_fall() {
     let mut nv = start_self("non_voting", &seed, None, &[]);
     assert!(nv.wait_ready(common::READY));
     let nv_id = nv.node_id();
+    Client::of(&nodes[0]).run("create table c (id int primary key)");
     insert(&nodes.iter().collect::<Vec<_>>(), 0);
     until("a learner of the data on the non-voting node", || {
         let st = nv.data_status(ASK)?;
@@ -111,15 +89,9 @@ fn writes_with_a_majority_commit_once_the_non_voting_node_and_a_voter_fall() {
     for i in 1..=WRITES {
         insert(&up, i);
     }
-    let mut c = Client::new(up[0]);
-    let count = until("every write read back", || {
-        let r = c.run("db", Document::new().with("count", "c"));
-        match r.get("n") {
-            Some(Value::Int32(n)) if *n == WRITES + 1 => Some(*n),
-            _ => None,
-        }
-    });
-    assert_eq!(count, WRITES + 1);
+    for node in &up {
+        assert_eq!(Client::of(*node).one("select count(*) from c"), (WRITES + 1).to_string());
+    }
     drop(nv);
     drop(fallen);
     nodes.into_iter().for_each(|n| assert!(n.stop().success()));

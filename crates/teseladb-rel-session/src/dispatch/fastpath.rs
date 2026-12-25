@@ -6,7 +6,7 @@ use teseladb_rel_core::{CacheId, Datum, Oid, Session, SqlError, SqlResult, funct
 use teseladb_sqlwire::rel::message::Body;
 use teseladb_sqlwire::rel::out;
 
-use super::{check_block, output, params};
+use super::{check_block, logged, output, params};
 use crate::channel::{self, Channel};
 use crate::portal;
 
@@ -15,7 +15,9 @@ const KIND_FUNCTION: u8 = b'f';
 /// `FunctionCall`.
 pub(super) fn call(s: &mut Session, body: Body<'_>) -> SqlResult<()> {
     check_block(s, false)?;
-    portal::with_snapshot(s, |s| call_active(s, body))
+    let (was_logged, what) = portal::with_snapshot(s, |s| call_active(s, body))?;
+    logged::ended(s, was_logged, |_| (what, None));
+    Ok(())
 }
 
 fn denied(kind: &str, name: &str) -> SqlError {
@@ -28,7 +30,8 @@ fn may(s: &mut Session, check: Oid, object: Oid, privilege: &str) -> SqlResult<b
     Ok(s.call(check, Oid::INVALID, &args)?.map(|v| v.as_bool()).transpose()? == Some(true))
 }
 
-fn call_active(s: &mut Session, mut body: Body<'_>) -> SqlResult<()> {
+/// Calls it, and says whether the call went to the log and what goes.
+fn call_active(s: &mut Session, mut body: Body<'_>) -> SqlResult<(bool, String)> {
     let channel = channel::of(s)?;
     let function = Oid(body.u32()?);
     let row = s.lookup(CacheId::Procoid, &[function.into()])?.ok_or_else(|| {
@@ -40,6 +43,8 @@ fn call_active(s: &mut Session, mut body: Body<'_>) -> SqlResult<()> {
         let message = format!("cannot call function \"{name}\" via fastpath interface");
         return Err(SqlError::unsupported(message));
     }
+    let what = format!("fastpath function call: \"{name}\" (OID {function})");
+    let was_logged = logged::call(s, &what);
     let schema = row.oid(pg_proc::PRONAMESPACE)?;
     if !may(s, functions::F_HAS_SCHEMA_PRIVILEGE_OID_TEXT, schema, "USAGE")? {
         let schema = s.need(CacheId::Namespaceoid, &[schema.into()])?;
@@ -58,7 +63,8 @@ fn call_active(s: &mut Session, mut body: Body<'_>) -> SqlResult<()> {
         Some(value) => Some(output::value(s, &channel, info.result_type, format, value)?),
         None => None,
     };
-    channel.write(s, |out| out::function_result(out, result.as_deref()))
+    channel.write(s, |out| out::function_result(out, result.as_deref()))?;
+    Ok((was_logged, what))
 }
 
 fn arguments(

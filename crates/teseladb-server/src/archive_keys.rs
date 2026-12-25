@@ -176,8 +176,8 @@ pub fn sealing(
 /// A node's own ring and the ring of the shared form.
 pub type NodeRings<'a> = (Option<&'a Encryption>, Option<&'a Encryption>);
 
-fn failed(what: impl std::fmt::Display) -> teseladb_wire::error::CommandError {
-    teseladb_wire::error::CommandError::new(teseladb_wire::error::INTERNAL_ERROR, what.to_string())
+fn failed(what: impl std::fmt::Display) -> crate::error::CommandError {
+    crate::error::CommandError::new(crate::error::INTERNAL_ERROR, what.to_string())
 }
 
 /// The times this process asked Group 0 for the archive keys ([`refresh`]).
@@ -197,21 +197,21 @@ pub fn refreshes() -> u64 {
 ///
 /// Group 0 does not answer.
 pub fn refresh(
-    backend: &mut crate::backend::ServerBackend,
+    node: &crate::node_client::NodeClient,
     (own, shared): NodeRings<'_>,
     cell: &KeyCell,
-) -> Result<(), teseladb_wire::error::CommandError> {
+) -> Result<(), crate::error::CommandError> {
     if own.is_none() && shared.is_none() {
         return Ok(());
     }
     REFRESHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let h = Holder { node: backend.node_id(), own, shared };
-    let keys = backend.archive_keys()?;
+    let h = Holder { node: node.handle().node, own, shared };
+    let keys = node.cluster_keys()?;
     let (rings, record) = take(&keys, &h);
     cell.set(rings);
     for cmd in record {
         // A refusal (a node removed meanwhile) leaves the shared form to the next pass.
-        let _ = backend.archive_key_change(cmd)?;
+        let _ = node.change(crate::catalog_ops::CatalogReq::ArchiveKey(cmd))?;
     }
     Ok(())
 }
@@ -223,16 +223,16 @@ pub fn refresh(
 ///
 /// Group 0 does not answer or refuses it; the node has no master key.
 pub fn add_key(
-    backend: &mut crate::backend::ServerBackend,
+    node: &crate::node_client::NodeClient,
     (own, shared): NodeRings<'_>,
     keys: &ArchiveKeys,
-) -> Result<(), teseladb_wire::error::CommandError> {
-    let h = Holder { node: backend.node_id(), own, shared };
+) -> Result<(), crate::error::CommandError> {
+    let h = Holder { node: node.handle().node, own, shared };
     let mut key = [0u8; 32];
     teseladb_sys::fill_random(&mut key).map_err(failed)?;
     let cmd = new_key(keys, &h, &key).map_err(failed);
     key.fill(0);
-    match backend.archive_key_change(cmd?)? {
+    match node.change(crate::catalog_ops::CatalogReq::ArchiveKey(cmd?))? {
         Ok(()) | Err(teseladb_meta::group0::Group0Error::SettingConflict) => Ok(()),
         Err(e) => Err(failed(format!("Group 0 refused the archive key: {e:?}"))),
     }
@@ -246,11 +246,11 @@ pub fn add_key(
 /// [`UNSHARED`] and the node without encryption at rest (it makes no key) as `IllegalOperation`;
 /// Group 0's errors.
 pub fn rotate(
-    backend: &mut crate::backend::ServerBackend,
+    node: &crate::node_client::NodeClient,
     rings: NodeRings<'_>,
     cell: &KeyCell,
-) -> Result<u16, teseladb_wire::error::CommandError> {
-    use teseladb_wire::error::{CommandError, ILLEGAL_OPERATION};
+) -> Result<u16, crate::error::CommandError> {
+    use crate::error::{CommandError, ILLEGAL_OPERATION};
     if rings.0.is_none() {
         return Err(CommandError::new(
             ILLEGAL_OPERATION,
@@ -260,9 +260,9 @@ pub fn rotate(
     if rings.1.is_none() {
         return Err(CommandError::new(ILLEGAL_OPERATION, UNSHARED));
     }
-    let keys = backend.archive_keys()?;
-    add_key(backend, rings, &keys)?;
-    refresh(backend, rings, cell)?;
+    let keys = node.cluster_keys()?;
+    add_key(node, rings, &keys)?;
+    refresh(node, rings, cell)?;
     cell.current().map(|(id, _)| id).ok_or_else(|| failed("this node has not taken the new key"))
 }
 

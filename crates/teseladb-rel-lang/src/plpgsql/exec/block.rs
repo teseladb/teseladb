@@ -86,11 +86,15 @@ impl Exec {
             s.txn().sub_commit(s)?;
             Ok(flow)
         });
-        let error = match result {
+        let mut error = match result {
             Ok(flow) => return Ok(flow),
             Err(error) => self.with_line(error),
         };
-        if error.severity == Severity::Fatal {
+        // The error ends the session as soon as it is raised, before a handler sees it.
+        if s.guc.on("exit_on_error", false) {
+            error.severity = error.severity.max(Severity::Fatal);
+        }
+        if error.severity >= Severity::Fatal {
             self.rethrown = true;
             return Err(error);
         }

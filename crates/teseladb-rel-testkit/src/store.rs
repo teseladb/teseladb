@@ -9,8 +9,8 @@ use teseladb_rel_core::ids::{pg_class, pg_index};
 use teseladb_rel_core::pushed::{Call, Filter, GroupScan};
 use teseladb_rel_core::relation::{ElementLayout, Relation, Storage};
 use teseladb_rel_core::services::{
-    Built, Direction, Placement, RowId, RowLock, RowScan, SampleSpec, ScanKey, ScanSpec, StoredRow,
-    TempFile, WaitPolicy, WriteOutcome,
+    Built, Change, Direction, Placement, RowId, RowLock, RowScan, SampleSpec, ScanKey, ScanSpec,
+    StoredRow, TempFile, WaitPolicy, WriteOutcome,
 };
 use teseladb_rel_core::{Datum, Oid, Row, Session, SqlError, SqlResult, Store, states};
 
@@ -19,6 +19,10 @@ use crate::{ByColumns, Memory, Remote, Unserving};
 
 #[derive(Clone)]
 pub(crate) struct MemoryStore(pub Rc<Memory>);
+
+/// How many rows came in each write of some together, for a test to count them. In a slot of the session.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WrittenTogether(pub Vec<usize>);
 
 fn integer(of: &Datum) -> Option<i64> {
     match of {
@@ -487,6 +491,67 @@ impl Store for MemoryStore {
         Ok(WriteOutcome::Done(row_id(self.0.push(place(rel), row.clone()))))
     }
 
+    fn insert_all(
+        &self,
+        s: &mut Session,
+        rel: &Rc<Relation>,
+        rows: &[Row],
+    ) -> SqlResult<Result<Vec<RowId>, (usize, WriteOutcome)>> {
+        s.slot::<WrittenTogether>().0.push(rows.len());
+        let mut ids = Vec::with_capacity(rows.len());
+        for (at, row) in rows.iter().enumerate() {
+            match self.insert(s, rel, row, None)? {
+                WriteOutcome::Done(id) => ids.push(id),
+                outcome => return Ok(Err((at, outcome))),
+            }
+        }
+        Ok(Ok(ids))
+    }
+
+    fn holders(
+        &self,
+        s: &mut Session,
+        rel: &Rc<Relation>,
+        rows: &[Row],
+        indexes: &[Oid],
+    ) -> SqlResult<Option<Vec<Option<RowId>>>> {
+        let mut holders = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut holder = None;
+            for index in indexes {
+                let found = self.duplicate(s, rel, row, (None, Some(*index)))?;
+                holder = holder.or(found.map(|(_, id)| id));
+            }
+            holders.push(holder);
+        }
+        Ok(Some(holders))
+    }
+
+    fn change_all(
+        &self,
+        s: &mut Session,
+        rel: &Rc<Relation>,
+        changes: &[Change],
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        // Which rows can be together is known by trying it over the rows as they are.
+        let before = self.0.data.borrow().clone();
+        let mut ids = Vec::with_capacity(changes.len());
+        for change in changes {
+            let outcome = match change {
+                Change::Insert(row) => self.insert(s, rel, row, None)?,
+                Change::Update(id, row) => self.update(s, rel, id, row, WaitPolicy::Block)?,
+                Change::Delete(id) => self.delete(s, rel, id, WaitPolicy::Block)?,
+            };
+            let WriteOutcome::Done(id) = outcome else {
+                *self.0.data.borrow_mut() = before;
+                return Ok(None);
+            };
+            ids.push(id);
+        }
+        s.slot::<WrittenTogether>().0.push(changes.len());
+        Ok(Some(ids))
+    }
+
     fn update(
         &self,
         s: &mut Session,
@@ -623,6 +688,6 @@ impl Store for MemoryStore {
         let rows = data.tables.get(&place(rel)).map_or(0, |t| t.len());
         let bytes = data.sizes.get(&rel.oid).copied().unwrap_or(rows as u64 * 100);
         let leaders = data.leaders.get(&rel.oid).cloned().unwrap_or_else(|| vec![1]);
-        Ok(Placement { leaders, rows: rows as f64, bytes })
+        Ok(Placement { leaders, here: 0, rows: rows as f64, bytes })
     }
 }

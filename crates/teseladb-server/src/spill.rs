@@ -20,14 +20,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use teseladb::engine::core::reactor::internal::at_destroy;
 use teseladb_crypto::at_rest::{CipherMode, Encryption, FileKey, TRAILER_LEN, WRAPPED_KEY_LEN};
-use teseladb_exec::pipeline::spill::SpillStore;
 use teseladb_io::engine::disk::{DiskPlace, ShardDisk};
-use teseladb_mql::{MqlError, codes};
-use teseladb_raftlog::{Disk, FileId, IoDone, IoErrno, IoOp};
+use teseladb_raftlog::{Disk, IoDone, IoErrno, IoOp};
 
 /// The least free space, in percent of the data volume, a spill of the SQL leaves (FR-035).
 pub const FREE_FLOOR_PERCENT: u64 = 15;
@@ -36,14 +34,9 @@ pub const TEMP_SHARE_DIVISOR: u64 = 4;
 /// The bytes the temporary files may grow by before the volume's space is measured again: between
 /// two measures the store takes what it wrote itself off the last one.
 pub const SPACE_EVERY_BYTES: u64 = 64 << 20;
-/// The plain bytes of each sealed block of an aggregation's run: a read of a range opens only the
-/// blocks it covers.
-pub const SEAL_BLOCK: usize = 64 << 10;
 /// The first number of the files of the SQL: those of the aggregations' runs count from 0, so the
 /// numbers of the two never meet on a shard's executor.
 const SQL_FILES_FROM: u32 = 1 << 31;
-/// The code of `OutOfDiskSpace`.
-pub const OUT_OF_DISK_SPACE: i32 = 14031;
 
 /// The space of the data volume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,7 +262,7 @@ pub trait SpillDisk: std::fmt::Debug + Send + Sync {
     /// # Errors
     ///
     /// When there is no disk where it is called.
-    fn disk(&self) -> Result<Box<dyn Disk>, MqlError>;
+    fn disk(&self) -> Result<Box<dyn Disk>, String>;
 }
 
 /// The disk executor of the calling shard, rooted at the directory of the runs; made on the
@@ -293,7 +286,7 @@ thread_local! {
 }
 
 impl SpillDisk for ShardSpillDisk {
-    fn disk(&self) -> Result<Box<dyn Disk>, MqlError> {
+    fn disk(&self) -> Result<Box<dyn Disk>, String> {
         Ok(Box::new(self.shard_disk()?))
     }
 }
@@ -305,7 +298,7 @@ impl ShardSpillDisk {
     /// # Errors
     ///
     /// Outside an engine thread, or when the directory cannot be opened.
-    pub fn shard_disk(&self) -> Result<ShardDisk, MqlError> {
+    pub fn shard_disk(&self) -> Result<ShardDisk, String> {
         if !teseladb_io::engine::wait::in_engine_thread() {
             return Err(failed("reach", IoErrno::Io));
         }
@@ -335,30 +328,11 @@ impl ShardSpillDisk {
     }
 }
 
-/// A store over the disks `S` gives.
-#[derive(Debug)]
-pub struct DiskSpill<S: SpillDisk> {
-    disks: S,
-    next: AtomicU64,
-    /// The node's temporary store: its ring seals the runs, and their bytes count in it.
-    temp: Option<Arc<TempStore>>,
-    /// The bytes of each run on disk, given back to `temp` when it goes.
-    sizes: Mutex<HashMap<u64, u64>>,
+fn failed(what: &str, errno: IoErrno) -> String {
+    format!("{what} a temporary file: {errno:?}")
 }
 
-fn failed(what: &str, errno: IoErrno) -> MqlError {
-    MqlError::new(codes::INTERNAL_ERROR, format!("{what} a spilled run: {errno:?}"))
-}
-
-fn path(run: u64) -> PathBuf {
-    PathBuf::from(format!("spill-{run}.bson"))
-}
-
-fn file(run: u64) -> FileId {
-    FileId(u32::try_from(run % u64::from(u32::MAX)).unwrap_or(0))
-}
-
-fn done(d: IoDone, what: &str) -> Result<(), MqlError> {
+fn done(d: IoDone, what: &str) -> Result<(), String> {
     match d {
         IoDone::Err { errno, .. } => Err(failed(what, errno)),
         IoDone::Ok(_) | IoDone::Read { .. } => Ok(()),
@@ -371,7 +345,7 @@ fn done(d: IoDone, what: &str) -> Result<(), MqlError> {
 /// # Errors
 ///
 /// When the directory cannot be read or a run removed.
-pub fn clear(disk: &mut dyn Disk) -> Result<(), MqlError> {
+pub fn clear(disk: &mut dyn Disk) -> Result<(), String> {
     // A directory not made yet holds no runs; the first one makes it.
     let left = match disk.list(&PathBuf::new()) {
         Ok(left) => left,
@@ -384,328 +358,32 @@ pub fn clear(disk: &mut dyn Disk) -> Result<(), MqlError> {
     Ok(())
 }
 
-impl<S: SpillDisk> DiskSpill<S> {
-    /// The store over the disks of `disks`, in clear and counted nowhere.
-    pub fn new(disks: S) -> DiskSpill<S> {
-        DiskSpill { disks, next: AtomicU64::new(0), temp: None, sizes: Mutex::default() }
-    }
-
-    /// The store over the disks of `disks` in the node's temporary store `temp`: sealed with its
-    /// ring when the node encrypts at rest (025 FR-035), and counted in its bytes.
-    pub fn in_temp(disks: S, temp: Arc<TempStore>) -> DiskSpill<S> {
-        DiskSpill { temp: Some(temp), ..DiskSpill::new(disks) }
-    }
-
-    fn ring(&self) -> Option<&Encryption> {
-        self.temp.as_deref().and_then(TempStore::ring)
-    }
-
-    /// What a run of `bytes` is on disk: `bytes`, or with a ring the wrapped key of the run and
-    /// its blocks of [`SEAL_BLOCK`] bytes sealed one by one.
-    fn on_disk(&self, run: u64, bytes: &[u8]) -> Result<Vec<u8>, MqlError> {
-        let Some(ring) = self.ring() else {
-            return Ok(bytes.to_vec());
-        };
-        let sealing = |e: String| MqlError::new(codes::INTERNAL_ERROR, format!("seal a run: {e}"));
-        let (key, head) = new_key(ring).map_err(sealing)?;
-        let name = run_name(run);
-        let blocks = bytes.len().div_ceil(SEAL_BLOCK);
-        let mut out =
-            Vec::with_capacity(WRAPPED_KEY_LEN + blocks * sealed_len(key.mode(), SEAL_BLOCK));
-        out.extend_from_slice(&head);
-        for (i, block) in bytes.chunks(SEAL_BLOCK).enumerate() {
-            out.extend(seal(&key, &block_aad(&name, i as u64), block).map_err(sealing)?);
-        }
-        Ok(out)
-    }
-
-    /// `len` plain bytes from `offset` of the sealed run `run`, open as `f` on `d`.
-    fn read_sealed(
-        ring: &Encryption,
-        d: &mut dyn Disk,
-        (run, f): (u64, FileId),
-        offset: u64,
-        len: usize,
-    ) -> Result<Vec<u8>, MqlError> {
-        let opening = |e: String| MqlError::new(codes::INTERNAL_ERROR, format!("open a run: {e}"));
-        let head = read_at(d, f, 0, WRAPPED_KEY_LEN, run)?;
-        let key = key_of(ring, &head).map_err(opening)?;
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        let block = SEAL_BLOCK as u64;
-        let stride = sealed_len(key.mode(), SEAL_BLOCK);
-        let first = offset / block;
-        let last = (offset + len as u64 - 1) / block;
-        let at = WRAPPED_KEY_LEN as u64 + first * stride as u64;
-        let span = usize::try_from(last - first + 1).unwrap_or(usize::MAX).saturating_mul(stride);
-        let sealed = read_at(d, f, at, span, run)?;
-        let name = run_name(run);
-        let mut plain = Vec::with_capacity(span);
-        for (i, piece) in sealed.chunks(stride).enumerate() {
-            let aad = block_aad(&name, first + i as u64);
-            plain.extend(open(&key, &aad, piece).map_err(opening)?);
-        }
-        let from = usize::try_from(offset - first * block).unwrap_or(usize::MAX).min(plain.len());
-        let to = from.saturating_add(len).min(plain.len());
-        plain.truncate(to);
-        plain.drain(..from);
-        Ok(plain)
-    }
-}
-
-/// The name of run `run`, which its sealed blocks are bound to.
-fn run_name(run: u64) -> String {
-    format!("spill-{run}.bson")
-}
-
-/// `len` bytes at `offset` of the open file `f` (fewer at its end).
-fn read_at(
-    d: &mut dyn Disk,
-    f: FileId,
-    offset: u64,
-    len: usize,
-    token: u64,
-) -> Result<Vec<u8>, MqlError> {
-    let len = u32::try_from(len).unwrap_or(u32::MAX);
-    match d.execute(IoOp::ReadAt { file: f, offset, len, token }) {
-        IoDone::Read { data: Ok(b), .. } => Ok(b.to_vec()),
-        IoDone::Read { data: Err(e), .. } | IoDone::Err { errno: e, .. } => Err(failed("read", e)),
-        IoDone::Ok(_) => Ok(Vec::new()),
-    }
-}
-
-impl<S: SpillDisk> SpillStore for DiskSpill<S> {
-    fn write(&self, bytes: &[u8]) -> Result<u64, MqlError> {
-        let mut d = self.disks.disk()?;
-        let run = self.next.fetch_add(1, Ordering::Relaxed);
-        let f = file(run);
-        let data = self.on_disk(run, bytes)?;
-        let size = data.len() as u64;
-        done(d.execute(IoOp::Create { file: f, path: path(run), prealloc: 0 }), "create")?;
-        let data = teseladb_types::Bytes::from(data);
-        let op = IoOp::WriteAt { file: f, offset: 0, data, batch: 0 };
-        let written = done(d.execute(op), "write");
-        let _closed = d.execute(IoOp::Close { file: f });
-        if let Err(e) = written {
-            // Nobody learns the number of a run whose write failed, so nobody would remove it: it goes now, and its
-            // bytes are never counted in the temporary store (a full disk would otherwise keep them there for good).
-            let _removed = d.execute(IoOp::Remove { path: path(run) });
-            return Err(e);
-        }
-        if let Some(temp) = &self.temp {
-            temp.add_held(size);
-            self.sizes.lock().unwrap_or_else(PoisonError::into_inner).insert(run, size);
-        }
-        Ok(run)
-    }
-
-    fn read(&self, run: u64, offset: u64, len: usize) -> Result<Vec<u8>, MqlError> {
-        let mut d = self.disks.disk()?;
-        let f = file(run);
-        done(d.execute(IoOp::Open { file: f, path: path(run) }), "open")?;
-        let read = match self.ring() {
-            Some(ring) => Self::read_sealed(ring, d.as_mut(), (run, f), offset, len),
-            None => read_at(d.as_mut(), f, offset, len, run),
-        };
-        let _closed = d.execute(IoOp::Close { file: f });
-        read
-    }
-
-    fn remove(&self, run: u64) {
-        if let Some(temp) = &self.temp {
-            let size = self.sizes.lock().unwrap_or_else(PoisonError::into_inner).remove(&run);
-            temp.sub_held(size.unwrap_or(0));
-        }
-        // A run that cannot go stays until the next start removes it.
-        if let Ok(mut d) = self.disks.disk() {
-            let _removed = d.execute(IoOp::Remove { path: path(run) });
-        }
-    }
-}
-
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
-    use std::path::Path;
-    use std::sync::{Arc, Mutex, PoisonError};
+    use teseladb_raftlog::{FileId, MemDisk};
 
     use super::*;
-    use teseladb_raftlog::MemDisk;
 
-    /// One disk in memory behind every handle, for the tests (no engine runs here).
-    #[derive(Debug, Clone)]
-    struct Shared(Arc<Mutex<MemDisk>>);
-
-    impl Default for Shared {
-        fn default() -> Shared {
-            Shared(Arc::new(Mutex::new(MemDisk::new())))
-        }
-    }
-
-    impl Disk for Shared {
-        fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>, IoErrno> {
-            self.0.lock().unwrap_or_else(PoisonError::into_inner).list(dir)
-        }
-
-        fn read_all(&mut self, path: &Path) -> Result<Vec<u8>, IoErrno> {
-            self.0.lock().unwrap_or_else(PoisonError::into_inner).read_all(path)
-        }
-
-        fn execute(&mut self, op: IoOp) -> IoDone {
-            self.0.lock().unwrap_or_else(PoisonError::into_inner).execute(op)
-        }
-    }
-
-    impl SpillDisk for Shared {
-        fn disk(&self) -> Result<Box<dyn Disk>, MqlError> {
-            Ok(Box::new(self.clone()))
-        }
-    }
-
-    /// The names of the runs on the store's disk.
-    fn names(d: &Shared) -> Vec<PathBuf> {
-        d.clone().list(&PathBuf::new()).unwrap_or_default()
-    }
-
-    /// A disk in memory with a run a previous process left.
-    fn left_behind() -> Shared {
-        let mut d = Shared::default();
-        let left = PathBuf::from("spill-9.bson");
+    #[test]
+    fn what_a_previous_process_left_goes() {
+        let mut d = MemDisk::new();
         let ops = [
-            IoOp::Create { file: FileId(1), path: left.clone(), prealloc: 0 },
+            IoOp::Create { file: FileId(1), path: PathBuf::from("sql-9.tmp"), prealloc: 0 },
             IoOp::WriteAt { file: FileId(1), offset: 0, data: b"left".as_slice().into(), batch: 0 },
             IoOp::Close { file: FileId(1) },
         ];
         for op in ops {
             assert!(matches!(d.execute(op), IoDone::Ok(_)));
         }
-        d
-    }
-
-    #[test]
-    fn runs_are_files_read_in_pieces_and_removed() {
-        let d = left_behind();
-        clear(&mut d.clone()).unwrap();
-        assert!(names(&d).is_empty(), "what a previous process left goes");
-        let s = DiskSpill::new(d.clone());
-        let a = s.write(b"hello world").unwrap();
-        let b = s.write(b"xyz").unwrap();
-        assert_eq!(s.read(a, 6, 100).unwrap(), b"world");
-        assert_eq!(s.read(b, 0, 2).unwrap(), b"xy");
-        s.remove(a);
-        assert_eq!(names(&d), [PathBuf::from("spill-1.bson")]);
-        assert!(s.read(a, 0, 1).is_err());
-    }
-
-    #[test]
-    fn a_sort_past_its_limit_goes_through_the_files() {
-        use teseladb_bson::{Document, RawDoc};
-        let d = Shared::default();
-        let s = DiskSpill::new(d.clone());
-        let spec = Document::new().with("s", Document::new().with("k", -1));
-        let bytes = spec.to_bytes().unwrap();
-        let raw = RawDoc::from_bytes(&bytes).unwrap();
-        let spec = teseladb_exec::pipeline::sort::SortSpec::parse(raw.get("s").unwrap()).unwrap();
-        let docs: Vec<Document> =
-            (0..3_000).map(|i: i32| Document::new().with("k", (i * 31) % 1000)).collect();
-        let expected = spec.sort(docs.clone(), None).unwrap();
-        let out = teseladb_exec::pipeline::spill::sort_runs(&spec, docs, None, 4_096, &s).unwrap();
-        assert_eq!(out, expected);
-        assert!(names(&d).is_empty(), "every run is removed");
-    }
-
-    /// A disk whose writes fail as those of a full volume do.
-    #[derive(Debug, Clone, Default)]
-    struct Full(Shared);
-
-    impl Disk for Full {
-        fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>, IoErrno> {
-            self.0.list(dir)
-        }
-
-        fn read_all(&mut self, path: &Path) -> Result<Vec<u8>, IoErrno> {
-            self.0.read_all(path)
-        }
-
-        fn execute(&mut self, op: IoOp) -> IoDone {
-            match op {
-                IoOp::WriteAt { .. } => {
-                    IoDone::Err { op: op.without_data(), errno: IoErrno::NoSpace }
-                }
-                other => self.0.execute(other),
-            }
-        }
-    }
-
-    impl SpillDisk for Full {
-        fn disk(&self) -> Result<Box<dyn Disk>, MqlError> {
-            Ok(Box::new(self.clone()))
-        }
-    }
-
-    #[test]
-    fn a_run_whose_write_fails_is_removed_at_once_and_counts_nothing_in_the_store() {
-        let d = Full::default();
-        let temp = Arc::new(TempStore::new(PathBuf::from("tmp"), PathBuf::from("."), None));
-        let s = DiskSpill::in_temp(d.clone(), Arc::clone(&temp));
-        assert!(s.write(b"rows of an aggregation").is_err());
-        assert_eq!(temp.held(), 0, "nobody could remove it, so it never counts");
-        assert!(names(&d.0).is_empty(), "the file goes with the failed write");
+        clear(&mut d).unwrap();
+        assert!(d.list(&PathBuf::new()).unwrap_or_default().is_empty());
+        clear(&mut MemDisk::new()).unwrap();
     }
 
     #[test]
     fn outside_an_engine_thread_the_shards_disk_is_not_there() {
-        let s = DiskSpill::new(ShardSpillDisk::new(PathBuf::from("/nonexistent")));
-        assert!(s.write(b"x").is_err());
-        assert!(s.read(0, 0, 1).is_err());
-        s.remove(0);
-    }
-
-    /// A temporary store of a node that encrypts at rest with mode `mode`.
-    fn sealed_temp(mode: CipherMode) -> Arc<TempStore> {
-        let ring = crate::at_rest::ring(&[7; crate::at_rest::KEY_LEN], mode);
-        Arc::new(TempStore::new(PathBuf::from("tmp"), PathBuf::from("."), Some(ring)))
-    }
-
-    #[test]
-    fn the_runs_of_a_node_that_encrypts_are_sealed_and_read_back_in_any_range() {
-        for mode in [CipherMode::Cbc, CipherMode::Gcm] {
-            let d = Shared::default();
-            let temp = sealed_temp(mode);
-            let s = DiskSpill::in_temp(d.clone(), Arc::clone(&temp));
-            let plain: Vec<u8> = (0..(3 * SEAL_BLOCK + 123)).map(|i| (i % 251) as u8).collect();
-            let run = s.write(&plain).unwrap();
-            let on_disk = d.clone().read_all(&path(run)).unwrap();
-            assert!(on_disk.len() > plain.len(), "the wrapped key and the trailers");
-            assert!(
-                !on_disk.windows(64).any(|w| w == &plain[1_000..1_064]),
-                "no plain byte of the run on disk"
-            );
-            assert_eq!(temp.held(), on_disk.len() as u64, "the run counts in the store");
-            for (offset, len) in [(0, 10), (SEAL_BLOCK - 5, 10), (2 * SEAL_BLOCK + 7, 5_000)] {
-                let got = s.read(run, offset as u64, len).unwrap();
-                assert_eq!(got, &plain[offset..offset + len], "{mode:?} {offset} {len}");
-            }
-            let tail = s.read(run, (plain.len() - 3) as u64, 100).unwrap();
-            assert_eq!(tail, &plain[plain.len() - 3..], "a range past the end stops at it");
-            s.remove(run);
-            assert_eq!(temp.held(), 0, "a removed run gives its bytes back");
-            assert!(names(&d).is_empty());
-        }
-    }
-
-    #[test]
-    fn a_sealed_run_of_another_key_does_not_open() {
-        let d = Shared::default();
-        let s = DiskSpill::in_temp(d.clone(), sealed_temp(CipherMode::Gcm));
-        let run = s.write(b"secret rows").unwrap();
-        let other = DiskSpill::in_temp(d.clone(), {
-            let ring = crate::at_rest::ring(&[8; crate::at_rest::KEY_LEN], CipherMode::Gcm);
-            Arc::new(TempStore::new(PathBuf::from("tmp"), PathBuf::from("."), Some(ring)))
-        });
-        assert!(other.read(run, 0, 6).is_err());
-        assert_eq!(s.read(run, 0, 6).unwrap(), b"secret");
+        assert!(ShardSpillDisk::new(PathBuf::from("/nonexistent")).disk().is_err());
     }
 
     #[test]

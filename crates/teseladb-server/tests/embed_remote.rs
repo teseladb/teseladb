@@ -1,8 +1,9 @@
-//! 026 T319 (FR-083, FR-085): embedding on another node. A node tagged `workload=inference` embeds for the leaders of
-//! other nodes: the leader sends it the texts and proposes the vectors itself, and the coordinator of a query sends it
-//! the query's text. Without any node to embed them, the pending versions stay in their queue and are embedded once a
-//! node with inference threads joins.
+//! 026 T319 (FR-083, FR-085): embedding on another node. A node tagged `workload=inference` embeds the texts of the sessions
+//! of other nodes, those of the rows they write and those they look for. Without any node to embed it, a row is refused.
 
+#[cfg(target_os = "linux")]
+#[path = "common/admin.rs"]
+mod admin;
 #[cfg(target_os = "linux")]
 #[path = "common/mod.rs"]
 mod common;
@@ -21,14 +22,10 @@ mod onnx;
 #[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
+#[cfg(target_os = "linux")]
+#[path = "common/rel_client.rs"]
+mod rel_client;
 
-#[cfg(target_os = "linux")]
-use std::time::{Duration, Instant};
-
-#[cfg(target_os = "linux")]
-use teseladb_bson::{Document, Value};
-#[cfg(target_os = "linux")]
-use teseladb_embed::weights::model_file::ModelFile;
 #[cfg(target_os = "linux")]
 use teseladb_server::inference_pool::PoolOpts;
 #[cfg(target_os = "linux")]
@@ -36,26 +33,24 @@ use teseladb_server::node::NodeConfig;
 #[cfg(target_os = "linux")]
 use teseladb_server::node_versions::inference;
 #[cfg(target_os = "linux")]
-use teseladb_server::procs::{NodeArgs, start_self};
-#[cfg(target_os = "linux")]
-use teseladb_wire::commands::embedding_models::{
-    LIST_EMBEDDING_MODELS, LOAD_EMBEDDING_MODEL, MODELS_DB,
-};
+use teseladb_server::procs::{NodeArgs, NodeProc, start_self};
 
 #[cfg(target_os = "linux")]
-use common::Client;
+use admin::Admin;
+#[cfg(target_os = "linux")]
+use rel_client::Client;
 
 #[cfg(target_os = "linux")]
 fn main() {
     procs::main(
         &[
             (
-                "the_leader_sends_its_texts_to_an_inference_node_and_proposes_the_vectors",
-                the_leader_sends_its_texts_to_an_inference_node_and_proposes_the_vectors,
+                "a_session_has_its_texts_embedded_on_an_inference_node",
+                a_session_has_its_texts_embedded_on_an_inference_node,
             ),
             (
-                "without_a_node_to_embed_them_the_pending_versions_wait_in_their_queue",
-                without_a_node_to_embed_them_the_pending_versions_wait_in_their_queue,
+                "without_a_node_to_embed_its_text_a_row_is_refused_until_one_joins",
+                without_a_node_to_embed_its_text_a_row_is_refused_until_one_joins,
             ),
             (
                 "no_infer_frame_passes_four_mib_with_its_header",
@@ -95,12 +90,6 @@ const MEMORY: u64 = 64 * 1024 * 1024;
 /// The model of the cases.
 #[cfg(target_os = "linux")]
 const MODEL: &str = "acme/graph";
-/// Bytes of each portion of a load.
-#[cfg(target_os = "linux")]
-const PORTION: usize = 1024;
-/// How long the pending versions are watched without a node to embed them.
-#[cfg(target_os = "linux")]
-const WAITING: Duration = Duration::from_secs(3);
 
 /// A node with one core, `threads` inference threads and, when `inference`, the tag `workload=inference`.
 #[cfg(target_os = "linux")]
@@ -121,151 +110,42 @@ fn config(a: &NodeArgs, threads: u32, inference_tag: bool) -> NodeConfig {
     }
 }
 
-/// Sends the model file by portions and waits until it is `READY`.
+/// A session of `node` with a table `c` whose texts get their vectors from [`MODEL`].
 #[cfg(target_os = "linux")]
-fn load(c: &mut Client, file: &[u8]) {
-    let parsed = ModelFile::parse(file).expect("a model file");
-    let memory = parsed
-        .descriptor()
-        .parameter(teseladb_embed::executor::PARAM_MEMORY_BYTES)
-        .and_then(teseladb_embed::weights::descriptor::ParamValue::as_uint)
-        .expect("declared");
-    let sha = file[file.len() - 32..].to_vec();
-    let mut at = 0;
-    while at < file.len() {
-        let end = (at + PORTION).min(file.len());
-        let portion = Document::new()
-            .with(LOAD_EMBEDDING_MODEL, MODEL)
-            .with("offset", Value::Int64(at as i64))
-            .with("totalBytes", Value::Int64(file.len() as i64))
-            .with("sha256", Value::Binary { subtype: 0, bytes: sha.clone() })
-            .with("memoryBytes", Value::Int64(memory as i64))
-            .with("data", Value::Binary { subtype: 0, bytes: file[at..end].to_vec() });
-        // A node that has just joined is live before its inference reaches Group 0: the first portion waits for it.
-        let r = c.run(MODELS_DB, portion);
-        assert!(common::ok(&r), "{r:?}");
-        at = end;
-    }
-    common::until("the model READY", || {
-        let r = c.run(MODELS_DB, Document::new().with(LIST_EMBEDDING_MODELS, 1));
-        let ready = matches!(r.get("models"), Some(Value::Array(ms)) if ms.iter().any(|m| matches!(m,
-            Value::Document(d) if d.get("state") == Some(&Value::from("READY")))));
-        ready.then_some(())
-    });
+fn session(node: &NodeProc) -> Client {
+    Admin::of(node.admin_addr()).load(MODEL, &graph_model::graph_file(MODEL));
+    let mut c = Client::new(node.rel_addrs()[0]);
+    c.values("create extension tesela_search");
+    c.values("create table c (id int primary key, t text)");
+    c.values(&format!("create index on c using tesela_search (t) with (model = '{MODEL}')"));
+    c
 }
 
-/// Inserts `docs` into `db.c`.
+/// The two rows of `c` whose text is the nearest to «gato negro».
 #[cfg(target_os = "linux")]
-fn insert(c: &mut Client, docs: &[(i32, &str)]) {
-    let docs: Vec<Value> = docs
-        .iter()
-        .map(|(id, t)| Value::Document(Document::new().with("_id", *id).with("t", *t)))
-        .collect();
-    let r = c.run("db", Document::new().with("insert", "c").with("documents", Value::Array(docs)));
-    assert!(common::ok(&r), "{r:?}");
-}
-
-/// Creates index `ae` of the level-2 model over `db.c`, retried until a node with inference threads is known.
-#[cfg(target_os = "linux")]
-fn create(c: &mut Client) {
-    let field = Document::new()
-        .with("type", "autoEmbed")
-        .with("path", "t")
-        .with("model", MODEL)
-        .with("modality", "text");
-    let def = Document::new().with("fields", Value::Array(vec![Value::Document(field)]));
-    let spec =
-        Document::new().with("name", "ae").with("type", "vectorSearch").with("definition", def);
-    let create = Document::new()
-        .with("createSearchIndexes", "c")
-        .with("indexes", Value::Array(vec![Value::Document(spec)]));
-    common::until("the index of level 2 created", || {
-        common::ok(&c.run("db", create.clone())).then_some(())
-    });
-}
-
-/// The `_id`s `$vectorSearch` gives for `text` on index `ae`; `None` while it refuses the query.
-#[cfg(target_os = "linux")]
-fn search(c: &mut Client, text: &str) -> Option<Vec<i32>> {
-    let stage = Document::new().with(
-        "$vectorSearch",
-        Document::new()
-            .with("index", "ae")
-            .with("path", "t")
-            .with("query", text)
-            .with("numCandidates", 10)
-            .with("limit", 3),
-    );
-    let cmd = Document::new()
-        .with("aggregate", "c")
-        .with("pipeline", Value::Array(vec![Value::Document(stage)]))
-        .with("cursor", Document::new())
-        .with("maxTimeMS", 5_000);
-    let r = c.run("db", cmd);
-    if !common::ok(&r) {
-        return None;
-    }
-    let Some(Value::Document(cursor)) = r.get("cursor") else { return None };
-    let Some(Value::Array(batch)) = cursor.get("firstBatch") else { return None };
-    let ids: Vec<i32> = batch
-        .iter()
-        .filter_map(|d| match d {
-            Value::Document(d) => match d.get("_id") {
-                Some(Value::Int32(id)) => Some(*id),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
-    (!ids.is_empty()).then_some(ids)
-}
-
-/// `failedDocuments` and `lagDocuments` of index `ae` as `$listSearchIndexes` shows them.
-#[cfg(target_os = "linux")]
-fn progress(c: &mut Client) -> Option<(i64, i64)> {
-    let stage = Document::new().with("$listSearchIndexes", Document::new().with("name", "ae"));
-    let cmd = Document::new()
-        .with("aggregate", "c")
-        .with("pipeline", Value::Array(vec![Value::Document(stage)]))
-        .with("cursor", Document::new());
-    let r = c.run("db", cmd);
-    let Some(Value::Document(cursor)) = r.get("cursor") else { return None };
-    let Some(Value::Array(batch)) = cursor.get("firstBatch") else { return None };
-    let Some(Value::Document(d)) = batch.first() else { return None };
-    let Some(Value::Document(e)) = d.get("embedding") else { return None };
-    let n = |f: &str| match e.get(f) {
-        Some(Value::Int64(n)) => *n,
-        Some(Value::Int32(n)) => i64::from(*n),
-        _ => -1,
-    };
-    Some((n("failedDocuments"), n("lagDocuments")))
-}
+const NEAREST: &str = "select id from c where t @@@ tesela_semantic('gato negro', 2) \
+                       order by tesela_score(c) desc";
 
 #[cfg(target_os = "linux")]
-fn the_leader_sends_its_texts_to_an_inference_node_and_proposes_the_vectors() {
-    // The leader of every range runs no inference threads; the other node is tagged `workload=inference`.
+fn a_session_has_its_texts_embedded_on_an_inference_node() {
+    // The node of the session runs no inference threads; the other one is tagged `workload=inference`.
     let lead = start_self("lead", &[], None, &[]);
     assert!(lead.wait_ready(common::READY));
     let infer = start_self("infer", &[lead.peer_addr().to_string()], None, &[]);
     assert!(infer.wait_ready(common::READY));
-    let mut c = Client::new(&lead);
-    load(&mut c, &graph_model::graph_file(MODEL));
-    insert(&mut c, &[(1, "gato negro"), (2, "perro"), (3, graph_model::BROKEN_WORD)]);
-    create(&mut c);
-    // The inference node embedded the leader's texts, the leader proposed them, and the coordinator of the query, also
-    // without threads, had its text embedded there.
-    let ids = common::until("the query by its text", || search(&mut c, "gato negro"));
-    assert_eq!(ids.first(), Some(&1), "{ids:?}");
-    assert!(!ids.contains(&3), "the broken text has no vector: {ids:?}");
-    common::until("the broken text counted", || {
-        progress(&mut c).filter(|(failed, _)| *failed == 1).map(drop)
-    });
+    let mut c = session(&lead);
+    c.values("insert into c values (1, 'gato negro'), (2, 'perro')");
+    assert_eq!(c.values(NEAREST).first().map(String::as_str), Some("1"));
+    // A text the model fails with is an error of its statement, which keeps nothing.
+    let broken = format!("insert into c values (3, 'raton'), (4, '{}')", graph_model::BROKEN_WORD);
+    c.failure(&broken);
+    assert_eq!(c.values("select count(*) from c"), ["2"]);
     infer.stop();
     lead.stop();
 }
 
 #[cfg(target_os = "linux")]
-fn without_a_node_to_embed_them_the_pending_versions_wait_in_their_queue() {
+fn without_a_node_to_embed_its_text_a_row_is_refused_until_one_joins() {
     let lead = start_self("lead", &[], None, &[]);
     assert!(lead.wait_ready(common::READY));
     // A second voter without threads keeps the quorum of Group 0 while the inference node is away.
@@ -273,28 +153,20 @@ fn without_a_node_to_embed_them_the_pending_versions_wait_in_their_queue() {
     assert!(voter.wait_ready(common::READY));
     let first = start_self("infer", &[lead.peer_addr().to_string()], None, &[]);
     assert!(first.wait_ready(common::READY));
-    let mut c = Client::new(&lead);
-    load(&mut c, &graph_model::graph_file(MODEL));
-    let r = c.run("db", Document::new().with("create", "c"));
-    assert!(common::ok(&r), "{r:?}");
-    create(&mut c);
-    // The only node that embeds goes; the versions written then wait, none of them left without a vector.
+    let mut c = session(&lead);
+    c.values("insert into c values (1, 'gato negro')");
     first.stop();
-    insert(&mut c, &[(1, "gato negro"), (2, "perro")]);
-    let end = Instant::now() + WAITING;
-    while Instant::now() < end {
-        if let Some((failed, _)) = progress(&mut c) {
-            assert_eq!(failed, 0, "no version left without a vector while it waits");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    // A node with inference threads joins: the versions that waited are embedded.
+    let insert = "insert into c values (2, 'perro')";
+    assert_eq!(c.failure(insert), "57P03");
+    // What needs no model goes on.
+    c.values("insert into c values (3, null)");
+    assert_eq!(c.values("select id from c order by id"), ["1", "3"]);
     let second = start_self("infer", &[lead.peer_addr().to_string()], None, &[]);
     assert!(second.wait_ready(common::READY));
-    let ids = common::until("the versions that waited", || {
-        search(&mut c, "gato negro").filter(|ids| ids.len() == 2)
+    admin::settle("the row with the node that joined", || {
+        rel_client::state(&c.query(insert)).is_none()
     });
-    assert_eq!(ids.first(), Some(&1), "{ids:?}");
+    assert_eq!(c.values(NEAREST).first().map(String::as_str), Some("1"));
     second.stop();
     voter.stop();
     lead.stop();

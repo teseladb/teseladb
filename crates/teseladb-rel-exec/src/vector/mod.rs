@@ -12,24 +12,27 @@ mod expr;
 mod function_tests;
 mod groups;
 mod kernel;
+mod leaf;
 mod plan;
 mod run;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use teseladb_columns::record_batch::RecordBatch;
-use teseladb_rel_core::columns::value;
+use teseladb_rel_core::columns::put_value;
 use teseladb_rel_core::services::Direction;
-use teseladb_rel_core::{Row, Session, SqlError, SqlResult};
-use teseladb_rel_nodes::instrument::{Detail, Facts, NodeReport};
+use teseladb_rel_core::{Session, SqlError, SqlResult};
+use teseladb_rel_nodes::instrument::{Detail, Facts, NodeReport, Report};
 use teseladb_rel_nodes::{Bitmapset, CustomScan, Node, Plan, Scan};
 
 use self::groups::Groups;
 use self::plan::{Part, Section, Shape, Top, section};
 use self::run::{Failure, Machine, Sources};
 use crate::exchange::Flow;
+use crate::instrument::{add, again};
 use crate::node::{ExecNode, PlanNode, build};
 use crate::state::{EState, Slot};
 use crate::typing::{need, target_desc};
@@ -79,6 +82,28 @@ struct Batch {
     next: usize,
 }
 
+/// The last rows given. Who reads them one by one has the last one while it asks for the next, so the one before is free.
+#[derive(Default)]
+struct Spare {
+    rows: [Slot; 2],
+    at: usize,
+}
+
+impl Spare {
+    /// A row of a batch.
+    fn row(&mut self, batch: &RecordBatch, row: usize) -> SqlResult<Slot> {
+        self.at = 1 - self.at;
+        let slot = &mut self.rows[self.at];
+        if !slot.alone().is_some_and(|values| values.len() == batch.num_columns()) {
+            *slot = Slot::nulls(batch.num_columns());
+        }
+        for (column, value) in batch.columns().iter().zip(slot.alone().into_iter().flatten()) {
+            put_value(column, row, value)?;
+        }
+        Ok(slot.clone())
+    }
+}
+
 pub(crate) struct VectorNode {
     plan: Node,
     section: Option<Rc<Section>>,
@@ -87,10 +112,12 @@ pub(crate) struct VectorNode {
     groups: Option<Groups>,
     way: Way,
     batch: Option<Batch>,
+    spare: Spare,
     /// How many rows it gave since it started.
     given: u64,
     bound: Option<u64>,
-    loops: u64,
+    /// What its nodes did before it started again, by their number: they are made again with it.
+    past: BTreeMap<i32, NodeReport>,
 }
 
 impl VectorNode {
@@ -120,9 +147,10 @@ impl VectorNode {
             groups,
             way,
             batch: None,
+            spare: Spare::default(),
             given: 0,
             bound: None,
-            loops: 0,
+            past: BTreeMap::new(),
         })
     }
 
@@ -141,9 +169,7 @@ impl VectorNode {
                             }
                         }
                         None => {
-                            let values = batch.batch.columns().iter().map(|c| value(c, row));
-                            let row = values.collect::<SqlResult<Vec<_>>>()?;
-                            return Ok(Some(Slot::new(Row(row))));
+                            return Ok(Some(self.spare.row(&batch.batch, row)?));
                         }
                     }
                 }
@@ -162,7 +188,6 @@ impl VectorNode {
         let Some(section) = self.section.clone() else { return Ok(()) };
         if let Way::Ready(sources) = &mut self.way {
             let sources = std::mem::take(sources);
-            self.loops += 1;
             self.way = Way::Columns(Box::new(Machine::new(s, es, &section, sources, self.bound)?));
         }
         Ok(())
@@ -192,38 +217,61 @@ impl VectorNode {
         Ok(())
     }
 
-    fn report(&self, shape: &Shape, machine: &Machine, see: &mut dyn FnMut(i32, NodeReport)) {
-        let (rows, had, took) = machine.counted(shape.id);
-        let filtered = if shape.qual.is_empty() { 0 } else { had.saturating_sub(rows) };
-        self.tell(shape.id, rows, took, Facts { filtered: [filtered, 0], ..Facts::default() }, see);
+    /// Keeps what its nodes did, before they are made again.
+    fn keep(&mut self) {
+        let mut report = Report::default();
+        self.others(&mut |id, one| {
+            report.nodes.insert(id, one);
+        });
+        self.below(&mut |node, detail| add(node, detail, &mut report));
+        self.past = report.nodes.into_iter().collect();
     }
 
-    fn tell(
-        &self,
-        id: i32,
-        rows: u64,
-        took: u64,
-        facts: Facts,
-        see: &mut dyn FnMut(i32, NodeReport),
-    ) {
-        see(id, NodeReport { loops: self.loops, rows, total: took, facts, ..Default::default() });
+    /// What the operators did since they started.
+    fn turn(&self, see: &mut dyn FnMut(i32, NodeReport)) {
+        let (Way::Columns(machine), Some(section)) = (&self.way, &self.section) else { return };
+        match &section.top {
+            Top::Rows => {}
+            Top::Sorted { id, .. } => {
+                let (rows, _, took) = machine.counted(*id);
+                let facts = Facts { detail: machine.sort(*id, self.bound), ..Facts::default() };
+                tell(*id, rows, took, facts, see);
+            }
+            Top::Groups { agg, .. } => {
+                let filtered = self.groups.as_ref().map_or(0, |g| g.filtered);
+                let facts = Facts { filtered: [filtered, 0], ..Facts::default() };
+                tell(agg.plan.plan_node_id, self.given, 0, facts, see);
+            }
+        }
+        parts(&section.part, machine, see);
     }
+}
 
-    fn parts(&self, part: &Part, machine: &Machine, see: &mut dyn FnMut(i32, NodeReport)) {
-        match part {
-            Part::Rows(..) => {}
-            Part::Table { shape, .. } => self.report(shape, machine, see),
-            Part::Append { shape, parts } => {
-                self.report(shape, machine, see);
-                parts.iter().for_each(|part| self.parts(part, machine, see));
-            }
-            Part::Join(join) => {
-                self.report(&join.shape, machine, see);
-                let (rows, _, took) = machine.counted(join.hash);
-                self.tell(join.hash, rows, took, Facts::default(), see);
-                self.parts(&join.left.part, machine, see);
-                self.parts(&join.right.part, machine, see);
-            }
+fn report(shape: &Shape, machine: &Machine, see: &mut dyn FnMut(i32, NodeReport)) {
+    let (rows, had, took) = machine.counted(shape.id);
+    let filtered = if shape.qual.is_empty() { 0 } else { had.saturating_sub(rows) };
+    tell(shape.id, rows, took, Facts { filtered: [filtered, 0], ..Facts::default() }, see);
+}
+
+fn tell(id: i32, rows: u64, took: u64, facts: Facts, see: &mut dyn FnMut(i32, NodeReport)) {
+    see(id, NodeReport { loops: 1, rows, total: took, facts, ..Default::default() });
+}
+
+fn parts(part: &Part, machine: &Machine, see: &mut dyn FnMut(i32, NodeReport)) {
+    match part {
+        Part::Rows(..) => {}
+        Part::Table { shape, .. } => report(shape, machine, see),
+        Part::Append { shape, parts: all } => {
+            report(shape, machine, see);
+            all.iter().for_each(|part| parts(part, machine, see));
+        }
+        Part::Join(join) => {
+            report(&join.shape, machine, see);
+            let (rows, _, took) = machine.counted(join.hash);
+            let facts = Facts { detail: machine.table(join, rows), ..Facts::default() };
+            tell(join.hash, rows, took, facts, see);
+            parts(&join.left.part, machine, see);
+            parts(&join.right.part, machine, see);
         }
     }
 }
@@ -255,12 +303,22 @@ impl ExecNode for VectorNode {
     }
 
     fn rescan(&mut self, s: &mut Session, es: &Rc<EState>, changed: &Bitmapset) -> SqlResult<()> {
+        if es.measure.on && !matches!(self.way, Way::Ready(_)) && self.section.is_some() {
+            self.keep();
+        }
         (self.batch, self.given) = (None, 0);
+        if let Some(groups) = &mut self.groups {
+            groups.filtered = 0;
+        }
         match (&mut self.way, &self.section) {
             (Way::Rows(node), None) => node.rescan(s, es, changed),
             (Way::Ready(_), _) | (_, None) => Ok(()),
             (way, Some(section)) => {
-                let sources = es.within(self.flow.clone(), || Sources::new(s, es, section))?;
+                let old = match std::mem::replace(way, Way::Ready(Sources::default())) {
+                    Way::Columns(machine) => machine.sources(),
+                    Way::Ready(_) | Way::Rows(_) => Sources::default(),
+                };
+                let sources = es.within(self.flow.clone(), || old.again(s, es, section))?;
                 *way = Way::Ready(sources);
                 Ok(())
             }
@@ -283,19 +341,8 @@ impl ExecNode for VectorNode {
     }
 
     fn others(&self, see: &mut dyn FnMut(i32, NodeReport)) {
-        let (Way::Columns(machine), Some(section)) = (&self.way, &self.section) else { return };
-        match &section.top {
-            Top::Rows => {}
-            Top::Sorted { id, .. } => {
-                let (rows, _, took) = machine.counted(*id);
-                self.tell(*id, rows, took, Facts::default(), see);
-            }
-            Top::Groups { agg, .. } => {
-                let filtered = self.groups.as_ref().map_or(0, |g| g.filtered);
-                let facts = Facts { filtered: [filtered, 0], ..Facts::default() };
-                self.tell(agg.plan.plan_node_id, self.given, 0, facts, see);
-            }
-        }
-        self.parts(&section.part, machine, see);
+        let mut all = self.past.clone();
+        self.turn(&mut |id, one| again(all.entry(id).or_default(), one));
+        all.into_iter().for_each(|(id, one)| see(id, one));
     }
 }

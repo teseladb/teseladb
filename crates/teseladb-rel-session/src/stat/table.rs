@@ -1,7 +1,7 @@
 //! Translated from utils/activity/pgstat_shmem.c of the reference (see NOTICE): what a node has counted of each object.
 //! Every node keeps what its own sessions did, and who reads them adds the counters of all of them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use teseladb_rel_core::Oid;
 use teseladb_types::{Decoder, Encoder};
@@ -38,10 +38,12 @@ pub enum Kind {
     Slru = 12,
     /// The log.
     Wal = 13,
+    /// What is read ahead of the log while a node recovers: only the moment of its reset.
+    Prefetch = 14,
 }
 
-/// Every kind, with the name that the functions know it by.
-pub const KINDS: [(Kind, &str); 13] = [
+/// Every kind, with the name that the functions know it by. The last one is none of theirs.
+pub const KINDS: [(Kind, &str); 14] = [
     (Kind::Database, "database"),
     (Kind::Relation, "relation"),
     (Kind::Function, "function"),
@@ -55,6 +57,7 @@ pub const KINDS: [(Kind, &str); 13] = [
     (Kind::Lock, "lock"),
     (Kind::Slru, "slru"),
     (Kind::Wal, "wal"),
+    (Kind::Prefetch, "recovery_prefetch"),
 ];
 
 impl Kind {
@@ -106,6 +109,12 @@ pub mod relation {
         SINCE_VACUUM, FETCHED, HIT, LAST_VACUUM, VACUUMS, LAST_AUTO_VACUUM, AUTO_VACUUMS, LAST_ANALYZE, ANALYZES,
         LAST_AUTO_ANALYZE, AUTO_ANALYZES, VACUUM_TIME, AUTO_VACUUM_TIME, ANALYZE_TIME, AUTO_ANALYZE_TIME, RESET
     }
+}
+
+/// The counters of the checkpoints, by place: the moment of their reset goes first.
+pub mod checkpoint {
+    /// Those that someone asked for.
+    pub const REQUESTED: usize = 1;
 }
 
 /// The counters of a function, by place.
@@ -199,11 +208,31 @@ pub enum StatAsk {
 
 /// What a node has counted.
 #[derive(Clone, Debug, Default)]
-pub struct StatTable(BTreeMap<Key, Counters>);
+pub struct StatTable(BTreeMap<Key, Counters>, Gone);
+
+/// The last tables and functions that were dropped, whose number nothing else takes soon.
+#[derive(Clone, Debug, Default)]
+struct Gone(VecDeque<Key>);
+
+impl Gone {
+    const MOST: usize = 1024;
+
+    fn note(&mut self, key: Key) {
+        if matches!(key.kind, Kind::Relation | Kind::Function) {
+            if self.0.len() == Self::MOST {
+                self.0.pop_front();
+            }
+            self.0.push_back(key);
+        }
+    }
+}
 
 impl StatTable {
-    /// Adds what a session counted.
-    pub fn add(&mut self, counted: Counted) {
+    /// Adds what a session counted. What it used before another one dropped it does not come back.
+    pub fn add(&mut self, mut counted: Counted) {
+        if !self.1.0.is_empty() {
+            counted.retain(|(key, _)| !self.1.0.contains(key));
+        }
         for (key, counters) in counted {
             self.0.entry(key).or_default().merge(key.kind, &counters);
         }
@@ -296,6 +325,7 @@ impl StatTable {
             }
             StatAsk::Forget(key) => {
                 self.0.remove(key);
+                self.1.note(*key);
                 if key.kind == Kind::Database {
                     self.0.retain(|k, _| k.database != key.database);
                 }
@@ -498,6 +528,14 @@ mod tests {
         assert_eq!(read(&mut t, StatAsk::Read(Kind::Relation, Oid(4), None)), [(keys[1], 1)]);
         t.answer(&StatAsk::Forget(keys[0]));
         assert_eq!(t.all().len(), 1);
+        t.answer(&StatAsk::Forget(keys[1]));
+        t.add(keys.iter().map(|k| (*k, with(&[(0, 1)]))).collect());
+        let all: Vec<Key> = t.all().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            all,
+            [keys[0], keys[2], keys[3], keys[4]],
+            "a table that was dropped does not come back"
+        );
     }
 
     #[test]

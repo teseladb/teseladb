@@ -560,6 +560,81 @@ fn an_index_with_a_model_finds_the_texts_by_their_meaning() {
     assert_eq!(error.message, "option \"model\" needs a column of text");
 }
 
+/// Models of a database that has no turn left.
+struct Spent;
+
+impl Models for Spent {
+    fn turn(&mut self, s: &mut teseladb_rel_core::Session) -> SqlResult<()> {
+        Err(SqlError::new(states::QUERY_CANCELED, format!("no turn for {}", s.database)))
+    }
+
+    fn dimensions(&mut self, _: &str) -> SqlResult<usize> {
+        Ok(3)
+    }
+
+    fn embed(&mut self, _: &str, _: &str, _: Use) -> SqlResult<Vec<f32>> {
+        unreachable!("it goes after its turn")
+    }
+
+    fn rerank(&mut self, _: &str, _: &str, _: &str) -> SqlResult<f64> {
+        Ok(0.5)
+    }
+}
+
+#[test]
+fn a_text_is_embedded_when_it_is_its_turn() {
+    let mut kit = kit();
+    kit.session.slot::<SessionModels>().0 = Some(Rc::new(RefCell::new(Spent)));
+    let refused = format!("no turn for {}", kit.session.database);
+    let args = [text("topics"), text("a cat"), Some(false.into())];
+    assert_eq!(call(&mut kit, "tesela_embed", &args).unwrap_err().message, refused);
+    let index = try_open(&mut kit, &[("body", TEXTOID)], &[("model", "topics")]).unwrap();
+    let error = index.entry(&mut kit.session, &[text("a cat")]).unwrap_err();
+    assert_eq!(error.message, refused);
+    let args = [text("topics"), text("red cat"), text("a cat")];
+    assert_eq!(call(&mut kit, "tesela_rerank", &args).unwrap().unwrap().as_f64(), Ok(0.5));
+}
+
+/// Models that note what they are asked, and fail with the text «bad».
+struct Noted(Vec<&'static str>);
+
+impl Models for Noted {
+    fn turn(&mut self, _: &mut teseladb_rel_core::Session) -> SqlResult<()> {
+        self.0.push("turn");
+        Ok(())
+    }
+
+    fn paid(&mut self, _: &mut teseladb_rel_core::Session) {
+        self.0.push("paid");
+    }
+
+    fn dimensions(&mut self, _: &str) -> SqlResult<usize> {
+        Ok(1)
+    }
+
+    fn embed(&mut self, _: &str, text: &str, _: Use) -> SqlResult<Vec<f32>> {
+        self.0.push("embed");
+        if text == "bad" {
+            return Err(SqlError::new(states::INVALID_PARAMETER_VALUE, "a bad text"));
+        }
+        Ok(vec![1.0])
+    }
+
+    fn rerank(&mut self, _: &str, _: &str, _: &str) -> SqlResult<f64> {
+        Ok(0.5)
+    }
+}
+
+#[test]
+fn a_text_is_paid_once_it_has_its_vector() {
+    let mut kit = kit();
+    let noted = Rc::new(RefCell::new(Noted(Vec::new())));
+    kit.session.slot::<SessionModels>().0 = Some(noted.clone());
+    call(&mut kit, "tesela_embed", &[text("m"), text("good"), Some(false.into())]).unwrap();
+    call(&mut kit, "tesela_embed", &[text("m"), text("bad"), Some(false.into())]).unwrap_err();
+    assert_eq!(noted.borrow().0, ["turn", "embed", "paid", "turn", "embed"]);
+}
+
 #[test]
 fn the_models_are_functions_too() {
     let mut kit = kit();

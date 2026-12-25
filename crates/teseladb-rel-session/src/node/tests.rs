@@ -5,6 +5,10 @@ use teseladb_rel_core::services::Isolation;
 use teseladb_sqlwire::rel::{PROTOCOL_3_0, PROTOCOL_3_2};
 
 use super::*;
+use crate::crew::Address;
+
+/// How long a commit of who is gone can take to come.
+const WAIT: i64 = TTL + MAX_SKEW;
 
 /// What it was asked to do, and how many times it was told to look again.
 #[derive(Clone, Default)]
@@ -93,6 +97,9 @@ fn it_counts_by_role_and_by_database_and_says_what_each_one_does() {
     }
     assert_eq!(node.answer(&Ask::Count(Of::Role(Oid(10))), 0), Answer::Count(3));
     assert_eq!(node.answer(&Ask::Count(Of::Database(Oid(1))), 0), Answer::Count(2));
+    // One that works for another is no connection.
+    node.note(keys[0], |a| a.kind = Kind::Parallel);
+    assert_eq!(node.answer(&Ask::Count(Of::Database(Oid(1))), 0), Answer::Count(1));
     let Answer::Activity(all) = node.answer(&Ask::Activity(None), 0) else { panic!("activity") };
     assert_eq!(all.len(), 3);
     let Answer::Activity(one) = node.answer(&Ask::Activity(Some(keys[2])), 0) else {
@@ -105,13 +112,74 @@ fn it_counts_by_role_and_by_database_and_says_what_each_one_does() {
 fn what_it_was_told_of_the_databases_only_grows() {
     let mut node: Sessions<Told> = Sessions::new(1, 0);
     assert!(node.is_empty());
-    assert_eq!((node.changes(Oid(5)), node.notified(Oid(5))), (0, 0));
-    node.answer(&Ask::Changing(Oid(5)), 0);
-    node.answer(&Ask::Changing(Oid(5)), 0);
-    assert_eq!((node.changes(Oid(5)), node.changes(Oid(6))), (2, 0));
+    assert_eq!((node.changes(Oid(5)), node.notified(Oid(5))), (Notices::default(), 0));
+    node.answer(&Ask::Changing(Oid(5), 8), 0);
+    node.answer(&Ask::Changing(Oid(5), 7), 0);
+    assert_eq!(node.changes(Oid(5)), Notices { count: 2, version: 8, since: Some(0) });
+    assert_eq!(node.changes(Oid(6)), Notices::default());
     node.answer(&Ask::Notified(Oid(5), 8), 0);
     node.answer(&Ask::Notified(Oid(5), 4), 0);
     assert_eq!(node.notified(Oid(5)), 8);
+}
+
+#[test]
+fn a_node_that_starts_asks_the_others_which_changes_it_missed() {
+    const FIRST: Oid = Oid(5);
+    let nodes = || {
+        let (mut old, mut new) = (Sessions::<Told>::new(1, 0), Sessions::<Told>::new(2, 0));
+        new.misses();
+        old.answer(&Ask::Changing(FIRST, 8), 0);
+        (old, new)
+    };
+    let (mut old, mut new) = nodes();
+    assert_eq!(new.changes(FIRST).since, None);
+    assert_eq!(new.answer(&Ask::Told(2), 0), Answer::Told(false, Vec::new()));
+    // One that hears of all of them tells it.
+    let all = vec![old.answer(&Ask::Told(2), 0)];
+    assert_eq!(new.learn(all.clone(), None, 40), [(FIRST, 8)]);
+    assert_eq!(new.changes(FIRST), Notices { count: 1, version: 8, since: Some(40) });
+    // Its link is cut and comes back, with nothing new. That another one has just gone does not matter.
+    new.misses();
+    assert_eq!(new.learn(all, Some(80), 90), []);
+    assert_eq!(new.changes(FIRST), Notices { count: 1, version: 8, since: Some(90) });
+
+    // The others start too: it takes what they know, and waits.
+    let (mut old, mut new) = nodes();
+    old.misses();
+    for now in [40, 39 + WAIT] {
+        new.learn(vec![old.answer(&Ask::Told(2), 0)], None, now);
+        assert!(!new.hears());
+        assert_eq!(new.changes(FIRST).version, 8);
+    }
+    new.learn(vec![old.answer(&Ask::Told(2), 0)], None, 40 + WAIT);
+    assert!(new.hears());
+    // It has to wait again the next time.
+    new.misses();
+    new.learn(vec![old.answer(&Ask::Told(2), 0)], None, 50 + WAIT);
+    assert!(!new.hears());
+}
+
+#[test]
+fn a_node_whose_others_are_gone_waits_only_for_what_they_can_have_left() {
+    let start = || {
+        let mut node = Sessions::<Told>::new(1, 0);
+        node.misses();
+        node
+    };
+    // There are no others, or none that was ever there: it hears of every change at once.
+    let mut alone = start();
+    assert_eq!(alone.learn(vec![], None, 40), []);
+    assert_eq!(alone.changes(Oid(5)), Notices { count: 0, version: 0, since: Some(40) });
+    // They are gone for long.
+    let mut node = start();
+    node.learn(vec![], Some(40), 40 + WAIT);
+    assert!(node.hears());
+    // The last one has just gone: the wait counts from then, and not from when the node asks.
+    let mut node = start();
+    node.learn(vec![], Some(40), 39 + WAIT);
+    assert!(!node.hears());
+    node.learn(vec![], Some(40), 40 + WAIT);
+    assert!(node.hears());
 }
 
 #[test]
@@ -134,12 +202,14 @@ fn it_knows_who_listens_from_further_back() {
 #[test]
 fn the_messages_go_and_come_as_they_were() {
     let key = CancelKey { backend: BackendId(77), secret: vec![1, 2, 3, 4] };
+    let leader = Address { node: 3, number: 4 };
+    let terms = Terms { leader, backend: -2, database: Oid(5), user: Oid(10), most: 8 };
     let asks = [
         Ask::Cancel(key),
         Ask::Stop(-3, Stop::Terminate),
         Ask::Running(mark(4)),
         Ask::Exported("00000003-0000001B-1".to_owned()),
-        Ask::Changing(Oid(5)),
+        Ask::Changing(Oid(5), 9),
         Ask::Watch(vec![Blocker::Xid(4), Blocker::Session(8)]),
         Ask::Over(vec![Blocker::Session(8)]),
         Ask::Notified(Oid(5), 6),
@@ -163,6 +233,9 @@ fn the_messages_go_and_come_as_they_were() {
         Ask::Clock,
         Ask::LastCommit,
         Ask::Subscriptions(Oid(16_400)),
+        Ask::Hire(terms, 3),
+        Ask::Boxes { from: (2, 1), at: (9, 1), bytes: vec![7; 200] },
+        Ask::Told(3),
     ];
     for ask in asks {
         let bytes = ask.encode();
@@ -179,6 +252,8 @@ fn the_messages_go_and_come_as_they_were() {
         encryption: Some(Encryption { bits: 256, ..Encryption::default() }),
         started: -1,
         kind: Kind::Sender,
+        leader: -3,
+        reads_from: Some(mark(5)),
         sending: Some(Sending {
             stage: Stage::Streaming,
             sent: 9,
@@ -202,10 +277,18 @@ fn the_messages_go_and_come_as_they_were() {
     let near = Activity { address: Some("127.0.0.1:1".parse().unwrap()), ..Activity::default() };
     let on = vec![(Blocker::Xid(4), false), (Blocker::Session(8), true)];
     let object = Object::Virtual { xid: (-1, 6) };
-    let wait = Some(Wait { object, mode: 5, on, since_ms: 11, dying: true });
+    let wait =
+        Some(Wait { object, mode: 5, on, since_ms: 11, dying: true, older: Some((Oid(5), 9)) });
     let virtual_xid = (4, 2);
-    let waits =
-        SessionView { session: 7, pid: 4, xid: None, virtual_xid, in_transaction: true, wait };
+    let waits = SessionView {
+        session: 7,
+        pid: 4,
+        xid: None,
+        virtual_xid,
+        in_transaction: true,
+        wait,
+        schema: vec![(Oid(5), 1 << 40)],
+    };
     let still = waits.clone();
     let report = XidReport { running: vec![4, 5], free: vec![7..9, 20..30], completed: 6 };
     let answers = [
@@ -216,18 +299,21 @@ fn the_messages_go_and_come_as_they_were() {
         Answer::Count(-1),
         Answer::Listening(None),
         Answer::Listening(Some((7, 3))),
+        Answer::Told(true, vec![(Oid(5), 8), (Oid(0), 1 << 40)]),
+        Answer::Told(false, Vec::new()),
         Answer::Activity(vec![busy, near, Activity::default()]),
         Answer::Blocked(vec![Blocked { owner: HOLDER, soft: true }]),
         Answer::Locks(vec![(TABLE, OWNER, 1), (Object::Transaction { xid: 4 }, HOLDER, 7)]),
         Answer::Strong(vec![NodeAsk::Note { owner: HOLDER, object: TABLE, mode: 8 }]),
         Answer::Waits(vec![waits, SessionView { wait: None, xid: Some(3), ..still }]),
+        Answer::Boxes(vec![4, 5]),
     ];
     for answer in answers {
         let bytes = answer.encode();
         assert_eq!(Answer::decode(&bytes), Ok(answer));
         assert!((0..bytes.len()).all(|n| Answer::decode(&bytes[..n]).is_err()));
     }
-    let names = [Kind::Client, Kind::Sender, Kind::Applier].map(Kind::name);
+    let names = [Kind::Client, Kind::Sender, Kind::Applier, Kind::Parallel].map(Kind::name);
     assert_eq!(names[0], "client backend");
     assert!(names[1] != names[2]);
 }
@@ -241,7 +327,7 @@ impl Peers for Nodes {
     fn tell(&self, ask: &Ask) {
         self.ask(ask).expect("the nodes");
     }
-    fn changes(&self, database: Oid) -> u64 {
+    fn changes(&self, database: Oid) -> Notices {
         self.0.borrow()[0].changes(database)
     }
     fn notified(&self, database: Oid) -> u64 {
@@ -252,6 +338,9 @@ impl Peers for Nodes {
     }
     fn note(&self, backend: i32, change: &mut dyn FnMut(&mut Activity)) {
         self.0.borrow_mut()[0].note(backend, change);
+    }
+    fn round(&self) -> u64 {
+        self.0.borrow()[0].round()
     }
 }
 
@@ -299,7 +388,7 @@ fn a_session_that_goes_leaves_its_locks_and_its_number_is_not_given_again() {
     assert_eq!(node.answer(&Ask::Strong, 0), Answer::Strong(vec![note]));
 
     let on = vec![(Blocker::Session(one.1), false)];
-    let wait = Wait { object: TABLE, mode: 1, on, since_ms: 5, dying: false };
+    let wait = Wait { object: TABLE, mode: 1, on, since_ms: 5, dying: false, older: None };
     node.waiting(two.0, Some(wait.clone()), 0);
     node.note(two.0, |a| (a.transaction, a.transactions, a.xid) = (4, 3, 9));
     let Answer::Waits(views) = node.answer(&Ask::Waits, 0) else { panic!("waits") };
@@ -351,7 +440,7 @@ fn who_waits_looks_again_when_the_other_ends() {
     let xid = node.xids.assign().unwrap();
     let wait = |on| {
         let on = vec![(on, false)];
-        Some(Wait { object: TABLE, mode: 1, on, since_ms: 5, dying: false })
+        Some(Wait { object: TABLE, mode: 1, on, since_ms: 5, dying: false, older: None })
     };
     let times = || told.1.replace(0);
 
@@ -400,7 +489,7 @@ fn who_waits_in_another_node_is_told_too() {
     let far = [Blocker::Session(session), Blocker::Xid(xid)];
     let near = Blocker::Session(other.number(two).unwrap());
     let on = far.iter().chain([&near]).map(|b| (*b, false)).collect();
-    let wait = Wait { object: TABLE, mode: 1, on, since_ms: 5, dying: false };
+    let wait = Wait { object: TABLE, mode: 1, on, since_ms: 5, dying: false, older: None };
     assert_eq!(other.elsewhere(&wait), far);
     other.waiting(two, Some(wait), 0);
     // Those that are not of the node, or do nothing, are not watched.

@@ -6,10 +6,11 @@ use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use teseladb::engine::core::condition_variable::ConditionVariable;
 use teseladb::engine::core::coroutine::make_coroutine;
+use teseladb::engine::core::future::{Future, make_ready_future};
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
 use teseladb::engine::core::sleep::sleep_steady;
 use teseladb::engine::core::smp::Smp;
@@ -18,37 +19,44 @@ use teseladb_io::engine::wait;
 use teseladb_rel_catalog::bootstrap::initial;
 use teseladb_rel_core::{Oid, Session, SqlResult};
 use teseladb_rel_session::background;
-use teseladb_rel_session::logical::apply::launcher::Launcher;
+use teseladb_rel_session::logical::apply::{self, launcher::Launcher};
 use teseladb_rel_session::logical::workers::{Applying, Job};
 use teseladb_rel_session::node::shared::Kept;
-use teseladb_rel_session::node::{Answer, Ask, Kind, Peers, Statements, shared};
+use teseladb_rel_session::node::{Activity, Answer, Ask, Kind, Peers, Statements, shared};
 use teseladb_rel_session::stat::statements_are_kept;
 use teseladb_rel_session::wiring::{Core, Place};
 use teseladb_rel_store::index::derived::Derived;
 use teseladb_rel_txn::port::Cluster;
 use teseladb_rel_txn::prepared;
+use teseladb_rel_txn::size::Sizes;
 use teseladb_sqlwire::rel::cancel::CancelKey;
 use teseladb_types::NodeId;
 
 use super::cluster::NodeCluster;
 use super::conn::Conn;
+use super::crew;
 use super::outside::{self, CorePort};
 use super::peers::{NodePeers, Outboxes};
 use super::ranges::Ranges;
 use super::requests::Cursors;
+use super::zones::Watch;
 use super::{Handle, RelNode, now, random};
 use crate::catalog_ops::{CatalogAnswer, CatalogReq};
 use crate::log::{Level, defer_failure};
 use crate::logic::NodeMsg;
+use crate::server_files::SERVER_FILES;
+use crate::server_programs::SERVER_PROGRAMS;
 use crate::spill::ShardSpillDisk;
-use crate::sql::server_files::SERVER_FILES;
-use crate::sql::server_programs::SERVER_PROGRAMS;
-use crate::sql::temp_files::NodeDisk;
+use crate::temp_files::NodeDisk;
 
 /// How long core 0 has to give the settings of Group 0.
 const SETTINGS_WAIT: Duration = Duration::from_secs(5);
 /// How often a shard does what it has to do from time to time.
 const TICK: Duration = Duration::from_secs(1);
+/// The most that the leases of a node that stops wait for the sessions that end.
+const ENDING: Duration = Duration::from_secs(2);
+/// How often they look.
+const LOOK: Duration = Duration::from_millis(5);
 /// How long a node is there for the others since it last said so, in microseconds.
 const PRESENCE: i64 = 10_000_000;
 /// Every how many ticks the ends of the transactions nobody reads below are forgotten.
@@ -66,11 +74,40 @@ const WORKERS: u64 = 1 << 63;
 
 thread_local! {
     static HERE: RefCell<Option<Rc<Side>>> = const { RefCell::new(None) };
+    /// The layer that the node stops, until its last work is done.
+    static LAST: RefCell<Option<Rc<Side>>> = const { RefCell::new(None) };
 }
 
 /// The layer of this shard, if it has one.
 pub(super) fn here() -> Option<Rc<Side>> {
     HERE.with_borrow(Clone::clone)
+}
+
+/// Keeps the layer of this shard for what [`leave_schemas`] does once the port stopped.
+pub(super) fn will_leave() {
+    LAST.set(here());
+}
+
+/// Gives back the leases of the schemas of this shard, so that no change of a schema waits until they run out. What is still
+/// in use then, or cannot be given back, lasts until it does.
+pub(super) fn leave_schemas() -> Future<()> {
+    let Some(side) = LAST.take() else { return make_ready_future(()) };
+    make_coroutine(async move {
+        let until = Instant::now() + ENDING;
+        // The sessions of the HTTP port end by themselves.
+        while (side.ticking.get() || !side.conns().is_empty()) && Instant::now() < until {
+            sleep_steady(LOOK).await?;
+        }
+        if side.core.borrow().is_none() {
+            return Ok(());
+        }
+        let leave =
+            move || side.session().and_then(|(core, mut s)| core.leases().leave_all(&mut s));
+        if let Err(e) = crate::engine_jobs::run(leave).await? {
+            defer_failure(Level::Warn, "The leases of the schemas were not given back", &e);
+        }
+        Ok(())
+    })
 }
 
 /// The layer of a shard.
@@ -79,19 +116,27 @@ pub(super) struct Side {
     pub(super) shard: u32,
     pub(super) ranges: Ranges,
     pub(super) outboxes: Outboxes,
+    /// What goes to the boxes of the other nodes.
+    pub(super) roads: crew::Roads,
     /// The rows of the indexes of a search, which its sessions share.
     pub(super) derived: Rc<Derived>,
+    /// The sizes of the tables that its sessions share for their plans.
+    pub(super) sizes: Rc<Sizes>,
     core: RefCell<Option<Rc<Core>>>,
     conns: RefCell<BTreeMap<u64, Weak<Conn>>>,
     /// The messages that run now, and what tells that one ended.
     pub(super) running: Cell<usize>,
     pub(super) places: Pin<Rc<ConditionVariable>>,
     stopped: Cell<bool>,
+    /// Whether its work from time to time runs now.
+    ticking: Cell<bool>,
     /// Whether the statistics are being worked out, and when they have to be again, in microseconds.
     analyzing: Cell<bool>,
     analyze_at: Cell<i64>,
     /// Who starts the workers of the subscriptions, while it does not.
     launcher: RefCell<Option<Launcher>>,
+    /// What keeps the zones of the tables on their keys.
+    pub(super) zones: Watch,
     /// The number of the next connection.
     next: Cell<u64>,
     /// The statements of the HTTP port that have rows left.
@@ -104,17 +149,21 @@ impl Side {
         let side = Rc::new(Side {
             shard: wait::this_shard().unwrap_or_default(),
             derived: Rc::default(),
+            sizes: Rc::default(),
             ranges: Ranges::new(node.handle.clone()),
             node,
             outboxes: Outboxes::default(),
+            roads: crew::Roads::default(),
             core: RefCell::default(),
             conns: RefCell::default(),
             running: Cell::new(0),
             places: Rc::pin(ConditionVariable::new()),
             stopped: Cell::new(false),
+            ticking: Cell::new(false),
             analyzing: Cell::new(false),
             analyze_at: Cell::new(now() + background::NAP * 1_000_000),
             launcher: RefCell::new(Some(Launcher::default())),
+            zones: Watch::default(),
             next: Cell::new(1),
             cursors: Cursors::default(),
         });
@@ -125,9 +174,11 @@ impl Side {
             while !own.stopped.get() {
                 let side = own.clone();
                 ticks = ticks.wrapping_add(1);
+                own.ticking.set(true);
                 if let Err(e) = crate::engine_jobs::run(move || side.tick(ticks)).await {
                     defer_failure(Level::Error, "The work of the relational layer failed", &e);
                 }
+                own.ticking.set(false);
                 sleep_steady(TICK).await?;
             }
             HERE.set(None);
@@ -141,6 +192,11 @@ impl Side {
         self.node.stopping.store(true, Ordering::Release);
         self.stopped.set(true);
         self.ranges.leave();
+        self.end_all();
+    }
+
+    /// Ends every session of the shard, which tells its client.
+    fn end_all(&self) {
         self.conns().iter().for_each(|c| c.end_soon());
         self.cursors.end(true);
     }
@@ -208,7 +264,7 @@ impl Side {
     /// Puts a connection among those of the node and gives its key.
     pub(super) fn enter(&self, conn: &Rc<Conn>, protocol: u32) -> CancelKey {
         self.conns.borrow_mut().insert(conn.id, Rc::downgrade(conn));
-        let handle = Handle { shard: self.shard, conn: conn.id };
+        let handle = Handle::new(self.shard, conn.id);
         let key = self.node.sessions().enter(protocol, random(), handle);
         conn.set_backend(key.backend.0);
         key
@@ -221,30 +277,47 @@ impl Side {
         }
         let nth = self.node.workers.fetch_add(1, Ordering::Relaxed);
         let shard = (nth % u64::from(Smp::count())) as u32;
-        // No connection of a client has a number so high.
-        let handle = Handle { shard, conn: WORKERS | nth };
-        let mut sessions = self.node.sessions();
-        let backend = sessions.enter(PROTOCOL, random(), handle).backend.0;
-        sessions.note(backend, |a| {
+        let note = |a: &mut Activity| {
             (a.kind, a.database, a.user) = (Kind::Applier, job.database, job.owner);
             let (subscription, work) = (job.subscription, job.work);
             a.applying = Some(Applying { subscription, work, ..Applying::default() });
-        });
-        drop(sessions);
+        };
         let job = job.clone();
+        self.start_session(shard, note, move |s, _| apply::run(s, &job), || ());
+        true
+    }
+
+    /// Starts a session without a client in a shard, which says at once that it is there, and gives its number. `ended` runs
+    /// when it is gone, whether it did its work or not.
+    pub(super) fn start_session(
+        &self,
+        shard: u32,
+        note: impl FnOnce(&mut Activity),
+        work: impl FnOnce(&mut Session, &Rc<Conn>) + Send + 'static,
+        ended: impl FnOnce() + Send + 'static,
+    ) -> i32 {
+        let nth = self.node.sessions_started.fetch_add(1, Ordering::Relaxed);
+        // No connection of a client has a number so high.
+        let number = WORKERS | nth;
+        let handle = Handle::new(shard, number);
+        let mut sessions = self.node.sessions();
+        let backend = sessions.enter(PROTOCOL, random(), handle).backend.0;
+        sessions.note(backend, note);
+        drop(sessions);
         let run = move || {
-            let Some(side) = here() else { return };
-            let conn = Conn::worker(&side, handle.conn, backend);
+            let Some(side) = here() else { return ended() };
+            let conn = Conn::worker(&side, number, backend);
             side.conns.borrow_mut().insert(conn.id, Rc::downgrade(&conn));
             run_in_background(make_coroutine(async move {
-                if let Err(e) = conn.work(job).await {
-                    defer_failure(Level::Error, "A worker of a subscription failed", &e);
+                if let Err(e) = conn.work(work).await {
+                    defer_failure(Level::Error, "A session without a client failed", &e);
                 }
+                ended();
                 Ok(())
             }));
         };
         wait::post(shard, Box::new(run));
-        true
+        backend
     }
 
     /// Starts the workers of the subscriptions, in the first of the nodes that are there, when there is something to look
@@ -304,14 +377,15 @@ impl Side {
     }
 
     /// The schema of a database is about to change.
-    pub(super) fn schema_changes(self: Rc<Self>, database: Oid) {
+    pub(super) fn schema_changes(self: Rc<Self>, database: Oid, version: u64) {
         // Without services it has no lease.
         if self.core.borrow().is_none() {
             return;
         }
         crate::engine_jobs::spawn(move || {
-            let told =
-                self.session().and_then(|(core, mut s)| core.leases().told(&mut s, database));
+            let told = self
+                .session()
+                .and_then(|(core, mut s)| core.leases().told(&mut s, database, version));
             if let Err(e) = told {
                 defer_failure(Level::Warn, "The leases of a schema were not given back", &e);
             }
@@ -334,6 +408,12 @@ impl Side {
     }
 
     fn tick(self: &Rc<Self>, ticks: u32) {
+        if self.node.presence.closed() {
+            // A drained node does not come back: it says no more that it is there, so that another does the work of the first,
+            // and ends its sessions, whose clients would stay with a node that is about to go.
+            self.end_all();
+            return;
+        }
         self.conns().iter().for_each(|c| c.beat());
         self.cursors.end(false);
         if self.shard == 0
@@ -353,17 +433,26 @@ impl Side {
     /// What one shard does for the whole node.
     fn tick_node(self: &Rc<Self>, ticks: u32) -> SqlResult<()> {
         let ready = self.node.ready.load(Ordering::Acquire);
-        if !ready && !self.may_begin() {
-            return Ok(());
+        if !ready {
+            let begins = self.may_begin();
+            self.node.begins.store(begins, Ordering::Release);
+            if !begins {
+                return Ok(());
+            }
         }
         self.appear()?;
         if !ready {
-            self.make_ready()?;
+            if !self.make_ready()? {
+                return Ok(());
+            }
             // The catalogs of a new cluster have no statistics, and until they do their queries are planned blindly.
             self.analyze_at.set(now());
         }
         if !self.node.knows_locks() {
             self.learn_locks()?;
+        }
+        if !self.node.sessions().hears() {
+            super::peers::learn_changes(self)?;
         }
         if self.node.sessions().xids.wants_block() {
             self.reserve_numbers()?;
@@ -374,8 +463,10 @@ impl Side {
         if ticks.is_multiple_of(KEEP) {
             self.keep_counted()?;
         }
+        crew::look_after(self);
         self.analyze_if_due();
         self.launch_if_due();
+        self.zones.look_if_due(self);
         Ok(())
     }
 
@@ -423,20 +514,33 @@ impl Side {
         if until > now + PRESENCE / 2 {
             return Ok(());
         }
-        if until <= now {
-            // Others may have locked without it meanwhile.
+        let next = now + PRESENCE;
+        shared::appear(&self.cluster(), &self.node.root, self.node.handle.node.0, Some(next))?;
+        // Looked at once the others see it: it can take long to write.
+        if until <= super::now() {
+            // Others may have locked, or changed a schema, without it meanwhile.
             self.node.knows.store(false, Ordering::Release);
+            self.node.sessions().misses();
         }
-        let until = now + PRESENCE;
-        shared::appear(&self.cluster(), &self.node.root, self.node.handle.node.0, Some(until))?;
-        self.node.there_until.store(until, Ordering::Release);
+        self.node.there_until.store(next, Ordering::Release);
         Ok(())
     }
 
-    /// Makes the cluster if nobody did, and reads its settings.
-    fn make_ready(self: &Rc<Self>) -> SqlResult<()> {
+    /// Makes the cluster if nobody did, and reads its settings. `false` while another node has to make it.
+    fn make_ready(self: &Rc<Self>) -> SqlResult<bool> {
+        let made = {
+            let (core, mut s) = self.session()?;
+            core.is_made(&mut s)?
+        };
+        let leaves = !made && self.node.access.leaves_the_first_rows(self.node.handle.node);
+        self.node.leaves.store(leaves, Ordering::Release);
+        if leaves {
+            return Ok(false);
+        }
         let mut initial = initial()?;
-        self.node.access.set_first_password(&mut initial)?;
+        if !made {
+            self.node.access.set_first_password(&mut initial)?;
+        }
         // The C library reads UTC in a system that names no zone.
         let own = crate::local_zone::local_zone().map_or("UTC", |zone| zone.name());
         let zone = shared::zone(&self.cluster(), &self.node.root, own)?;
@@ -466,7 +570,7 @@ impl Side {
         };
         self.node.sessions().statements = statements;
         self.node.ready.store(true, Ordering::Release);
-        Ok(())
+        Ok(true)
     }
 
     /// Keeps what the node counted, for when it starts again.

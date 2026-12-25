@@ -13,6 +13,22 @@ fn key(kit: &mut Kit, column: &KeyColumn, value: Option<&Datum>) -> Vec<u8> {
     out
 }
 
+/// What a key gives back is equal to its value: it has the same key. Only of the values made of others is there nothing.
+fn told(kit: &mut Kit, column: &KeyColumn, values: &[Datum]) {
+    for value in values {
+        let written = key(kit, column, Some(value));
+        let bytes = [&written[..], &[7, 7]].concat();
+        let mut rest = bytes.as_slice();
+        match column.equal(&mut rest) {
+            Ok(found) => {
+                assert_eq!(key(kit, column, found.as_ref()), written, "{value:?}");
+                assert_eq!(rest, [7, 7]);
+            }
+            Err(_) => assert!(matches!(column.codec, Codec::Array(..) | Codec::Range(..))),
+        }
+    }
+}
+
 /// The values, in order, have keys in order, also turned, and come back when the column says so.
 fn sorted(kit: &mut Kit, oid: Oid, values: &[Datum]) {
     for option in 0..4 {
@@ -27,6 +43,8 @@ fn sorted(kit: &mut Kit, oid: Oid, values: &[Datum]) {
         }
         let null = key(kit, &column, None);
         assert_eq!(null < keys[0], option & 2 != 0);
+        assert_eq!(column.equal(&mut null.as_slice()).unwrap(), None);
+        told(kit, &column, values);
         if !column.reversible() {
             continue;
         }
@@ -83,6 +101,9 @@ fn the_numbers_sort() {
     let column = column(&mut kit, t::NUMERICOID, 0);
     let (one, scaled) = (numeric(0x8000, None, &[1]), numeric(0x8100, None, &[1]));
     assert_eq!(key(&mut kit, &column, Some(&one)), key(&mut kit, &column, Some(&scaled)));
+    let written = key(&mut kit, &column, Some(&scaled));
+    assert_eq!(column.equal(&mut written.as_slice()).unwrap(), Some(one));
+    assert!(column.equal(&mut &written[..3]).is_err(), "cut short");
 }
 
 #[test]
@@ -96,6 +117,7 @@ fn the_texts_and_the_bytes_sort() {
     let column = column(&mut kit, t::BPCHAROID, 0);
     let keys = ["ab", "ab  "].map(|v| key(&mut kit, &column, Some(&v.into())));
     assert_eq!(keys[0], keys[1]);
+    assert_eq!(column.equal(&mut keys[1].as_slice()).unwrap(), Some("ab".into()));
     sorted(&mut kit, t::UUIDOID, &[Datum::bytes([0; 16]), Datum::bytes([9; 16])]);
     let short = Datum::bytes([1; 3]);
     let uuid = super::Codec::Raw(16);
@@ -139,6 +161,9 @@ fn the_times_the_addresses_and_the_bits_sort() {
     let column = column(&mut kit, t::INTERVALOID, 0);
     let month = key(&mut kit, &column, Some(&interval(0, 0, 1)));
     assert_eq!(month, key(&mut kit, &column, Some(&interval(day, 29, 0))));
+    let long = interval(5, i32::MAX, i32::MAX);
+    told(&mut kit, &column, &[long, interval(-5, i32::MIN, i32::MIN)]);
+    told(&mut kit, &column, &[interval(i64::MIN, i32::MIN, i32::MIN), interval(i64::MAX, 7, 0)]);
 
     let timetz = |time: i64, zone: i32| packed(&[&time.to_le_bytes(), &zone.to_le_bytes()]);
     let hour = 3_600_000_000;

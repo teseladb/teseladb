@@ -77,7 +77,7 @@ impl Visitor for Tables {
 /// The tables that inherit from another one, its partitions among them.
 fn children(s: &mut Session, parent: Oid) -> SqlResult<Vec<Oid>> {
     let key = [(pg_inherits::INHPARENT, Datum::from(parent))];
-    let rows = s.catalog().scan(s, pg_inherits::INHERITS_RELATION_ID, &key)?;
+    let rows = s.catalog().known(s, pg_inherits::INHERITS_RELATION_ID, &key)?;
     rows.iter().map(|row| row.oid(pg_inherits::INHRELID)).collect()
 }
 
@@ -97,7 +97,7 @@ pub fn of_statement(s: &mut Session, query: &Query) -> SqlResult<Network> {
             left.extend(more.into_iter().filter(|child| tables.0.insert(*child)));
         }
         if matches!(rel.kind, pg_class::RELKIND_RELATION | pg_class::RELKIND_MATVIEW) {
-            nodes.extend(s.store().placement(s, &rel)?.leaders);
+            nodes.extend(s.store().about(s, &rel)?.leaders);
         }
     }
     let nodes = nodes.len().max(1) as f64;

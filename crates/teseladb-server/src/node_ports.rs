@@ -26,33 +26,12 @@ pub const ADMIN: &str = "administration port";
 /// The HTTP port of the REST API (019).
 pub const HTTP: &str = "HTTP port";
 
-/// The port of the BI tools (025 FR-070).
-pub const SQL: &str = crate::sql::listener::PORT_NAME;
-
-/// The running port of the BI tools.
-#[derive(Debug)]
-pub struct SqlListener(crate::sql::listener::SqlPort);
-
-impl SqlListener {
-    /// The addresses it listens on.
-    #[must_use]
-    pub fn addrs(&self) -> &[SocketAddr] {
-        self.0.addrs()
-    }
-
-    /// Stops it and waits for its connections.
-    pub fn stop(self) {
-        let port = self.0;
-        stopped(SQL, crate::shard_client::block_on(move || port.stop()));
-    }
-}
-
-/// How long a stop of a port of the SQL waits for the statements still running.
+/// How long the stop of a port waits for what still runs.
 const STOP_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Ends the stop of port `name`, whose closing gave `closed`: waits up to [`STOP_DRAIN`] for the statements still
-/// running. The node stops either way; a port that did not close cleanly, or statements still running past the wait,
-/// are logged instead of passing unseen.
+/// Ends the stop of port `name`, whose closing gave `closed`: waits up to [`STOP_DRAIN`] for what still runs
+/// on the engine. The node stops either way; a port that did not close cleanly, or work still running past the wait, are
+/// logged instead of passing unseen.
 fn stopped(name: &str, closed: io::Result<()>) {
     if let Err(e) = closed {
         let what = format!("The {name} did not stop cleanly");
@@ -61,29 +40,15 @@ fn stopped(name: &str, closed: io::Result<()>) {
     match crate::shard_client::block_on(|| crate::engine_jobs::drain(STOP_DRAIN)) {
         Ok(true) => {}
         Ok(false) => {
-            let what = format!("Statements of the {name} still ran when it stopped");
+            let what = format!("Work still ran when the {name} stopped");
             let waited = format!("{} s", STOP_DRAIN.as_secs());
             crate::log::defer_failure(crate::log::Level::Warn, &what, &waited);
         }
         Err(e) => {
-            let what = format!("The {name} could not wait for its statements");
+            let what = format!("The {name} could not wait for what ran");
             crate::log::defer_failure(crate::log::Level::Warn, &what, &e);
         }
     }
-}
-
-/// Starts the port of the BI tools of `cfg` with `service` (025 FR-070).
-///
-/// # Errors
-///
-/// When an address does not listen, or outside Linux.
-pub fn start_sql(
-    cfg: crate::sql::listener::SqlPortConfig,
-    service: Arc<crate::sql::listener::SqlService>,
-) -> io::Result<SqlListener> {
-    let port =
-        crate::shard_client::block_on(move || crate::sql::listener::SqlPort::start(cfg, service))?;
-    Ok(SqlListener(port))
 }
 
 /// The running port of the SQL sessions (036 FR-012).
@@ -101,6 +66,12 @@ impl RelListener {
     #[must_use]
     pub fn woken(&self) -> u64 {
         self.1.woken()
+    }
+
+    /// What the node waits for before it takes sessions; `None` once it takes them.
+    #[must_use]
+    pub fn waits_for(&self) -> Option<&'static str> {
+        self.1.waits_for()
     }
 
     /// Stops it, once its sessions undid what they left in course.
@@ -126,44 +97,6 @@ pub fn start_rel(
     let port = crate::shard_client::block_on(move || crate::rel::RelPort::start(&cfg, its))?;
     crate::rel::RelNode::answer_others(others);
     Ok(RelListener(port, node))
-}
-
-/// The running port of Flight SQL (025 FR-076).
-#[derive(Debug)]
-pub struct FlightListener(crate::sql::flight::FlightPort);
-
-impl FlightListener {
-    /// The addresses it listens on.
-    #[must_use]
-    pub fn addrs(&self) -> &[SocketAddr] {
-        self.0.addrs()
-    }
-
-    /// Stops it and waits for its calls.
-    pub fn stop(self) {
-        let port = self.0;
-        stopped(crate::sql::flight::PORT_NAME, crate::shard_client::block_on(move || port.stop()));
-    }
-}
-
-/// Starts the port of Flight SQL of `cfg` with `node` (025 FR-076); its TLS is rotated with the node's certificates,
-/// `certs`, as the HTTP port's.
-///
-/// # Errors
-///
-/// When an address does not listen, or outside Linux.
-pub fn start_flight(
-    cfg: crate::sql::flight::FlightPortConfig,
-    node: Arc<crate::sql::flight::FlightNode>,
-    certs: Option<&crate::certs::Certificates>,
-) -> io::Result<FlightListener> {
-    let port_tls = cfg.tls.clone();
-    let port =
-        crate::shard_client::block_on(move || crate::sql::flight::FlightPort::start(cfg, node))?;
-    if let (Some(certs), Some(p)) = (certs, port_tls) {
-        certs.add_shard_port(port.tls().clone(), p);
-    }
-    Ok(FlightListener(port))
 }
 
 /// The error of `port` that could not be opened at `addr`: it keeps the kind of `e` and names
@@ -213,11 +146,11 @@ mod on_linux {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use crate::cluster_parameters::http::HttpOptions;
     use teseladb::engine::core::future::{Future, make_ready_future};
     use teseladb::engine::core::reactor::internal_misc::run_in_background;
     use teseladb_http::http1::Request;
     use teseladb_http::metrics::HttpMetrics;
-    use teseladb_wire::commands::http_parameters::{HttpOptions, http_options};
 
     use crate::admin_http::shard as admin;
     use crate::admin_http::{AdminTls, Caller as AdminCaller, Handler, HttpRequest};
@@ -227,8 +160,6 @@ mod on_linux {
     use crate::http_service::NodeHttp;
     use crate::shard_client::block_on;
 
-    /// How long a stop waits for the calls of the ports still running.
-    const DRAIN: Duration = Duration::from_secs(10);
     /// How long a shard keeps the options it read.
     const OPTIONS_TTL: Duration = Duration::from_secs(1);
 
@@ -267,8 +198,7 @@ mod on_linux {
         /// Stops it and waits for its calls.
         pub fn stop(self) {
             let port = self.0;
-            let _ = block_on(move || port.stop());
-            let _ = block_on(|| engine_jobs::drain(DRAIN));
+            super::stopped(super::ADMIN, block_on(move || port.stop()));
         }
     }
 
@@ -303,8 +233,7 @@ mod on_linux {
         /// Stops it and waits for its calls.
         pub fn stop(self) {
             let port = self.0;
-            let _ = block_on(move || port.stop());
-            let _ = block_on(|| engine_jobs::drain(DRAIN));
+            super::stopped(super::HTTP, block_on(move || port.stop()));
         }
     }
 
@@ -321,7 +250,7 @@ mod on_linux {
         fn new(service: Arc<NodeHttp>) -> Bridged {
             Bridged {
                 service,
-                options: Rc::new(RefCell::new((None, http_options(None)))),
+                options: Rc::new(RefCell::new((None, HttpOptions::default()))),
                 reading: Rc::new(RefCell::new(false)),
             }
         }

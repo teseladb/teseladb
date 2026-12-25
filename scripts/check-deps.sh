@@ -27,11 +27,11 @@ IO_CRATES=(teseladb-io teseladb-sys teseladb-server teseladb-engine)
 # Tools: the benchmark measures the real system, the Unicode and time zone generators read the
 # official files and write their tables, and the battery's comparator reads the runners' output files
 # (constitution, principle II); the simulator is logic except these files (artifacts, histories
-# and child processes); the upgrade check drives Docker and talks to the nodes it starts (025 FR-056);
+# and child processes);
 # the parser generator reads the grammar and writes its tables (028 FR-002);
 # the node of the battery serves a socket (032 T015);
 # the embedding list's generator reads the pinned originals and writes the list and the default model (026 T060).
-IO_TOOLS=(teseladb-bench teseladb-unicodegen teseladb-tzgen teseladb-upgrade teseladb-embedgen
+IO_TOOLS=(teseladb-bench teseladb-unicodegen teseladb-tzgen teseladb-embedgen
   teseladb-lalrgen teseladb-rel-node)
 # A session of the relational layer has a thread of its own there, and one thread runs at a time (027 FR-013).
 SIM_IO_FILES=(tools/teseladb-sim/src/main.rs tools/teseladb-sim/src/cli.rs tools/teseladb-sim/src/sql_session.rs)
@@ -45,7 +45,7 @@ TEST_IO_FILES=(crates/teseladb-rel-testkit/src/fuzz.rs)
 HOT_CRATES=(teseladb-sys teseladb-io teseladb-devlog teseladb-multiraft teseladb-lsm teseladb-range teseladb-hlc
   teseladb-txn teseladb-index teseladb-meta teseladb-search teseladb-crypto teseladb-raft teseladb-raftlog
   teseladb-sqlparse teseladb-sqlplan teseladb-columns teseladb-sqlfn teseladb-sqlexec teseladb-parquet
-  teseladb-objstore teseladb-sql teseladb-sqlwire
+  teseladb-objstore teseladb-sqlwire
   teseladb-embed teseladb-infer teseladb-infer-ops teseladb-infer-math)
 # The crates of the embeddings and of the graph executor (026 FR-007, FR-130): logic with no I/O (none is in
 # IO_CRATES) on the hot path. Outside their tests they share nothing between threads and start no thread: a job's
@@ -59,7 +59,7 @@ REL_CRATES=(teseladb-rel-core teseladb-rel-nodes teseladb-rel-parse teseladb-rel
 # and buffers live in one shard. Outside their tests they share nothing between threads.
 # With them goes the derive of the analyser's traversal, which runs at build time (D-199).
 SQL_CRATES=(teseladb-sqlparse teseladb-sqlplan teseladb-columns teseladb-sqlfn teseladb-sqlexec teseladb-parquet
-  teseladb-objstore teseladb-sql teseladb-sqlwire teseladb-sqlparse-derive "${REL_CRATES[@]}")
+  teseladb-objstore teseladb-sqlwire teseladb-sqlparse-derive "${REL_CRATES[@]}")
 # Crates that may use unsafe code: system calls and CPU intrinsics, and the engine (023, D2), whose
 # reactor, allocator and I/O talk to the kernel and manage memory directly.
 # The columns of the native SQL are a system crate too (025 FR-010): buffers and compute kernels, under Miri in the

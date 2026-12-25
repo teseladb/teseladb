@@ -20,6 +20,7 @@ use teseladb_rel_store::table::{Table, space_of};
 use teseladb_rel_txn::client::{Client, Mark, Name};
 use teseladb_rel_txn::port::{History, before};
 
+use super::history;
 use super::log::{self, Entry};
 use super::node::{self, Shared, shared};
 use super::past::{Past, Schema};
@@ -105,6 +106,7 @@ impl Window<'_> {
         }
         let History { rows, resolved } =
             self.shared.cluster.history((&span.0, &span.1), self.from, self.to)?;
+        history::check(self.shared, (&span.0, &span.1), self.from)?;
         self.to = resolved;
         Ok(rows)
     }

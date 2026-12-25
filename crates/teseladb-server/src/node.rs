@@ -11,7 +11,6 @@
 //! server's protocol).
 
 use crate::authz_lease::AuthGate;
-use crate::clustertime_keys::{KeyDriver, KeySlot};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
@@ -22,10 +21,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use teseladb_auth::clustertime::KeySealer;
 
 use teseladb_hlc::Hlc;
 use teseladb_io::device_log::{DeviceLog, LogPort};
@@ -54,13 +52,10 @@ use teseladb_range::view::RangeViews;
 use teseladb_sys::FileLock;
 use teseladb_sys::process::Cpus;
 use teseladb_types::{GroupId, NodeId};
-use teseladb_wire::commands::{NodeSessions, Shared};
 
 use crate::admin::{NodeAdmin, answer};
 use crate::admin_http::Handler;
-use crate::backend::NodeHandle;
 use crate::catalog_ops::{CatalogAnswer, CatalogReq};
-use crate::client_listener::{ClientConfig, ClientListener, NodeClockState, NodePresence};
 use crate::clock::{ClockKeeper, start_clock};
 use crate::coresm::CoreSm;
 use crate::data::{DataCore, DataError, DataReply, DataReq, DataStatus};
@@ -68,6 +63,8 @@ use crate::enroll::{Enroller, SECRET_LEN, Token};
 use crate::hosting::Hosting;
 use crate::liveness::{DataPlace, Group0Place, NodeRoles, SharedLoads};
 use crate::logic::{Group0View, NodeLogic, NodeMsg};
+use crate::node_handle::NodeHandle;
+use crate::node_presence::NodePresence;
 use crate::pressure::NodePressure;
 use crate::ranges::SPLIT_BYTES;
 use crate::routes::SharedRoutes;
@@ -89,9 +86,6 @@ pub const DATA_FORMAT: u32 = 12;
 
 /// The last data format of the 0.x releases.
 const LAST_OF_0: u32 = 11;
-
-/// Bytes of system randomness that seed the generator of the `$clusterTime` signing keys.
-const KEY_ENTROPY: usize = 48;
 
 /// The format of a data directory written before [`DATA_FORMAT_FILE`] existed.
 const FIRST_DATA_FORMAT: u32 = 1;
@@ -258,13 +252,10 @@ pub struct NodeConfig {
     pub split_bytes: u64,
     /// Entries applied past a group's latest snapshot that trigger a new one.
     pub snapshot_entries: u64,
-    /// The clients' port (006); `None`: the node does not open it.
-    pub client: Option<ClientConfig>,
+    /// What the ports of the node share.
+    pub service: crate::service_config::ServiceConfig,
     /// The `root` user document to create while the cluster has no user (013 FR-004).
     pub root_user: Option<Vec<u8>>,
-    /// Seals the `$clusterTime` signing keys with the master key; `None` signs with zeros and
-    /// takes any signature, as the reference server without authentication (013 FR-014).
-    pub clustertime_sealer: Option<KeySealer>,
     /// TLS 1.3 between nodes with the node's certificate (013 FR-006); `None` in clear.
     pub peer_tls: Option<PeerTls>,
     /// Accepts node enrollments with the CA and the master key (013 FR-005).
@@ -280,10 +271,6 @@ pub struct NodeConfig {
     pub http_advertise: Option<String>,
     /// The port of the SQL sessions (`--sql-port`, 036 FR-012); `None`: the node does not open it.
     pub rel: Option<crate::rel::RelPortConfig>,
-    /// The port of the BI tools (`--bi-port`, 025 FR-070); `None`: the node does not open it.
-    pub sql: Option<crate::sql::listener::SqlPortConfig>,
-    /// The port of Flight SQL (`--flight-port`, 025 FR-076); `None`: the node does not open it.
-    pub flight: Option<crate::sql::flight::FlightPortConfig>,
     /// TLS on the administration port, on a node with a PKI (013 FR-017).
     pub admin_tls: Option<crate::admin_http::AdminTls>,
     /// The issuer of the clients' certificate when it names an OCSP responder: the node keeps
@@ -309,16 +296,6 @@ pub struct NodeConfig {
     /// How long an idle shard polls before it sleeps, in microseconds (`--idle-poll-us`);
     /// `None`: the node's default.
     pub idle_poll_us: Option<u32>,
-    /// The node's fold threads (012 FR-037); `None`: those `TESELADB_FOLD_THREADS` says, none
-    /// without it. With none every part of an aggregation folds on its core.
-    pub fold_threads: Option<usize>,
-    /// In how many pieces the ranges of an aggregation with a filter fold as tasks of the
-    /// reactors (012 FR-039); `None`: what `TESELADB_FOLD_PIECES` says, two for each reactor
-    /// without it. With `Some(0)` each range folds on its core.
-    pub fold_pieces: Option<usize>,
-    /// Whether the spans of an index scan's documents fold on the reactors too, on a node that
-    /// folds in pieces; `None`: what `TESELADB_FOLD_SPANS` says, on their cores without it.
-    pub fold_spans: Option<bool>,
     /// Whether each core keeps its own device log on its shard (012 FR-038); `None`: what
     /// `TESELADB_LOG_PER_CORE` says, the node's one log without it. Only on a new data
     /// directory on files.
@@ -331,9 +308,6 @@ pub struct NodeConfig {
     /// changes core hands over its whole files as hard links (004 FR-033). A disk per core,
     /// as in memory, does not share its files.
     pub shared_files: bool,
-    /// How the clients' port starts its executors and runs the TTL monitor; a test changes them.
-    #[doc(hidden)]
-    pub client_hooks: crate::client_listener::Hooks,
     /// Where the start logs its steps.
     pub startup_log: StartupLog,
     /// What the node announces of its inference (026 `data-model.md` §12), in Group 0 and with its join: what this
@@ -373,17 +347,14 @@ impl Default for NodeConfig {
             lsm: LsmConfig { freeze_at_boundary: true, ..LsmConfig::default() },
             split_bytes: SPLIT_BYTES,
             snapshot_entries: SNAPSHOT_ENTRIES,
-            client: None,
+            service: crate::service_config::ServiceConfig::default(),
             root_user: None,
-            clustertime_sealer: None,
             peer_tls: None,
             enroller: None,
             admin_listen: None,
             http: None,
             http_advertise: None,
             rel: None,
-            sql: None,
-            flight: None,
             admin_tls: None,
             ocsp_issuer: None,
             data_dir: None,
@@ -394,13 +365,9 @@ impl Default for NodeConfig {
             placement: teseladb_io::engine::Placement::Unpinned,
             files: teseladb_io::engine::DirectIo::Off,
             idle_poll_us: None,
-            fold_threads: None,
-            fold_pieces: None,
-            fold_spans: None,
             log_per_core: None,
             log_on_thread: None,
             shared_files: false,
-            client_hooks: crate::client_listener::Hooks::default(),
             startup_log: StartupLog::default(),
             inference: crate::node_versions::inference(
                 &[],
@@ -408,9 +375,7 @@ impl Default for NodeConfig {
             ),
             inference_pool: crate::inference_pool::PoolOpts::default(),
             builtin_models: Vec::new(),
-            embed_load_abandon: Duration::from_millis(
-                teseladb_wire::commands::embedding_models::ABANDON_MS,
-            ),
+            embed_load_abandon: Duration::from_millis(crate::model_catalog::ABANDON_MS),
         }
     }
 }
@@ -528,15 +493,13 @@ fn random_u64() -> u64 {
 fn answer_http_forwards(
     slot: &crate::logic::HttpForwardSlot,
     service: Arc<crate::http_service::NodeHttp>,
-    backend: crate::backend::ServerBackend,
+    core0: CoreSenders<NodeMsg>,
 ) {
-    // Locked only to post the answer to core 0, which never waits.
-    let backend = Arc::new(Mutex::new(backend));
     let _ = slot.set(Box::new(move |from, req, body| {
-        let (service, backend) = (service.clone(), backend.clone());
+        let (service, core0) = (service.clone(), core0.sender());
         crate::engine_jobs::spawn_or_run(move || {
             let answer = service.answer_forwarded(&body);
-            backend.lock().unwrap_or_else(PoisonError::into_inner).answer_http(from, req, answer);
+            let _ = core0.send_waiting(CoreInput::App(NodeMsg::HttpAnswer(from, req, answer)));
         });
     }));
 }
@@ -608,17 +571,12 @@ struct CoreSpec {
     routes: Option<SharedRoutes>,
     hello: Hello,
     tick: Duration,
-    /// The node's cursors and sessions (core 0, for the kills of other nodes).
-    sessions: Option<Arc<Shared>>,
-    /// The node's search indexes, whose segment files travel with the snapshots of the core's
-    /// ranges (011 FR-013).
-    search: Arc<Shared>,
+    /// The audit of the node (core 0, which gives it the filter of the cluster).
+    audit: Option<crate::audit_log::AuditLog>,
     /// Where core 0 publishes the node's authorization lease (013).
     auth: Option<Arc<AuthGate>>,
     /// The `root` user core 0 creates while the cluster has none (013).
     root_user: Option<Vec<u8>>,
-    /// Core 0's `$clusterTime` signing keys: their sealer and where it publishes them (013).
-    clustertime_keys: Option<(KeySealer, Arc<KeySlot>)>,
     /// TLS for the connections the core dials (013).
     peer_tls: Option<PeerTls>,
     /// Where every core publishes its load for core 0's heartbeat (007 FR-010).
@@ -653,8 +611,7 @@ fn open_data<D: Disk>(spec: &CoreSpec, disk: &mut D) -> Result<DataCore, NodeErr
     crate::transfer::clear(disk, &left).map_err(|e| {
         NodeError::Io(io::Error::other(format!("clearing {}: {e:?}", left.display())))
     })?;
-    let transfers =
-        Transfers::new(spec.node_id, left, random_u64()).with_segments(spec.search.clone());
+    let transfers = Transfers::new(spec.node_id, left, random_u64());
     let clock = spec.clock.clone();
     let data = DataCore::new(spec.node_id, spec.core, lsm, clock, transfers, spec.split_bytes)
         .with_cores(spec.node_cores);
@@ -713,17 +670,7 @@ fn build_core<D: Disk>(
     if let Some(r) = &spec.root_user {
         logic = logic.with_root_user(r.clone());
     }
-    if let Some((sealer, slot)) = &spec.clustertime_keys {
-        let mut entropy = [0u8; KEY_ENTROPY];
-        teseladb_sys::fill_random(&mut entropy).map_err(NodeError::Io)?;
-        let driver = KeyDriver::new(sealer.clone(), slot.clone(), &entropy);
-        entropy = [0; KEY_ENTROPY];
-        std::hint::black_box(&entropy);
-        logic = logic.with_clustertime_keys(driver);
-    }
-    if let Some(s) = &spec.sessions {
-        logic = logic.with_sessions(s.clone());
-    }
+    logic = logic.with_audit(spec.audit.clone());
     logic = logic.with_loads(spec.core, spec.loads.clone()).with_roles(spec.roles.clone());
     if let Some(p) = &spec.presence {
         logic = logic.with_presence(p.clone());
@@ -786,19 +733,15 @@ pub struct Node {
     /// call makes its own sender (012 FR-005).
     senders: Vec<CoreSenders<NodeMsg>>,
     cores_run: Vec<CoreRun>,
-    client: Option<ClientListener>,
-    /// What opens and closes the replica set port as Group 0 says (018 FR-016).
-    replica_port: Option<crate::replica_port::PortKeeper>,
     /// The keeper of this node's copies of the loaded embedding models (026 FR-014).
     embed_models: Option<crate::client_tasks::Task>,
+    /// The reaper of the abandoned transactions of the ranges this node leads (008 FR-007).
+    reaper: Option<crate::client_tasks::Task>,
     /// The administration port (007 FR-020).
     admin: Option<crate::node_ports::AdminPort>,
     http: Option<crate::node_ports::HttpPort>,
-    /// The port of the BI tools (025 FR-070).
+    /// The port of the SQL sessions (036 FR-012).
     rel: Option<crate::node_ports::RelListener>,
-    sql: Option<crate::node_ports::SqlListener>,
-    /// The port of Flight SQL (025 FR-076).
-    flight: Option<crate::node_ports::FlightListener>,
     clock: ClockKeeper,
     routes: SharedRoutes,
     /// Issues enrollment tokens, on a node with a PKI.
@@ -811,12 +754,8 @@ pub struct Node {
     lsm: LsmConfig,
     /// Set by a client's `shutdown` (007 FR-018).
     shutdown: Arc<std::sync::atomic::AtomicBool>,
-    /// The node's state as the clients' port shows it, with its quiesce period.
-    presence: Arc<NodePresence>,
     /// The roles the cores publish (H-039).
     roles: Arc<NodeRoles>,
-    /// The node's cursors and sessions: a stop ends the statements its SQL cursors keep (025 FR-025).
-    sessions: Arc<Shared>,
     /// The Raft log of the node's cores (012 FR-035), or the log of each one (FR-038).
     device_logs: Vec<DeviceLog>,
     /// Whether the OCSP stapler runs on shard 0.
@@ -921,13 +860,20 @@ fn group0_ask(
     }
 }
 
+/// What to do about a token that no longer serves.
+const ANOTHER_TOKEN: &str = "create another with `teseladb admin token create`";
+
 /// What a refusal of Group 0 means to whoever asked.
 fn refusal_text(e: &Group0Error) -> String {
     match e {
-        Group0Error::EnrollTokenUsed => "the enrollment token was already used".to_owned(),
-        Group0Error::EnrollTokenExpired => "the enrollment token expired".to_owned(),
+        Group0Error::EnrollTokenUsed => {
+            format!("the enrollment token was already used by another node: {ANOTHER_TOKEN}")
+        }
+        Group0Error::EnrollTokenExpired => {
+            format!("the enrollment token expired: {ANOTHER_TOKEN}")
+        }
         Group0Error::EnrollTokenUnknown => {
-            "the enrollment token is not known to the cluster".to_owned()
+            format!("the enrollment token is not known to the cluster: {ANOTHER_TOKEN}")
         }
         e => format!("Group 0 refused it: {e:?}"),
     }
@@ -945,6 +891,25 @@ fn active_member(core0: &CoreSender<NodeMsg>, me: NodeId) -> bool {
     })
 }
 
+/// Has Group 0 take the token of `req` for the key it carries: the same key may use it again until it expires, so a node
+/// whose answer was lost asks once more. A cluster with a node of an earlier version, which would not decode the key,
+/// takes the token for one request.
+fn take_token(core0: &CoreSender<NodeMsg>, req: &EnrollRequest) -> Result<(), String> {
+    let id = req.token_id;
+    let secret_hash = crate::enroll::secret_hash(&req.secret);
+    let key_hash = crate::enroll::key_hash(&req.public_key);
+    let later = |why: String| format!("{}{why}", crate::enroll::LATER);
+    let cmd = Group0Command::EnrollNode { id, secret_hash, key_hash };
+    let taken = match group0_ask(core0, cmd, ENROLL_WAIT).map_err(later)?.0 {
+        Err(Group0Error::NotEveryNodeRunsIt) => {
+            let cmd = Group0Command::ConsumeEnrollToken { id, secret_hash };
+            group0_ask(core0, cmd, ENROLL_WAIT).map_err(later)?.0
+        }
+        taken => taken,
+    };
+    taken.map_err(|e| refusal_text(&e))
+}
+
 /// A member's answer to an enrollment: the key is checked, Group 0 takes the token, and the node
 /// gets its certificate and the sealed keys. A node that leaves the cluster refuses before Group 0
 /// takes the token, which then enrolls the node through another seed.
@@ -956,10 +921,12 @@ fn enroll_one(
 ) -> Result<EnrollAccepted, String> {
     Enroller::public_key(req)?;
     if !active_member(core0, me) {
-        return Err("this node is not an active member of the cluster".to_owned());
+        return Err(format!(
+            "{}this node is not an active member of the cluster",
+            crate::enroll::LATER
+        ));
     }
-    let secret_hash = crate::enroll::secret_hash(&req.secret);
-    group0_change(core0, Group0Command::ConsumeEnrollToken { id: req.token_id, secret_hash })?;
+    take_token(core0, req)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let now = i64::try_from(now).unwrap_or(i64::MAX);
     e.accept(req, now, &mut |b| teseladb_sys::fill_random(b))
@@ -1062,9 +1029,6 @@ impl Node {
         place: DiskPlace,
         lock: Option<FileLock>,
     ) -> Result<Node, NodeError> {
-        // Every node's JavaScript reads the deadline of its command and waits in `sleep`, also
-        // one a test or a tool starts without `teseladb start` (016 FR-007).
-        crate::install_js_host();
         let log = cfg.startup_log.clone();
         // The node's CPUs, for its fold threads (012 FR-037) and for the thread of its log's
         // writer (012 FR-041): those of `--cpu-list`, or those this thread may use, read before
@@ -1204,62 +1168,27 @@ impl Node {
         };
         let seed = cfg.seed.unwrap_or_else(random_u64);
 
-        let hosting = Hosting::default();
+        let hosting = Hosting::of_cores(cores);
         let routes = SharedRoutes::default().with_hosting(hosting.clone());
-        // A node without an identifier never served a client: it let no write of a tenant through
-        // before this start (007 FR-031).
-        if unassigned {
-            routes.limiter().count_from_start();
-        }
-        let mut tables =
-            cfg.client.as_ref().map_or_else(NodeSessions::default, ClientConfig::sessions);
         let mut rel_temp = None;
         if let Some(dir) = &cfg.data_dir {
             // What the host has of the settings of a data node (012 FR-036).
             crate::host_settings::HostSettings::read(dir).log();
-            // The segments of the search indexes, one file per index (011 FR-012).
-            crate::search_segments::open(dir, &mut tables.search)?;
-            // What aggregation stages write past their memory (010 FR-010).
             // The runs a previous process left go now, before the engine runs; from then on each
             // shard's disk executor writes them (023 FR-010).
             let root = dir.join(crate::spill::SPILL_DIR);
             let mut disk = teseladb_io::files::BlockingDisk::open(root.clone())?;
-            crate::spill::clear(&mut disk).map_err(|e| io::Error::other(e.message))?;
-            // The aggregations' runs and the SQL's files share the store: sealed with the node's
-            // ring when it encrypts at rest, and counted together against the volume (025 FR-035).
-            let temp = Arc::new(crate::spill::TempStore::new(
+            crate::spill::clear(&mut disk).map_err(io::Error::other)?;
+            // Sealed with the node's ring when it encrypts at rest, and counted together against the volume
+            // (025 FR-035).
+            rel_temp = Some(Arc::new(crate::spill::TempStore::new(
                 root.clone(),
                 dir.clone(),
                 cfg.storage.encryption.clone(),
-            ));
-            let shards = crate::spill::ShardSpillDisk::new(root);
-            tables.spill.store =
-                Some(Arc::new(crate::spill::DiskSpill::in_temp(shards, Arc::clone(&temp))));
-            rel_temp = Some(Arc::clone(&temp));
-            tables.spill.sql_temp = Some(temp as Arc<dyn std::any::Any + Send + Sync>);
+            )));
         }
-        // The SQL's statements of a core hold at most a quarter of its memory (025 FR-034).
-        tables.spill.sql_share_bytes =
-            memory.map(|m| usize::try_from(m.sql_ceiling()).unwrap_or(usize::MAX));
-        // The search segments in memory stay within the cores' parts for them (D-105): past
-        // them, indexes go to their files until a query needs them again.
-        tables.search.set_memory_limit(
-            memory.map(|m| m.part(crate::memory::Component::SearchSegments) * u64::from(cores)),
-        );
-        // The open cursors' computed results stay within the cores' parts for cursors (D-105).
-        tables.spill.cursor_bytes = memory.map(|m| {
-            let part = m.part(crate::memory::Component::Cursors) * u64::from(cores);
-            usize::try_from(part).unwrap_or(usize::MAX)
-        });
-        // A stage holds at most the core's part for aggregations (D-105).
-        tables.spill.stage_bytes = memory.map(|m| {
-            usize::try_from(m.part(crate::memory::Component::Aggregations)).unwrap_or(usize::MAX)
-        });
-        let sessions: Arc<Shared> = Arc::new(Mutex::new(tables));
         // Created before the cores' runtimes start: see `AuthGate`.
         let auth = Arc::new(AuthGate::default());
-        let keys =
-            cfg.clustertime_sealer.as_ref().map(|s| (s.clone(), Arc::new(KeySlot::default())));
         let loads = Arc::new(SharedLoads::new(usize::from(cores), cfg.data_dir.clone()));
         let presence = Arc::new(NodePresence::default());
         let roles = Arc::new(NodeRoles::default());
@@ -1281,8 +1210,12 @@ impl Node {
         // The engine of the node (started above): one shard per core, core k on shard k (023
         // FR-008), and the line that says how it runs (`contracts/cli-engine.md`); the log's
         // writer runs on shard 0 (023 FR-013).
-        // Server-side JavaScript of every port runs on stacks of its own (016 A016-3-18).
-        crate::client_listener::set_deep_stack();
+        // The rings the keys of the embedding providers are sealed with (026 FR-063).
+        if let Some(rings) = cfg.service.provider_keys.clone() {
+            routes.set_provider_keys(Arc::new(rings));
+        }
+        // The connections open on every port of the node, which `--maxConns` bounds together.
+        let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         // The keeper of the clock's bound, a task of shard 0 on the engine's disk executor.
         let keeper_place = place.clone();
         clock_keeper.run_on(
@@ -1326,7 +1259,7 @@ impl Node {
         crate::outbound::install(Arc::new(crate::outbound::NodeRunner(engine.poster())));
         undo.outbound = true;
         // The OCSP stapler of the clients' certificate, as a task of shard 0 (023 FR-023).
-        let certs = cfg.client.as_ref().and_then(|c| c.certificates.clone());
+        let certs = cfg.service.certificates.clone();
         undo.stapling = match (&cfg.ocsp_issuer, certs) {
             (Some(issuer), Some(certs)) => crate::ocsp_staple::start_for(certs, issuer),
             _ => false,
@@ -1341,19 +1274,9 @@ impl Node {
                 boot_epoch: meta.boot_epoch,
                 tags: cfg.tags.clone(),
                 archive: crate::node_versions::ArchiveFlags {
-                    url: cfg.client.as_ref().is_some_and(|c| c.archive.is_some()),
-                    encrypts: cfg.storage.encryption.is_some()
-                        || cfg
-                            .client
-                            .as_ref()
-                            .and_then(|c| c.archive.as_ref())
-                            .is_some_and(|a| a.encryption.is_some()),
-                    pki: cfg.peer_tls.is_some()
-                        || cfg
-                            .client
-                            .as_ref()
-                            .and_then(|c| c.archive.as_ref())
-                            .is_some_and(|a| a.shared.is_some()),
+                    url: false,
+                    encrypts: cfg.storage.encryption.is_some(),
+                    pki: cfg.peer_tls.is_some(),
                 },
                 non_voting: cfg.non_voting,
                 wait_for_restore: cfg.wait_for_restore,
@@ -1377,11 +1300,9 @@ impl Node {
                 routes: (k == 0).then(|| routes.clone()),
                 hello: Hello { core: k, ..hello.clone() },
                 tick: cfg.tick,
-                sessions: (k == 0).then(|| sessions.clone()),
-                search: sessions.clone(),
+                audit: if k == 0 { cfg.service.audit.clone() } else { None },
                 auth: (k == 0).then(|| auth.clone()),
                 root_user: if k == 0 { cfg.root_user.clone() } else { None },
-                clustertime_keys: if k == 0 { keys.clone() } else { None },
                 peer_tls: cfg.peer_tls.clone(),
                 loads: loads.clone(),
                 roles: roles.clone(),
@@ -1454,68 +1375,25 @@ impl Node {
             )));
         }
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // The fold threads (012 FR-037), with a handle of their own to the node.
-        let folds = crate::fold_pool::FoldPool::start(
-            &NodeHandle {
-                node: node_id,
-                senders: senders.iter().map(CoreSender::senders).collect(),
-                clock: clock.clone(),
-                sessions: sessions.clone(),
-                routes: routes.clone(),
-                auth: auth.clone(),
-                shutdown: shutdown.clone(),
-                views: views.clone(),
-                origin,
-                data_dir: cfg.data_dir.clone(),
-                folds: None,
-                fold_pieces: 0,
-                fold_spans: false,
-            },
-            cfg.fold_threads.unwrap_or_else(|| {
-                crate::fold_pool::fold_threads(
-                    std::env::var(crate::fold_pool::FOLD_THREADS_ENV).ok().as_deref(),
-                )
-            }),
-            random_u64(),
-            fold_cpus,
-        );
-        // The inference threads (026 FR-082), outside the engine like the fold threads.
+        // The inference threads (026 FR-082), outside the engine.
         crate::inference_pool::set_node_pool(crate::inference_pool::InferencePool::start(
             &cfg.inference_pool,
             fold_cpus,
         ));
-        // The two diagnosis switches of the index scans, which their crate cannot read by itself.
-        teseladb_wire::commands::index_runs::configure(
-            std::env::var(teseladb_wire::commands::index_runs::RUNS_ENV).ok().as_deref(),
-            std::env::var(teseladb_wire::commands::index_runs::ENTRIES_ENV).ok().as_deref(),
-        );
-        let fold_pieces = cfg.fold_pieces.unwrap_or_else(|| {
-            crate::fold_pool::fold_pieces(
-                std::env::var(crate::fold_pool::FOLD_PIECES_ENV).ok().as_deref(),
-                senders.len(),
-            )
-        });
-        let fold_spans = cfg.fold_spans.unwrap_or_else(|| {
-            crate::fold_pool::fold_spans(
-                std::env::var(crate::fold_pool::FOLD_SPANS_ENV).ok().as_deref(),
-            )
-        });
-        // The leaf fragments of SQL statements that reach the node run with a handle of their own (025 FR-044).
-        crate::sql_host::serve(NodeHandle {
+        // The node as its ports and its tasks hold it.
+        let handle = || NodeHandle {
             node: node_id,
             senders: senders.iter().map(CoreSender::senders).collect(),
             clock: clock.clone(),
-            sessions: sessions.clone(),
+            audit: cfg.service.audit.clone(),
+            hide_values: cfg.service.redact_client_log_data,
             routes: routes.clone(),
             auth: auth.clone(),
             shutdown: shutdown.clone(),
             views: views.clone(),
             origin,
             data_dir: cfg.data_dir.clone(),
-            folds: folds.clone(),
-            fold_pieces,
-            fold_spans,
-        });
+        };
         // The built-in models' tables are paged in and locked before any port takes a client, and the copies of the
         // loaded models have their keeper (026 FR-014).
         crate::embed_models::pin_builtin_tables(&crate::embed_models::builtin_files());
@@ -1535,73 +1413,14 @@ impl Node {
             ),
         });
         undo.embed_models = crate::embed_models::spawn(
-            NodeHandle {
-                node: node_id,
-                senders: senders.iter().map(CoreSender::senders).collect(),
-                clock: clock.clone(),
-                sessions: sessions.clone(),
-                routes: routes.clone(),
-                auth: auth.clone(),
-                shutdown: shutdown.clone(),
-                views: views.clone(),
-                origin,
-                data_dir: cfg.data_dir.clone(),
-                folds: folds.clone(),
-                fold_pieces,
-                fold_spans,
-            },
+            handle(),
             crate::embed_models::Keep {
                 budget: cfg.inference.model_memory_free,
                 abandon: cfg.embed_load_abandon,
             },
         );
-        let client = match &cfg.client {
-            None => None,
-            Some(c) => {
-                let handle = NodeHandle {
-                    node: node_id,
-                    senders: senders.iter().map(CoreSender::senders).collect(),
-                    clock: clock.clone(),
-                    sessions: sessions.clone(),
-                    routes: routes.clone(),
-                    auth: auth.clone(),
-                    shutdown: shutdown.clone(),
-                    views: views.clone(),
-                    origin,
-                    data_dir: cfg.data_dir.clone(),
-                    folds: folds.clone(),
-                    fold_pieces,
-                    fold_spans,
-                };
-                let mut state = NodeClockState::new(clock.clone(), random_u64())
-                    .with_handle(handle)
-                    .with_presence(presence.clone());
-                if let Some((_, slot)) = &keys {
-                    state = state.with_keys(slot.clone());
-                }
-                let port_state = Arc::new(NodeClockState::clone(&state).on_replica_set_port());
-                undo.replica_port = Some(crate::replica_port::PortKeeper::spawn(
-                    c.clone(),
-                    port_state,
-                    presence.clone(),
-                    cfg.client_hooks,
-                ));
-                let state = Arc::new(state);
-                match ClientListener::spawn_with(c, state, cfg.client_hooks) {
-                    Ok(l) => {
-                        for a in l.addrs() {
-                            log.step("listening for clients", &[("addr", a)]);
-                        }
-                        Some(l)
-                    }
-                    Err(e) => {
-                        engine.stop_peers(None);
-                        stop_cores(&senders, threads);
-                        return Err(NodeError::Io(e));
-                    }
-                }
-            }
-        };
+        // The transactions a session left behind: every node reaps those of the ranges it leads (008 FR-007).
+        undo.reaper = crate::txn_reaper::spawn(handle(), random_u64());
         // The HTTP port counts its requests where `/metrics` of the administration port reads
         // them (019 FR-030).
         let http_metrics =
@@ -1610,36 +1429,19 @@ impl Node {
             None => None,
             Some(at) => {
                 let backend = NodeAdmin {
-                    handle: NodeHandle {
-                        node: node_id,
-                        senders: senders.iter().map(CoreSender::senders).collect(),
-                        clock: clock.clone(),
-                        sessions: sessions.clone(),
-                        routes: routes.clone(),
-                        auth: auth.clone(),
-                        shutdown: shutdown.clone(),
-                        views: views.clone(),
-                        origin,
-                        data_dir: cfg.data_dir.clone(),
-                        folds: folds.clone(),
-                        fold_pieces,
-                        fold_spans,
-                    },
+                    handle: handle(),
                     enroller: cfg.enroller.clone(),
-                    certificates: cfg.client.as_ref().and_then(|c| c.certificates.clone()),
+                    certificates: cfg.service.certificates.clone(),
                     memory,
                     http_metrics: Some(http_metrics.clone()),
                     data_dir: cfg.data_dir.clone(),
                     engine: Some(engine.probe()),
                 };
                 let handler: Handler = Arc::new(move |req, caller| answer(req, caller, &backend));
-                let certs = cfg.client.as_ref().and_then(|c| c.certificates.as_deref());
+                let certs = cfg.service.certificates.as_deref();
                 match crate::node_ports::start_admin(at, handler, cfg.admin_tls.clone(), certs) {
                     Ok(l) => Some(l),
                     Err(e) => {
-                        if let Some(c) = client {
-                            c.stop();
-                        }
                         engine.stop_peers(None);
                         stop_cores(&senders, threads);
                         return Err(NodeError::Io(e));
@@ -1650,40 +1452,13 @@ impl Node {
         let http = match cfg.http {
             None => None,
             Some(h) => {
-                let handle = NodeHandle {
-                    node: node_id,
-                    senders: senders.iter().map(CoreSender::senders).collect(),
-                    clock: clock.clone(),
-                    sessions: sessions.clone(),
-                    routes: routes.clone(),
-                    auth: auth.clone(),
-                    shutdown: shutdown.clone(),
-                    views: views.clone(),
-                    origin,
-                    data_dir: cfg.data_dir.clone(),
-                    folds: folds.clone(),
-                    fold_pieces,
-                    fold_spans,
-                };
-                let mut state = NodeClockState::new(clock.clone(), random_u64())
-                    .with_handle(handle.clone())
-                    .with_presence(presence.clone());
-                if let Some((_, slot)) = &keys {
-                    state = state.with_keys(slot.clone());
-                }
-                let auth = cfg.client.as_ref().is_some_and(|c| c.auth);
-                let oidc = cfg.client.as_ref().and_then(|c| c.oidc.clone());
-                let mechanisms =
-                    cfg.client.as_ref().map(|c| c.mechanisms.clone()).unwrap_or_default();
-                let backend = crate::backend::ServerBackend::new(handle.clone(), random_u64())
-                    .with_oidc(oidc.clone());
                 let service = Arc::new(
-                    crate::http_service::NodeHttp::new(handle, Arc::new(state), auth)
-                        .with_auth(oidc, mechanisms),
+                    crate::http_service::NodeHttp::new(handle(), cfg.service.auth)
+                        .with_auth(cfg.service.oidc.clone()),
                 );
-                answer_http_forwards(&http_forwards, service.clone(), backend);
+                answer_http_forwards(&http_forwards, service.clone(), senders[0].senders());
                 let advertise = service.clone();
-                let certs = cfg.client.as_ref().and_then(|c| c.certificates.as_deref());
+                let certs = cfg.service.certificates.as_deref();
                 match crate::node_ports::start_http(h, service, http_metrics.clone(), certs) {
                     Ok(l) => {
                         let listening = l.addrs().iter().find(|a| !a.ip().is_unspecified());
@@ -1700,127 +1475,6 @@ impl Node {
                         if let Some(a) = admin {
                             a.stop();
                         }
-                        if let Some(c) = client {
-                            c.stop();
-                        }
-                        engine.stop_peers(None);
-                        stop_cores(&senders, threads);
-                        return Err(NodeError::Io(e));
-                    }
-                }
-            }
-        };
-        // A non-voting node tagged `workload=analytics` is dedicated to reads (025 FR-082).
-        crate::sql::driver::set_dedicated(crate::sql::driver::is_dedicated(
-            cfg.non_voting,
-            &cfg.tags,
-        ));
-        // What each port of the SQL answers with; its connections count among the clients' port's.
-        let port_parts = || {
-            let handle = NodeHandle {
-                node: node_id,
-                senders: senders.iter().map(CoreSender::senders).collect(),
-                clock: clock.clone(),
-                sessions: sessions.clone(),
-                routes: routes.clone(),
-                auth: auth.clone(),
-                shutdown: shutdown.clone(),
-                views: views.clone(),
-                origin,
-                data_dir: cfg.data_dir.clone(),
-                folds: folds.clone(),
-                fold_pieces,
-                fold_spans,
-            };
-            let mut state = NodeClockState::new(clock.clone(), random_u64())
-                .with_handle(handle.clone())
-                .with_presence(presence.clone());
-            if let Some((_, slot)) = &keys {
-                state = state.with_keys(slot.clone());
-            }
-            let open = client.as_ref().map_or_else(
-                || Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                ClientListener::connection_count,
-            );
-            let max = cfg
-                .client
-                .as_ref()
-                .map_or(crate::client_listener::DEFAULT_MAX_CONNECTIONS, |c| c.max_connections);
-            (handle, Arc::new(state), open, max)
-        };
-        // The port of the BI tools (025 FR-070).
-        let sql = match cfg.sql.clone() {
-            None => None,
-            Some(s) => {
-                let (handle, state, open, max) = port_parts();
-                let service = Arc::new(crate::sql::listener::SqlService::new(
-                    handle,
-                    state,
-                    s.tls.clone(),
-                    open,
-                    max,
-                ));
-                match crate::node_ports::start_sql(s, service) {
-                    Ok(l) => {
-                        for a in l.addrs() {
-                            log.step("listening for the BI tools", &[("addr", a)]);
-                        }
-                        Some(l)
-                    }
-                    Err(e) => {
-                        if let Some(h) = http {
-                            h.stop();
-                        }
-                        if let Some(a) = admin {
-                            a.stop();
-                        }
-                        if let Some(c) = client {
-                            c.stop();
-                        }
-                        engine.stop_peers(None);
-                        stop_cores(&senders, threads);
-                        return Err(NodeError::Io(e));
-                    }
-                }
-            }
-        };
-        // The port of Flight SQL (025 FR-076): the credentials of the HTTP port, its connections among the clients'.
-        let flight = match cfg.flight.clone() {
-            None => None,
-            Some(f) => {
-                let (handle, state, open, max) = port_parts();
-                let auth_on = cfg.client.as_ref().is_some_and(|c| c.auth);
-                let oidc = cfg.client.as_ref().and_then(|c| c.oidc.clone());
-                let mechanisms =
-                    cfg.client.as_ref().map(|c| c.mechanisms.clone()).unwrap_or_default();
-                let node = Arc::new(crate::sql::flight::FlightNode::new(
-                    handle,
-                    state,
-                    auth_on,
-                    (oidc, mechanisms),
-                    (open, max),
-                ));
-                let certs = cfg.client.as_ref().and_then(|c| c.certificates.as_deref());
-                match crate::node_ports::start_flight(f, node, certs) {
-                    Ok(l) => {
-                        for a in l.addrs() {
-                            log.step("listening for Flight SQL", &[("addr", a)]);
-                        }
-                        Some(l)
-                    }
-                    Err(e) => {
-                        if let Some(s) = sql {
-                            s.stop();
-                        }
-                        if let Some(h) = http {
-                            h.stop();
-                        }
-                        if let Some(a) = admin {
-                            a.stop();
-                        }
-                        if let Some(c) = client {
-                            c.stop();
-                        }
                         engine.stop_peers(None);
                         stop_cores(&senders, threads);
                         return Err(NodeError::Io(e));
@@ -1832,10 +1486,14 @@ impl Node {
         let rel = match cfg.rel.clone() {
             None => None,
             Some(r) => {
-                let (handle, state, open, max) = port_parts();
-                let oidc = cfg.client.as_ref().and_then(|c| c.oidc.clone());
-                let temp = rel_temp.clone();
-                let parts = crate::rel::NodeParts { handle, state, open, max, oidc, temp };
+                let parts = crate::rel::NodeParts {
+                    handle: handle(),
+                    presence: presence.clone(),
+                    open: open.clone(),
+                    max: cfg.service.max_connections,
+                    oidc: cfg.service.oidc.clone(),
+                    temp: rel_temp.clone(),
+                };
                 match crate::node_ports::start_rel(r, parts, &rel_forwards) {
                     Ok(l) => {
                         for a in l.addrs() {
@@ -1844,20 +1502,11 @@ impl Node {
                         Some(l)
                     }
                     Err(e) => {
-                        if let Some(f) = flight {
-                            f.stop();
-                        }
-                        if let Some(s) = sql {
-                            s.stop();
-                        }
                         if let Some(h) = http {
                             h.stop();
                         }
                         if let Some(a) = admin {
                             a.stop();
-                        }
-                        if let Some(c) = client {
-                            c.stop();
                         }
                         engine.stop_peers(None);
                         stop_cores(&senders, threads);
@@ -1875,14 +1524,11 @@ impl Node {
             advertised_peer,
             senders: senders.iter().map(CoreSender::senders).collect(),
             cores_run: threads,
-            client,
-            replica_port: kept.replica_port,
             embed_models: kept.embed_models,
+            reaper: kept.reaper,
             admin,
             http,
             rel,
-            sql,
-            flight,
             clock: kept.clock,
             routes,
             enroller: cfg.enroller.clone(),
@@ -1890,9 +1536,7 @@ impl Node {
             cpus,
             lsm,
             shutdown,
-            presence,
             roles,
-            sessions: Arc::clone(&sessions),
             device_logs: kept.device_logs,
             stapling: kept.stapling,
             _lock: lock,
@@ -1935,18 +1579,6 @@ impl Node {
         self.shutdown.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Enters the quiesce period of a stop (007 FR-027): every `hello` answers
-    /// `ShutdownInProgress`, the waiting ones at once, and the other commands still run.
-    pub fn quiesce(&self) {
-        self.presence.quiesce();
-    }
-
-    /// How long no client has started a command other than the handshake since the quiesce
-    /// period began.
-    pub fn quiet_for(&self) -> Duration {
-        self.presence.quiet_for()
-    }
-
     /// The addresses the HTTP port listens on; none if the node did not open it.
     pub fn http_addrs(&self) -> Vec<SocketAddr> {
         self.http.as_ref().map(|h| h.addrs().to_vec()).unwrap_or_default()
@@ -1963,16 +1595,6 @@ impl Node {
     #[must_use]
     pub fn rel_woken(&self) -> u64 {
         self.rel.as_ref().map_or(0, crate::node_ports::RelListener::woken)
-    }
-
-    /// The addresses the port of the BI tools listens on; none if the node did not open it.
-    pub fn sql_addrs(&self) -> Vec<SocketAddr> {
-        self.sql.as_ref().map(|s| s.addrs().to_vec()).unwrap_or_default()
-    }
-
-    /// The addresses the port of Flight SQL listens on; none if the node did not open it.
-    pub fn flight_addrs(&self) -> Vec<SocketAddr> {
-        self.flight.as_ref().map(|f| f.addrs().to_vec()).unwrap_or_default()
     }
 
     /// Where the administration port listens, if the node opened it.
@@ -2003,11 +1625,6 @@ impl Node {
     /// The inter-node address the other nodes call (`--advertise` with the port it listens on).
     pub fn advertised_peer(&self) -> &str {
         &self.advertised_peer
-    }
-
-    /// Addresses the clients' port listens on (none if the node does not open it).
-    pub fn client_addrs(&self) -> &[SocketAddr] {
-        self.client.as_ref().map_or(&[], |c| c.addrs())
     }
 
     /// Whether this node votes in Group 0 with the leader it knows, and its replica's role and
@@ -2057,20 +1674,18 @@ impl Node {
         }
     }
 
-    /// Whether the gates of the cluster this node's SQL needs are open (025 FR-056, `serverStatus.sql.ready` without
-    /// the node's switch): every node that is not removed recorded a protocol with the SQL frames and the chained
-    /// keyed stages. Right after this node or another starts or joins they stay shut until its versions record is
-    /// applied, on its first ticks with Group 0.
-    pub fn sql_gates_open(&self) -> bool {
-        self.routes.sql_frames() && self.routes.stage_chains()
+    /// What the port of SQL waits for before it takes sessions; `None` once it takes them, and on a node without it.
+    #[must_use]
+    pub fn rel_waits_for(&self) -> Option<&'static str> {
+        self.rel.as_ref().and_then(crate::node_ports::RelListener::waits_for)
     }
 
-    /// Waits until [`Node::sql_gates_open`] (`false` if `timeout` passes first): what a caller that just started or
-    /// joined a node waits for before its first SQL statement.
+    /// Waits until the port of SQL, if the node has one, takes sessions (`false` if `timeout` passes first): what a caller
+    /// that just started or joined a node waits for before its first session.
     pub fn wait_sql_ready(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.sql_gates_open() {
+            if self.rel_waits_for().is_none() {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -2092,15 +1707,10 @@ impl Node {
             DataReq::Put { key, .. } | DataReq::Get { key } => {
                 self.routes.lookup(key).map(|e| e.group)
             }
-            DataReq::Status(g)
-            | DataReq::Cut(g)
-            | DataReq::Remote(g, _)
-            | DataReq::At(_, g, _)
-            | DataReq::Partial(g, ..)
-            | DataReq::Folds(g, ..)
-            | DataReq::FoldsAt(g, ..)
-            | DataReq::FoldsByIndex(g, ..) => Some(*g),
-            DataReq::Lsm | DataReq::Replicas | DataReq::FoldsNext(_) => None,
+            DataReq::Status(g) | DataReq::Cut(g) | DataReq::Remote(g, _) | DataReq::At(_, g, _) => {
+                Some(*g)
+            }
+            DataReq::Lsm | DataReq::Replicas => None,
         };
         let (tx, rx) = teseladb_io::engine::answer::channel();
         let core = usize::from(self.core_of(g.unwrap_or(DATA_RANGE)));
@@ -2185,38 +1795,20 @@ impl Node {
         for s in &self.senders {
             let _ = s.sender().send_waiting(CoreInput::Leaving);
         }
-        if let Some(p) = self.replica_port.take() {
-            p.stop();
-        }
-        if let Some(t) = self.embed_models.take() {
+        for t in [self.embed_models.take(), self.reaper.take()].into_iter().flatten() {
             t.stop();
         }
-        // A command still running keeps its connection's task, and so the stop of the clients' port, waiting: a SQL
-        // statement whose fragments never answer (a test that held them and failed before it let them go) waited
-        // forever. Every operation is marked killed first and stops at its next step, as `killOp` stops it.
-        interrupt_operations(&self.sessions);
-        if let Some(c) = self.client.take() {
-            c.stop();
+        // First the port of SQL, which tells its sessions and its own work that the node stops: the stop of any port waits
+        // for all that runs on the engine, and that work ends only once it is told.
+        if let Some(r) = self.rel.take() {
+            r.stop();
         }
         if let Some(a) = self.admin.take() {
             a.stop();
         }
-        if let Some(f) = self.flight.take() {
-            f.stop();
-        }
-        if let Some(r) = self.rel.take() {
-            r.stop();
-        }
-        if let Some(s) = self.sql.take() {
-            s.stop();
-        }
         if let Some(h) = self.http.take() {
             h.stop();
         }
-        // No client reaches the node any more: the statements its SQL cursors keep end while the engine, the cores
-        // and the links to the other nodes still run, so their threads, memory and files go and their fragments on
-        // other nodes hear the end.
-        end_sql_cursors(&self.sessions);
         engine.stop_peers(None);
         let senders: Vec<_> = self.senders.iter().map(CoreSenders::sender).collect();
         stop_cores(&senders, std::mem::take(&mut self.cores_run));
@@ -2242,33 +1834,6 @@ impl Node {
 impl Drop for Node {
     fn drop(&mut self) {
         self.shutdown();
-    }
-}
-
-/// Marks every operation of `sessions` in progress for interruption, as `killOp` does: a stopping node waits for no
-/// command that would otherwise run on, such as a statement waiting for fragments.
-fn interrupt_operations(sessions: &Shared) {
-    let hot = teseladb_wire::commands::hot::of(sessions);
-    for (id, _) in hot.ops.snapshot() {
-        hot.ops.kill(id);
-    }
-}
-
-/// How long a stopping node waits for the statements of its SQL cursors to end.
-const SQL_CURSORS_END: Duration = Duration::from_secs(5);
-
-/// Kills the SQL cursors of `sessions` (025 FR-025): each statement's thread sees its cursor gone, ends its operators,
-/// clears its spill files and ends its fragments; waits for them, at most [`SQL_CURSORS_END`].
-fn end_sql_cursors(sessions: &Shared) {
-    let suffix = format!(".{}", teseladb_wire::commands::sql::CURSOR_COLLECTION);
-    let killed =
-        teseladb_wire::commands::lock(sessions).cursors.kill_namespaces(|ns| ns.ends_with(&suffix));
-    if killed.is_empty() && crate::sql::cursor::open_statements() == 0 {
-        return;
-    }
-    let end = Instant::now() + SQL_CURSORS_END;
-    while crate::sql::cursor::open_statements() > 0 && Instant::now() < end {
-        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -2397,8 +1962,8 @@ mod tests {
     }
 
     /// The lines a [`StartupLog`] received, as `msg field=value...`.
-    fn captured() -> (StartupLog, Arc<Mutex<Vec<String>>>) {
-        let lines = Arc::new(Mutex::new(Vec::new()));
+    fn captured() -> (StartupLog, Arc<std::sync::Mutex<Vec<String>>>) {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
         let into = lines.clone();
         let log = StartupLog::new(move |msg, fields| {
             let mut line = msg.to_owned();

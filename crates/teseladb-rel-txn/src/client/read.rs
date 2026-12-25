@@ -1,5 +1,7 @@
 //! The reads of a transaction (033 FR-001, FR-002): at the mark of a snapshot, or the last state of the keys.
 
+use std::rc::Rc;
+
 use teseladb_hlc::Hlc;
 use teseladb_range::changed::{ChangedPage, Since};
 use teseladb_range::host::{RangeError, Reply, TxnOp};
@@ -18,7 +20,7 @@ use crate::port::{Cluster, Pieces, Read};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Value {
     /// Its bytes.
-    pub bytes: Vec<u8>,
+    pub bytes: Rc<[u8]>,
     /// The write.
     pub name: Name,
     /// The transaction that is writing it and has not ended, when it is another one.
@@ -32,7 +34,7 @@ pub type Rows = (Vec<(Vec<u8>, Value)>, Option<Vec<u8>>);
 pub(crate) fn value(stored: &[u8], pending: Option<u64>) -> SqlResult<Value> {
     let (name, bytes) = Name::split(stored)
         .ok_or_else(|| SqlError::internal("a stored value without the name of its write"))?;
-    Ok(Value { bytes: bytes.to_vec(), name, pending })
+    Ok(Value { bytes: Rc::from(bytes), name, pending })
 }
 
 /// What a range gave of the part of an interval it has, and where to go on in it; `None` when it does not give it so.
@@ -127,6 +129,7 @@ impl Client {
                 }
             }
         }
+        self.go_on()?;
         let mut out = vec![None; keys.len()];
         for (at, f) in order.into_iter().zip(found) {
             out[at] = f.map(|bytes| value(&bytes, None)).transpose()?;
@@ -162,6 +165,7 @@ impl Client {
             };
             mark.reads.borrow_mut().span(looked.0, looked.1);
             self.noted(mark);
+            self.go_on()?;
             let rows = rows.into_iter().map(|(k, v)| Ok((k, value(&v, None)?)));
             let border = if backward { from } else { to };
             return Ok((rows.collect::<SqlResult<_>>()?, next.or(more.then_some(border))));
@@ -191,6 +195,7 @@ impl Client {
             // All that was looked at, also the rows that are not in the answer.
             mark.reads.borrow_mut().span(from, next.clone().unwrap_or_else(|| to.clone()));
             self.noted(mark);
+            self.go_on()?;
             return Ok(Some((found, next.or(more.then_some(to)))));
         }
         Err(failed(&RangeError::Timeout))
@@ -283,6 +288,7 @@ impl Client {
         dirty: bool,
     ) -> SqlResult<Rows> {
         let (keys, next) = self.peek((start, end), limit)?;
+        self.go_on()?;
         let mut rows = Vec::with_capacity(keys.len());
         for p in keys {
             let key = p.key.clone();

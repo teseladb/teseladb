@@ -129,16 +129,16 @@ pub fn oracle_score(query: &str, text: &str) -> f32 {
     logit + CROSS_BIAS
 }
 
-/// A `$rerank` a searcher ran over what its search of the graph index found, at the search's mark.
+/// A reranking a searcher ran over what its search of the graph index found, at the search's mark.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RerankLog {
     /// The search's mark.
     pub mark: Hlc,
-    /// `query.text`.
+    /// Its text.
     pub query: String,
-    /// `numDocsToRerank`.
+    /// How many of the documents it scores.
     pub num_docs: usize,
-    /// The documents the stage received, in their order.
+    /// The documents it received, in their order.
     pub input: Vec<Vec<u8>>,
     /// What it gave: each document with the bits of its score, `None` for one it did not score.
     pub output: Vec<(Vec<u8>, Option<u64>)>,
@@ -149,8 +149,8 @@ pub fn value_bits(x: f64) -> u64 {
     if x == 0.0 { 0 } else { x.to_bits() }
 }
 
-/// What the oracle gives a `$rerank` of `log`'s input (`contracts/rerank.md`): the first
-/// `numDocsToRerank` documents scored with [`oracle_score`] against the text of their newest
+/// What the oracle gives a reranking of `log`'s input (`contracts/rerank.md`): the first
+/// [`RerankLog::num_docs`] documents scored with [`oracle_score`] against the text of their newest
 /// committed version at the mark, highest first and in the order they came on a tie, then the
 /// others unscored in the order they came; `None` for an input document with no text at the mark.
 pub fn expected_rerank(writes: &[Write], log: &RerankLog) -> Option<Vec<(Vec<u8>, Option<u64>)>> {
@@ -165,13 +165,13 @@ pub fn expected_rerank(writes: &[Write], log: &RerankLog) -> Option<Vec<(Vec<u8>
     Some(scored.into_iter().map(|(k, s)| (k, Some(value_bits(s)))).chain(rest).collect())
 }
 
-/// Checks each `$rerank` against the oracle over the committed `writes`.
+/// Checks each reranking against the oracle over the committed `writes`.
 pub fn check_reranks(writes: &[Write], logs: &[RerankLog]) -> Result<(), Violation> {
     for log in logs {
         let want = expected_rerank(writes, log);
         if want.as_ref() != Some(&log.output) {
             let detail = format!(
-                "a $rerank of {:x?} for {:?} at {:?} with numDocsToRerank {} gave {:x?}; the oracle \
+                "a reranking of {:x?} for {:?} at {:?} with the first {} gave {:x?}; the oracle \
                  gives {:x?}",
                 log.input, log.query, log.mark, log.num_docs, log.output, want
             );
@@ -203,7 +203,7 @@ mod tests {
         };
         let want = expected_rerank(&writes, &log).expect("every document has text");
         assert_eq!(want.len(), 3);
-        assert_eq!(want[2], (b"c".to_vec(), None), "past numDocsToRerank, unscored");
+        assert_eq!(want[2], (b"c".to_vec(), None), "past the first, unscored");
         let score = |t: &str| Some(value_bits(f64::from(oracle_score("rio", t))));
         assert!(want.contains(&(b"a".to_vec(), score("w1 lago"))));
         log.output = want.clone();

@@ -3,10 +3,7 @@
 //! open (a silent peer counts as lost once, when it falls silent): an attempt sent there would never answer, and the
 //! coordinator would hear of no new loss to run it elsewhere.
 //!
-//! The node's coordinator (`sql_dist` of the server) and the simulator's model of it take the choice from here. The
-//! faulty variant `sql_retry_on_lost_node` takes the first node the routing table names, lost or not; the
-//! simulator's `sql-exchange` workload, whose dead nodes hang, catches it as an exchange that stalls
-//! (`sql_equivalence`).
+//! The node's coordinator (`sql_dist` of the server) takes the choice from here.
 
 use std::collections::BTreeSet;
 
@@ -21,9 +18,6 @@ pub fn next_attempt_node<N: Copy + Ord>(
     gone: &BTreeSet<N>,
 ) -> Option<N> {
     let mut nodes = leader.into_iter().chain(voters.iter().copied());
-    if cfg!(teseladb_bug = "sql_retry_on_lost_node") {
-        return nodes.next();
-    }
     nodes.find(|node| !gone.contains(node))
 }
 

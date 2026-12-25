@@ -164,7 +164,7 @@ impl Source {
                 Some(plans) => plans,
                 None => {
                     let origin = PlannedStmtOrigin::PlanStmtCacheGeneric;
-                    let plans = plan(s, &queries, self.options, None, origin)?;
+                    let plans = plan(s, queries.to_vec(), self.options, None, origin)?;
                     self.choice.made_generic(&plans);
                     // One that is good only in this transaction is not kept.
                     if !is_transient(&plans) {
@@ -180,7 +180,7 @@ impl Source {
             }
         }
         let origin = PlannedStmtOrigin::PlanStmtCacheCustom;
-        let plans = plan(s, &queries, self.options, Some(params.clone()), origin)?;
+        let plans = plan(s, queries.to_vec(), self.options, Some(params.clone()), origin)?;
         self.choice.used_custom(s, &plans);
         Ok(plans)
     }
@@ -189,7 +189,7 @@ impl Source {
 /// The plans of some queries. A command that is not a query is its own plan.
 pub(crate) fn plan(
     s: &mut Session,
-    queries: &[Query],
+    queries: Vec<Query>,
     options: i32,
     params: Option<Params>,
     plan_origin: PlannedStmtOrigin,
@@ -202,7 +202,7 @@ pub(crate) fn plan(
                 command_type: CmdType::CmdUtility,
                 query_id: q.query_id,
                 can_set_tag: q.can_set_tag,
-                utility_stmt: q.utility_stmt.clone(),
+                utility_stmt: q.utility_stmt,
                 stmt_location: q.stmt_location,
                 stmt_len: q.stmt_len,
                 ..PlannedStmt::default()
@@ -210,7 +210,7 @@ pub(crate) fn plan(
         } else {
             let params = params.clone();
             // Which partitions a table has depends on it, and the check of a key asks for the latest one.
-            at_some_snapshot(s, |s| make(s, q.clone(), options, params))?
+            at_some_snapshot(s, |s| make(s, q, options, params))?
         };
         plans.push(Rc::new(PlannedStmt { plan_origin, ..plan }));
     }

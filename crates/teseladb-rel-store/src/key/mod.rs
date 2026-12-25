@@ -5,6 +5,7 @@
 pub mod builtin;
 pub mod resolve;
 mod scalar;
+mod shown;
 #[cfg(test)]
 mod tests;
 

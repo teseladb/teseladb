@@ -91,10 +91,10 @@ mod tests {
         for (commit, counts) in [(true, [1, 1, 0]), (false, [2, 0, 2])] {
             let mut one = Pending::default();
             assert_eq!(one.of_transaction(), None);
-            one.changed(DB, T, 1, Change::Insert);
-            one.changed(DB, T, 1, Change::Insert);
+            one.changed((DB, T), 1, Change::Insert, 1);
+            one.changed((DB, T), 1, Change::Insert, 1);
             one.emptied(DB, T, 1);
-            one.changed(DB, T, 1, Change::Insert);
+            one.changed((DB, T), 1, Change::Insert, 1);
             let made = Key { kind: Kind::Relation, database: DB, object: 200 };
             one.fated(made, 1, Fate::Made);
             let bytes = one.of_transaction().expect("what it did");

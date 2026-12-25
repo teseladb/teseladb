@@ -238,6 +238,9 @@ pub struct IndexOptInfo {
     pub opclassoptions: Vec<Option<Datum>>,
     pub canreturn: Vec<bool>,
     pub relam: Oid,
+    /// The method of the initial catalogs that has its handler: `relam`, but for one that a client made. What the functions of
+    /// the method say goes by it.
+    pub method: Oid,
     pub indexprs: Vec<Node>,
     pub indpred: Vec<Node>,
     pub indextlist: Vec<Node>,

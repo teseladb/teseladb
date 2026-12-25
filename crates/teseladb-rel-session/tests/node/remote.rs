@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use teseladb_rel_core::remote::{Answer, Block, Dial, Remote, Request};
+use teseladb_rel_core::services::SchemaInUse;
 use teseladb_rel_core::{Session, SqlResult};
 use teseladb_rel_session::channel::Port as _;
 use teseladb_rel_session::dispatch::{self, Flow};
@@ -164,6 +165,7 @@ impl Transport for Wires {
     }
 
     fn wait(&self, s: &mut Session, _: u64, limit: Option<Duration>) -> SqlResult<()> {
+        assert!(s.slot::<SchemaInUse>().versions.borrow().is_empty(), "it holds the changes back");
         // Everything happens at once here: what is waited for does not come.
         let limit = limit.expect("something that never comes");
         s.env().sleep(u64::try_from(limit.as_micros()).expect("a time"))
@@ -291,6 +293,9 @@ fn the_servers_are_tried_in_order_until_one_answers() {
     let c = open(s, &told, &second).map_err(|e| panic!("{e}")).expect("open");
     assert_eq!(c.peer(), ("b", 7));
     let all = [("host", "nowhere,a,b"), ("port", "5,1,2"), ("connect_timeout", "3")];
+    // While it waits for one of them, nobody waits for it to change the schema.
+    let database = s.database;
+    s.slot::<SchemaInUse>().add(database, 1);
     assert_eq!(
         open(s, &told, &all).err().expect("none"),
         "could not translate host name \"nowhere\" to address: Name or service not known\nconnection to server at \"a\" (10.0.0.1), port 1 failed: Connection refused\n\tIs the server running on that host and accepting TCP/IP connections?\nconnection to server at \"b\" (10.0.0.1), port 2 failed: timeout expired"

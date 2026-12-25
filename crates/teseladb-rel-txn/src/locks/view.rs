@@ -80,6 +80,7 @@ fn lock_status(s: &mut Session, call: &mut FnCall<'_>) -> Answer {
         virtual_xid: (-1, xid as u32),
         in_transaction: false,
         wait: None,
+        schema: Vec::new(),
     };
     for (xid, _) in prepared::list(txns.cluster())? {
         rows.push(row(Object::Transaction { xid }, &ghost(xid), EXCLUSIVE, None));
@@ -132,6 +133,9 @@ fn in_the_way(
     blocker: Blocker,
     of: Option<&SessionView>,
 ) -> SqlResult<bool> {
+    if let Some(older) = wait.older {
+        return Ok(of.is_some_and(|v| v.works_at(older)));
+    }
     let session = match (blocker, wait.object) {
         (Blocker::Xid(xid), _) => {
             return Ok(of.is_some() || prepared::list(cluster)?.iter().any(|(x, _)| *x == xid));

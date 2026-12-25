@@ -15,8 +15,7 @@
 //! [`Hnsw::from_records`] reads every record back into the graph the section gives, and [`StoredGraph`] searches
 //! the records without reading them all, through a [`GraphStore`]; a record it cannot read, missing or damaged makes
 //! the search an error ([`GraphError`]). [`records_file`] puts the records in one file read by ranges
-//! ([`RecordFile`]), which the node keeps next to the index's segment file (`teseladb_wire::commands::search_graphs`)
-//! and the campaign of T352 compares with the graph in memory.
+//! ([`RecordFile`]), which the campaign of T352 compares with the graph in memory.
 
 use std::borrow::Cow;
 use std::cell::RefCell;

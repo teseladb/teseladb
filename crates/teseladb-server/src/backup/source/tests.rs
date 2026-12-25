@@ -133,8 +133,8 @@ fn a_backup_needs_the_leader_and_a_restore_any_replica_of_a_range_here() {
     let elsewhere = w.ask_of(GroupId(99), piece(0, 0, b"x"));
     assert!(matches!(elsewhere, Err(RangeError::NotLeader { .. })));
     // Not a backup's request at all.
-    let live = RemoteReq::DocCount { tenant: 0, collection: 0, span: None };
-    assert!(matches!(w.ask(live), Err(RangeError::NotLeader { .. })));
+    let other = RemoteReq::Erase { keys: Vec::new(), deadline: None };
+    assert!(matches!(w.ask(other), Err(RangeError::NotLeader { .. })));
     assert!(w.b.take_replies().is_empty());
 }
 

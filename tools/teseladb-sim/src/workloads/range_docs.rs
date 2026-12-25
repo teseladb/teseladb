@@ -25,7 +25,9 @@
 //! published, without a request to the core, reading from the disk the blocks the view lacks; half
 //! of them as the scan of a span of their one key, as a find by a range of `_id` reads. They go
 //! into the linearizability history like any read: a read outside the core that misses a write
-//! acknowledged before it, or that a later write goes below, shows there. A share of its deletes
+//! acknowledged before it, or that a later write goes below, shows there. Another share goes at a mark
+//! fixed beforehand, the leader's clock or the view's closed mark, as a statement reads each range of
+//! its tables (025 FR-023); the mvcc rules judge them as they judge a follower's. A share of its deletes
 //! are first offered to the view as a connection's thread offers a write that may change nothing
 //! (FR-030): one of an absent document is answered there, at the view's mark, and goes into the
 //! history like any answered write.
@@ -87,6 +89,8 @@ const FOLLOWER_AT_MARK: f64 = 0.5;
 const OUTSIDE_SHARE: f64 = 0.6;
 /// In `outside-reads`, share of the reads outside the core served as a scan.
 const OUTSIDE_SCAN_SHARE: f64 = 0.5;
+/// In `outside-reads`, share of the reads outside the core that go at a mark fixed beforehand.
+const OUTSIDE_AT_SHARE: f64 = 0.3;
 /// Blocks one read outside the core reads from the disk before it goes to the core.
 const OUTSIDE_BLOCKS: usize = 8;
 /// Share of the writes that go with [`W1`].
@@ -358,6 +362,8 @@ struct Outside {
     caches: BTreeMap<u32, ViewCache>,
     /// Reads served.
     served: u64,
+    /// Reads served at a mark fixed beforehand.
+    served_at: u64,
     /// Deletes of absent documents answered by the view.
     unchanged: u64,
     /// The request number of the next one: from the top down, never one of a host.
@@ -666,6 +672,11 @@ impl RangeDocsWorkload {
         let outside = self.outside.is_some()
             && read.is_some_and(|c| matches!(c, ReadConcern::Local | ReadConcern::Majority))
             && w.rng.chance(OUTSIDE_SHARE);
+        if let Some(concern) = read.filter(|_| outside && w.rng.chance(OUTSIDE_AT_SHARE))
+            && self.read_outside_at(w, node, k, concern)
+        {
+            return;
+        }
         if let Some(concern) = read.filter(|_| outside)
             && let Some((ts, value)) = self.read_outside(w, node, k, concern)
         {
@@ -937,6 +948,48 @@ impl RangeDocsWorkload {
             }
         }
         None
+    }
+
+    /// A read of document `k` from `node`'s view at a mark fixed beforehand (025 FR-023), as a
+    /// statement reads each range of its tables: the leader's clock or the view's closed mark, and
+    /// the view serves it only at or below the latter. Stale by design, it stays out of the
+    /// history and the mvcc rules judge it, as a follower's. `false` when the view did not serve
+    /// it.
+    fn read_outside_at(&mut self, w: &mut World, node: u32, k: u64, concern: ReadConcern) -> bool {
+        let Some(host) = self.hosts.get(&node) else { return false };
+        host.views().ask_closed();
+        let Some(view) = host.views().get(G) else { return false };
+        let clock_mark = w.rng.chance(0.5);
+        let (now, _) = Self::times(w, node);
+        let mark = match clock_mark {
+            true => w.cluster_core(node, self.core).and_then(|c| c.read_mark(now)),
+            false => Some(view.closed_mark()),
+        };
+        let (Some(mark), Some(o)) = (mark, self.outside.as_mut()) else { return false };
+        let key = doc(k);
+        let end = [key.as_slice(), &[0]].concat();
+        let core = self.core as usize;
+        let supply = |need: &teseladb_lsm::BlockNeed| {
+            let disk = &mut w.nodes[node as usize].cores[core].disk;
+            let Ok(file) = disk.read_all(Path::new(&need.path)) else { return false };
+            let start = usize::try_from(need.offset).unwrap_or(usize::MAX);
+            let len = usize::try_from(need.len).unwrap_or(usize::MAX);
+            let bytes = file.get(start..start.saturating_add(len).min(file.len()));
+            bytes.is_some_and(|b| view.lsm().supply(need, b).is_ok())
+        };
+        let part = teseladb_range::view::Part { docs: 1, backward: false, blocks: OUTSIDE_BLOCKS };
+        let cache = o.caches.entry(node).or_default();
+        let span = (key.as_slice(), end.as_slice());
+        let read = view.scan_at_pausing(cache, span, part, mark, || now, concern, supply, || ());
+        let Some(read) = read else { return false };
+        o.served_at += 1;
+        let value = read.rows.into_iter().find(|(at, _)| *at == key).map(|(_, v)| v);
+        let tag = value.map(|(_, v)| parse(&v).0);
+        if let Some(t) = &tag {
+            self.seen_below_reads(k, t, mark);
+        }
+        self.served.entry(k).or_default().push((w.now(), mark, tag));
+        true
     }
 
     /// The delete of document `k` by operation `id` of `client` offered to `node`'s view, as a
@@ -1650,6 +1703,13 @@ impl Workload for RangeDocsWorkload {
         // they do not.
         if self.outside.as_ref().is_some_and(|o| o.served == 0) {
             return Err(Violation::liveness("liveness", "no read outside the core was served"));
+        }
+        // Nor does a view that serves no mark at or below the one it closed.
+        if self.outside.as_ref().is_some_and(|o| o.served_at == 0) {
+            return Err(Violation::liveness(
+                "liveness",
+                "no view served a read at its closed mark",
+            ));
         }
         // A write acknowledged by the majority and lost comes before a `w: 1` one missing from
         // the rollback files: the second check judges losses as the first one does, and a lost

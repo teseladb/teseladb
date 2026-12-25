@@ -189,11 +189,6 @@ impl ExchangeReceiver {
             *opened += 1;
         }
         let state = self.chunks.entry(key).or_insert_with(|| Chunk::Building(BTreeMap::new()));
-        if cfg!(teseladb_bug = "sql_chunk_applied_twice") && matches!(state, Chunk::Taken) {
-            // Faulty variant (025 T115): a chunk already taken from one attempt is built again from the next one,
-            // so its rows come twice after a retry; the simulator's `sql-exchange` workload catches it.
-            *state = Chunk::Building(BTreeMap::new());
-        }
         let Chunk::Building(attempts) = state else {
             // The chunk was taken from another attempt: this frame is dropped.
             return Ok(());
@@ -218,9 +213,7 @@ impl ExchangeReceiver {
 
     /// The credits to send back now.
     pub fn credits(&mut self) -> Vec<CreditFrame> {
-        // Faulty variant (025 T115): the receiver never gives back the credit of what it took, and its senders stall
-        // once they spent the first; the simulator's `sql-exchange` workload catches it.
-        if self.paused || cfg!(teseladb_bug = "sql_receiver_ignores_credit") {
+        if self.paused {
             return Vec::new();
         }
         let mut out = Vec::new();

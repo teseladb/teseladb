@@ -30,7 +30,8 @@ fn resolution(n: &ModifyTable) -> Option<&'static str> {
     }
 }
 
-/// The places in the statement of the tables a change has left, once those without rows for it were left out.
+/// The places in the statement of the tables a change has open, once those without rows for it were left out: the first one when
+/// all were.
 fn tables(n: &ModifyTable, did: &NodeReport) -> SqlResult<Vec<(usize, u32)>> {
     let table = |node: &Node| match node {
         Node::IntItem(at) => u32::try_from(*at).ok(),
@@ -39,6 +40,7 @@ fn tables(n: &ModifyTable, did: &NodeReport) -> SqlResult<Vec<(usize, u32)>> {
     let all: Option<Vec<u32>> = n.result_relations.iter().map(table).collect();
     let all = all.ok_or_else(|| SqlError::internal("a change has no number for its table"))?;
     Ok(match &did.facts.kept {
+        Some(kept) if kept.is_empty() => all.into_iter().take(1).enumerate().collect(),
         Some(kept) => kept.iter().filter_map(|i| Some((*i, *all.get(*i)?))).collect(),
         None => all.into_iter().enumerate().collect(),
     })
@@ -125,7 +127,10 @@ impl Writer<'_> {
         let tables = tables(n, spot.did)?;
         let names = match tables[..] {
             [] => false,
-            [(_, only)] => only != n.nominal_relation,
+            // One that was left out is not told.
+            [(_, only)] => {
+                only != n.nominal_relation && spot.did.facts.kept.as_ref() != Some(&Vec::new())
+            }
             _ => true,
         };
         if names {

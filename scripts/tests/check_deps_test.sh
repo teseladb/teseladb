@@ -363,8 +363,8 @@ d=$(fixture sql-lock)
 sql_crate "$d" teseladb-sqlfn '#![forbid(unsafe_code)]' 'use std::sync::Mutex;'
 expect "a lock in a crate of the native SQL" "$d" 1 "crates/teseladb-sqlfn/src/lib.rs:2: .*\\(a lock in a hot-path crate\\)"
 d=$(fixture sql-io)
-sql_crate "$d" teseladb-sql '#![forbid(unsafe_code)]' 'use std::fs;'
-expect "I/O in a crate of the native SQL" "$d" 1 "crates/teseladb-sql/src/lib.rs:2: .*\\(forbidden I/O in a logic crate\\)"
+sql_crate "$d" teseladb-sqlexec '#![forbid(unsafe_code)]' 'use std::fs;'
+expect "I/O in a crate of the native SQL" "$d" 1 "crates/teseladb-sqlexec/src/lib.rs:2: .*\\(forbidden I/O in a logic crate\\)"
 d=$(fixture sql-columns)
 sql_crate "$d" teseladb-columns 'pub fn f() {}'
 expect "the columns crate may use unsafe code" "$d" 0 "^check-deps: OK$"

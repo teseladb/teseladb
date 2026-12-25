@@ -11,48 +11,34 @@
 pub const USER_AGENT: &str = "teseladb";
 
 pub mod admin;
-pub mod admin_apikeys;
+pub mod admin_fields;
 pub mod admin_http;
 pub mod admin_model_import;
 pub mod admin_models;
 pub mod admin_providers;
 pub mod admin_roles;
-pub mod admin_tenant_state;
-pub mod admin_tenants;
-pub mod archive_cleanup;
-pub mod archive_job;
+pub mod admin_zones;
 pub mod archive_keys;
-pub mod archive_metrics;
-pub mod archive_reads;
 pub mod at_rest;
 pub mod audit_log;
 pub mod authz_lease;
-pub mod backend;
 pub mod backup;
 pub mod balancer_refusals;
+mod basic_auth;
 pub mod catalog_ops;
 pub mod certs;
 pub mod checksums;
 pub mod cli;
-pub mod client_listener;
-mod client_session;
 pub mod client_tasks;
-mod client_xdp;
 pub mod clock;
-pub mod cluster_auth;
-pub mod clustertime_keys;
+pub mod cluster_parameters;
 pub mod config;
-pub mod config_db;
 pub mod coresm;
 pub mod data;
 pub mod data_wire;
 pub mod dev;
 pub mod diag;
-pub mod diagnostic_capture;
-pub mod embed_catalog;
-pub mod embed_driver;
 pub mod embed_infer;
-pub mod embed_leader;
 pub mod embed_metrics;
 pub mod embed_models;
 pub mod embed_outbound;
@@ -60,12 +46,12 @@ pub mod embed_prepare;
 pub mod embed_provider;
 pub mod embed_providers;
 pub mod embed_query;
-pub mod embed_ranges;
 pub mod embed_remote;
 pub mod embed_rerank;
 pub mod engine_jobs;
 pub mod enroll;
-pub mod fold_pool;
+mod enroll_start;
+pub mod error;
 pub mod forward;
 pub mod frames;
 pub mod hlc_bound;
@@ -87,14 +73,21 @@ pub mod local_zone;
 pub mod log;
 pub mod log_place;
 pub mod logic;
-pub mod lookup;
 pub mod lsm_stretch;
 pub mod mcp_stdio;
 pub mod memory;
 pub mod merges;
 pub mod meta2_ops;
+pub mod model_catalog;
+pub mod model_node;
+pub mod model_providers;
+pub mod model_store;
 pub mod node;
+pub mod node_client;
+pub mod node_handle;
 pub mod node_ports;
+pub mod node_presence;
+pub mod node_queries;
 mod node_undo;
 pub mod node_versions;
 pub mod node_voting;
@@ -107,44 +100,31 @@ pub mod pki;
 pub mod pressure;
 pub mod procs;
 pub mod published;
-pub mod pushed;
 pub mod ranges;
 pub mod rel;
 pub mod relocations;
 pub mod removals;
-pub mod replica_port;
 pub mod replicas;
-mod rest_embed;
 pub mod rest_executor;
-pub mod rollback;
 pub mod routes;
 pub mod rows_wire;
-pub mod search_builder;
-pub mod search_segments;
-pub mod sessions_ops;
+pub mod server_files;
+pub mod server_programs;
+pub mod service_config;
 pub mod shard_client;
 pub mod shard_port;
 pub mod shard_tls;
-pub mod slow_scans;
 pub mod spill;
-pub mod sql;
-pub mod sql_dist;
-pub mod sql_embed;
-pub mod sql_exchange;
-pub mod sql_filter_trace;
-pub mod sql_filters;
-pub mod sql_fragments;
-pub mod sql_host;
-pub mod sql_passages;
-pub mod sql_released;
-pub mod sql_rerank;
-pub mod sql_stage;
+pub mod sql_group;
 pub mod sql_thread;
+pub mod statement_models;
+#[cfg(test)]
+mod static_model_file;
 pub mod sts_client;
-pub mod tenant_limits;
-pub mod tenant_reading;
+pub mod temp_files;
 pub mod tls_port;
 pub mod transfer;
+pub mod txn_reaper;
 pub mod txn_wire;
 pub mod write_admission;
 
@@ -163,10 +143,10 @@ use std::time::Duration;
 use teseladb_io::engine::disk::DiskPlace;
 
 use crate::cli::{Command, StartOpts, USAGE, USAGE_EXIT};
-use crate::client_listener::ClientConfig;
 use crate::diag::ProcessConfig;
 use crate::log::{Format, Logger, json_string};
 use crate::node::{Node, NodeConfig, lock_dir};
+use crate::service_config::ServiceConfig;
 use teseladb_auth::audit::AuditType;
 use teseladb_bson::{Document, Value};
 
@@ -268,8 +248,7 @@ pub fn run(
         Command::DevMember(m) => dev::member(&m, out, stop),
         Command::Admin(o) => admin::run(&o, out, err),
         Command::Mcp(o) => {
-            let key = std::env::var(mcp_stdio::API_KEY_VAR).ok().filter(|k| !k.is_empty());
-            mcp_stdio::run(&o, &mut io::stdin().lock(), out, err, key)
+            mcp_stdio::run(&o, &mut io::stdin().lock(), out, err, |name| std::env::var(name).ok())
         }
         Command::Start(o) => {
             let argv = std::iter::once(PROGRAM.to_owned()).chain(redact_password(args)).collect();
@@ -305,14 +284,12 @@ pub fn node_config(o: &StartOpts) -> NodeConfig {
         advertise: o.advertise.clone(),
         admin_addr: o.admin_listen.to_string(),
         admin_listen: Some(o.admin_listen),
-        native_addr: format!("{}:{}", o.bind_ip, o.port),
+        native_addr: format!("{}:{}", o.sql_bind, o.sql_port),
         http: http_config(o),
         http_advertise: http_advertise(&o.http_bind, o.http_port),
-        sql: sql_config(o),
         rel: rel_config(o),
-        flight: flight_config(o),
         join: o.join.clone(),
-        client: Some(client_config(o)),
+        service: service_config(o),
         data_dir: Some(o.dbpath.clone()),
         tags: o.tags.clone(),
         non_voting: o.non_voting,
@@ -390,13 +367,18 @@ fn bind_addrs(bind: &str, port: u16) -> Vec<std::net::SocketAddr> {
         .collect()
 }
 
-/// The port of the BI tools of `teseladb start` (025 FR-070): each address of `--sql-bind` with `--bi-port`, without
-/// TLS until [`secure`] gives it the clients' port's; `None` with port 0.
-pub fn sql_config(o: &StartOpts) -> Option<crate::sql::listener::SqlPortConfig> {
-    (o.bi_port != 0).then(|| crate::sql::listener::SqlPortConfig {
-        addrs: bind_addrs(&o.sql_bind, o.bi_port),
-        tls: None,
-    })
+/// The hosts others reach the node by, comma separated, which its certificate names (013 FR-004, FR-005): the one of
+/// `--advertise` and those its ports for clients listen on.
+#[must_use]
+pub fn node_hosts(o: &StartOpts) -> String {
+    let given = [o.advertise.as_deref().unwrap_or(""), &o.bind_ip, &o.sql_bind, &o.http_bind];
+    let mut hosts: Vec<&str> = Vec::new();
+    for h in given.iter().flat_map(|list| list.split(',')).map(str::trim) {
+        if !h.is_empty() && !hosts.contains(&h) {
+            hosts.push(h);
+        }
+    }
+    hosts.join(",")
 }
 
 /// The port of the SQL sessions of `teseladb start` (036 FR-012): each address of `--sql-bind` with `--sql-port`,
@@ -409,18 +391,10 @@ pub fn rel_config(o: &StartOpts) -> Option<rel::RelPortConfig> {
             rules_file: o.sql_hba_file.clone(),
             password_file: o.sql_password_file.clone(),
             insecure: o.insecure,
+            allow_remote: o.insecure_allow_remote,
             password: None,
+            folder: None,
         },
-    })
-}
-
-/// The port of Flight SQL of `teseladb start` (025 FR-076): each address of `--sql-bind` with `--flight-port`, without
-/// TLS until [`secure`] gives it the clients' port's with HTTP/2 by ALPN; `None` with port 0.
-pub fn flight_config(o: &StartOpts) -> Option<crate::sql::flight::FlightPortConfig> {
-    (o.flight_port != 0).then(|| crate::sql::flight::FlightPortConfig {
-        addrs: bind_addrs(&o.sql_bind, o.flight_port),
-        tls: None,
-        settings: teseladb_http::server::Settings::default(),
     })
 }
 
@@ -437,48 +411,19 @@ pub fn http_advertise(bind: &str, port: u16) -> Option<String> {
     Some(if bracketed { format!("[{host}]:{port}") } else { format!("{host}:{port}") })
 }
 
-/// The clients' port of `teseladb start`: each address of `--bind_ip` (comma separated, names
-/// resolved) with `--port`. A name that does not resolve is left out; with none left the
-/// listener fails to start and says so.
-pub fn client_config(o: &StartOpts) -> ClientConfig {
-    use std::net::ToSocketAddrs;
-    let addrs = o
-        .bind_ip
-        .split(',')
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .flat_map(|h| {
-            (h, o.port).to_socket_addrs().map(Iterator::collect).unwrap_or_else(|_| Vec::new())
-        })
-        .collect::<Vec<_>>();
+/// What the ports of `teseladb start` share, before its PKI and its clients of other services are there.
+pub fn service_config(o: &StartOpts) -> ServiceConfig {
     let process = ProcessConfig {
         argv: o.argv.clone(),
         parsed: parsed_options(o).to_bytes().unwrap_or_default(),
         dbpath: Some(o.dbpath.clone()),
     };
-    ClientConfig {
+    ServiceConfig {
         max_connections: o.max_conns,
-        compressors: o.compressors.clone(),
-        test_commands: o.test_commands,
-        redact_client_log_data: o.redact_client_log_data,
-        javascript_enabled: !o.no_scripting,
-        audit_authorization_success: o.audit.authorization_success.unwrap_or(false),
-        ocsp_enabled: !o.tls.ocsp_disabled,
-        use_internal_authz_for_x509: o.use_internal_authz_for_x509,
-        cluster_auth_mode: cluster_auth::mode_or_undefined(o),
-        tls_outgoing: cluster_auth::outgoing_tls(o),
-        transaction_lifetime_secs: o.transaction_lifetime_secs,
-        max_concurrent_transactions: o.max_concurrent_transactions,
-        startup: o.startup_parameters.clone(),
         process,
         mechanisms: o.mechanisms.clone(),
-        archive: o.archive_url.as_ref().map(|url| crate::archive_job::ArchiveConfig {
-            url: url.clone(),
-            insecure: o.insecure,
-            fips: o.tls.fips_mode,
-            ..crate::archive_job::ArchiveConfig::default()
-        }),
-        ..ClientConfig::new(addrs)
+        redact_client_log_data: o.redact_client_log_data,
+        ..ServiceConfig::default()
     }
 }
 
@@ -518,14 +463,10 @@ pub fn parsed_options(o: &StartOpts) -> Document {
         let text = || Value::from(raw.as_str());
         let entries: Vec<(Vec<&str>, Value)> = match name.as_str() {
             "bind_ip" => vec![(vec!["net", "bindIp"], text())],
-            "port" => vec![(vec!["net", "port"], Value::Int32(i32::from(o.port)))],
             "maxConns" => vec![(
                 vec!["net", "maxIncomingConnections"],
                 Value::Int64(i64::try_from(o.max_conns).unwrap_or(i64::MAX)),
             )],
-            "networkMessageCompressors" => {
-                vec![(vec!["net", "compression", "compressors"], text())]
-            }
             "dbpath" => {
                 vec![(vec!["storage", "dbPath"], Value::from(o.dbpath.display().to_string()))]
             }
@@ -610,12 +551,6 @@ pub fn parsed_options(o: &StartOpts) -> Document {
             cli::REDACT_CLIENT_LOG_DATA => {
                 vec![(vec!["security", "redactClientLogData"], Value::Boolean(true))]
             }
-            cli::NO_SCRIPTING => {
-                vec![(vec!["security", "javascriptEnabled"], Value::Boolean(false))]
-            }
-            cli::JAVASCRIPT_ENABLED => {
-                vec![(vec!["security", "javascriptEnabled"], Value::Boolean(raw == "true"))]
-            }
             "setParameter" => {
                 let (k, v) = raw.split_once('=').unwrap_or((raw.as_str(), ""));
                 vec![(vec!["setParameter", k], Value::from(v))]
@@ -650,26 +585,6 @@ fn with_path(mut d: Document, path: &[&str], v: Value) -> Document {
     }
 }
 
-/// The monotonic clock in milliseconds since the process started: the clock of a JavaScript
-/// call's deadline (016 FR-007).
-fn js_clock_ms() -> u64 {
-    u64::try_from(backend::process_start().elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-/// The wait of `sleep(ms)` in a JavaScript call: its thread sleeps, as on a reference replica set
-/// member.
-fn js_sleep(ms: u64) {
-    // A command on a shard parks its engine thread; any other thread sleeps (023 FR-018).
-    teseladb_io::engine::wait::sleep(std::time::Duration::from_millis(ms));
-}
-
-/// What the JavaScript calls of a server read from the process: the clock of their deadline and
-/// the wait of `sleep` (016 FR-007), for `teseladb start` and `teseladb dev` alike.
-pub(crate) fn install_js_host() {
-    teseladb_wire::commands::js::set_clock(js_clock_ms);
-    teseladb_wire::commands::js::set_sleeper(js_sleep);
-}
-
 /// The user id of `root`.
 const ROOT_UID: u32 = 0;
 /// The reference server's startup warning for a process run as `root`, and its identifier.
@@ -684,7 +599,6 @@ pub fn start(
     err: &mut dyn Write,
     stop: &dyn Fn() -> bool,
 ) -> i32 {
-    install_js_host();
     let log = match log_output(o) {
         Ok(w) => std::sync::Arc::new(Logger::to(o.log_level, o.log_format, w)),
         Err(e) => {
@@ -700,13 +614,7 @@ pub fn start(
     if teseladb_sys::effective_uid() == ROOT_UID {
         log.warn(RUNNING_AS_ROOT, &[("id", &RUNNING_AS_ROOT_ID)]);
     }
-    // `--keyFile` and `--clusterAuthMode`, checked as the reference server checks them (013
-    // FR-034).
-    if let Err(e) = cluster_auth::mode(o) {
-        let _ = writeln!(err, "teseladb: {e}");
-        return 1;
-    }
-    for (option, effect) in cluster_auth::relaxations(o) {
+    if let Some((option, effect)) = tls_port::relaxation(o.tls.mode) {
         log.warn("not secure by default", &[("option", &option), ("effect", &effect)]);
     }
     let lock = match lock_dir(&o.dbpath) {
@@ -741,8 +649,7 @@ pub fn start(
     let kmip_key = kmip.as_ref().map(|m| &m.key);
     let mut cfg = node_config(o);
     sql_thread::set_stack_size(o.sql_stack_size);
-    // The cache of embedded queries of each core (026 FR-040).
-    embed_query::set_capacity(o.embed.query_cache_bytes_per_core);
+    statement_models::set_step_tokens(o.embed.step_tokens);
     // The networks and the mode of the connections to the embedding providers (026 FR-063).
     match embed_outbound::allowed_networks(&o.embed.provider_allowed_networks) {
         Ok(allowed) => embed_provider::configure(allowed, o.tls.fips_mode),
@@ -751,10 +658,6 @@ pub fn start(
             return 1;
         }
     }
-    // The memory a document's embedding job keeps from one text to the next (026 FR-028, FR-049).
-    search_builder::set_job_memory(o.embed.job_memory_bytes);
-    // How long an error of a provider's whole index repeats before the index turns FAILED (026 FR-069).
-    embed_driver::set_fail_after(o.embed.provider_fail_after);
     let steps = log.clone();
     cfg.startup_log = node::StartupLog::new(move |msg, fields| steps.info(msg, fields));
     if o.insecure {
@@ -830,21 +733,15 @@ pub fn start(
     } else {
         None
     };
-    if let Some(client) = cfg.client.as_mut() {
-        client.audit.clone_from(&audit);
-        client.ldap = ldap;
-        client.sts = sts;
-        client.oidc = oidc;
-        client.kerberos = kerberos;
-    }
+    cfg.service.audit.clone_from(&audit);
+    cfg.service.ldap = ldap;
+    cfg.service.sts = sts;
+    cfg.service.oidc = oidc;
+    cfg.service.kerberos = kerberos;
     let data = o.dbpath.clone();
     // The engine's files and O_DIRECT (012 FR-003, 023 FR-010): the engine runs every core's
     // disk; `--direct-io` (`NodeConfig::files`, set above) says what it does where the file
     // system has no O_DIRECT.
-    // The clients' port runs on the engine's shards (023 FR-018); AF_XDP as asked (FR-021).
-    if let Some(client) = cfg.client.as_mut() {
-        client.xdp.clone_from(&o.net_xdp);
-    }
     // Every core's disk is rooted at the data directory.
     cfg.shared_files = true;
     let node = match Node::start(cfg, DiskPlace::Files(data.clone()), Some(lock)) {
@@ -952,11 +849,18 @@ fn secure(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    let params = pki::PkiParams { now, node_names: pki::node_names(&o.bind_ip) };
-    if let Some(token) = o.enroll_token.as_ref().filter(|_| pki::absent(&o.dbpath)) {
+    let params = pki::PkiParams { now, node_names: pki::node_names(&node_hosts(o)) };
+    if let Some(token) = o.enroll_token.as_ref().filter(|_| pki::unenrolled(&o.dbpath)) {
         let at = o.join.join(",");
         log.info("enrolling with the cluster", &[("join", &at.as_str())]);
-        enroll_node(o, &token.0, &mut random)?;
+        let enrollment = enroll_start::Enrollment {
+            token: &token.0,
+            seeds: &o.join,
+            names: node_hosts(o),
+            dir: &o.dbpath,
+            fips: o.tls.fips_mode,
+        };
+        enroll_start::enroll(&enrollment, enroll_start::DEADLINE, log, &mut random)?;
         log.info("enrolled", &[]);
     }
     // The bootstrap directory counts only on the first start (013 FR-035).
@@ -1001,25 +905,15 @@ fn secure(
     if let Some(h) = cfg.http.as_mut() {
         h.tls = Some(tls.clone());
     }
-    // The ports of the SQL speak TLS as the clients' port does (025 FR-070, FR-076): Flight SQL is gRPC over HTTP/2.
-    if let Some(s) = cfg.sql.as_mut() {
-        s.tls = Some(tls.clone());
-    }
+    // The port of the SQL sessions speaks TLS with the same certificate (036 FR-012).
     if let Some(r) = cfg.rel.as_mut() {
         r.tls = Some(tls.clone());
         r.access.password = pki::root_password(&o.dbpath).map_err(|e| e.to_string())?;
-    }
-    if let Some(f) = cfg.flight.as_mut() {
-        f.tls = Some(tls.with_alpn(&[b"h2".to_vec()]));
+        r.access.folder = Some(o.dbpath.clone());
     }
     cfg.root_user = pki::root_user(&o.dbpath, &mut random).map_err(|e| e.to_string())?;
-    cfg.client = Some(ClientConfig {
-        tls,
-        auth: true,
-        certificates: Some(certificates),
-        ..client_config(o)
-    });
-    cfg.clustertime_sealer = teseladb_auth::clustertime::KeySealer::new(&pki.master_key.0);
+    cfg.service =
+        ServiceConfig { tls, auth: true, certificates: Some(certificates), ..service_config(o) };
     let encryption = at_rest::from_opts(&o.at_rest, kmip_key, Some(&pki.master_key.0))?;
     encrypt(cfg, encryption, Some(&pki.master_key.0));
     cfg.peer_tls = Some(peer_tls);
@@ -1059,100 +953,57 @@ fn encrypt(
     encryption: Option<teseladb_crypto::at_rest::Encryption>,
     cluster: Option<&[u8; 32]>,
 ) {
-    // The cold tier's objects are sealed with the cluster's archive keys, which this ring wraps
-    // for the node and the PKI's derived ring for every node (025 FR-066, `archive_keys`).
-    if let Some(a) = cfg.client.as_mut().and_then(|c| c.archive.as_mut()) {
-        // Every node with a PKI has the shared ring, one without encryption at rest too: it takes
-        // the keys through it, reads and seals the objects with them.
-        let mode =
-            encryption.as_ref().map_or(teseladb_crypto::at_rest::CipherMode::Gcm, |e| e.0.mode());
-        a.shared = cluster.map(|c| crate::archive_keys::shared_ring(c, mode));
-        a.encryption = encryption.clone();
-    }
     // The keys of the embedding providers are sealed with the same archive keys (026 FR-063, 013 FR-040), whether
     // the node has a cold tier or not.
-    if let Some(c) = cfg.client.as_mut() {
-        let mode =
-            encryption.as_ref().map_or(teseladb_crypto::at_rest::CipherMode::Gcm, |e| e.0.mode());
-        c.provider_keys = Some(crate::embed_providers::ProviderRings {
-            own: encryption.clone(),
-            shared: cluster.map(|k| crate::archive_keys::shared_ring(k, mode)),
-            keys: crate::archive_keys::KeyCell::default(),
-        });
-    }
+    let mode =
+        encryption.as_ref().map_or(teseladb_crypto::at_rest::CipherMode::Gcm, |e| e.0.mode());
+    cfg.service.provider_keys = Some(crate::embed_providers::ProviderRings {
+        own: encryption.clone(),
+        shared: cluster.map(|k| crate::archive_keys::shared_ring(k, mode)),
+        keys: crate::archive_keys::KeyCell::default(),
+    });
     cfg.lsm.encryption = encryption.clone();
     cfg.storage.encryption = encryption;
-}
-
-/// Enrolls this node (013 FR-005): steps 1 to 3 of `pki-and-enrollment.md` against the first
-/// address of `--join`, then the PKI goes to the data directory. A failure names its step and
-/// leaves the directory without a PKI.
-fn enroll_node(
-    o: &StartOpts,
-    text: &str,
-    random: &mut dyn FnMut(&mut [u8]) -> std::io::Result<()>,
-) -> Result<(), String> {
-    use teseladb_tls::{ClientConfig, Trust};
-    let token = enroll::Token::parse(text).map_err(|e| e.to_string())?;
-    if o.join.is_empty() {
-        return Err("--enroll-token needs --join <ip:port>".to_owned());
-    }
-    let mut seed = [0u8; enroll::KEY_RANDOM_LEN];
-    random(&mut seed).map_err(|e| e.to_string())?;
-    let node_key =
-        teseladb_x509::PrivateKey::generate_ec(teseladb_crypto::ec::NamedCurve::P256, &seed)
-            .map_err(|_| enroll::EnrollError::Key.to_string())?;
-    seed.fill(0);
-    let names: Vec<String> =
-        o.bind_ip.split(',').map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned).collect();
-    let req = teseladb_io::peer::EnrollRequest {
-        token_id: token.id,
-        secret: token.secret,
-        name: names.join(","),
-        public_key: node_key.public_key().to_spki(),
-    };
-    let trust = Trust { pinned: Some(token.fingerprint), ..Trust::anchors(Vec::new()) };
-    let client = ClientConfig::new(trust);
-    let client = std::sync::Arc::new(if o.tls.fips_mode { client.fips() } else { client });
-    // `--join` is a list of seeds: the first that accepts the request enrolls the node, so a seed that is gone does not
-    // stop it while another answers. Each seed's failure goes in the error when none accepts.
-    let mut failures = Vec::new();
-    let mut accepted = None;
-    for addr in &o.join {
-        match teseladb_io::handshake::request_enroll(addr, &req, &client) {
-            Ok(Ok(a)) => {
-                accepted = Some(a);
-                break;
-            }
-            Ok(Err(e)) => failures.push(format!("enrollment, step 3 ({addr} refused it): {e}")),
-            Err(e) => failures
-                .push(format!("enrollment, steps 1-2 (TLS with {addr} and the request): {e}")),
-        }
-    }
-    let accepted = accepted.ok_or_else(|| failures.join("; "))?;
-    let bad = |what: &str| format!("enrollment, step 3: the answer {what}");
-    let ca = teseladb_x509::Certificate::from_der(&accepted.ca).map_err(|_| bad("has no CA"))?;
-    if enroll::fingerprint(&ca) != token.fingerprint {
-        return Err(bad("names another CA"));
-    }
-    let cert = teseladb_x509::Certificate::from_der(&accepted.certificate)
-        .map_err(|_| bad("has no certificate"))?;
-    if cert.public_key != node_key.public_key() || cert.verify_signed_by(&ca.public_key).is_err() {
-        return Err(bad("has a certificate that is not this node's"));
-    }
-    let (master, ca_key) =
-        enroll::open_sealed(&node_key, &accepted.sealed).map_err(|e| e.to_string())?;
-    pki::write_enrolled(&o.dbpath, &master, &ca, &ca_key, &node_key, &cert, random)
-        .map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 fn display(p: Option<&Path>) -> String {
     p.map_or_else(String::new, |p| p.display().to_string())
 }
 
-/// Waits for the node to be ready, prints the ready line and runs until `stop()`; gives up if
-/// the cluster is not ready within `ready_timeout`.
+/// Tells in the log what the port of SQL waits for before it takes sessions.
+#[derive(Default)]
+struct SqlWait(Option<(&'static str, std::time::Instant)>);
+
+impl SqlWait {
+    /// Whether it takes them already. If not, what it waits for goes to the log the first time, when it is another thing
+    /// and every [`node::READY_REPORT`].
+    fn is_over(&mut self, node: &Node, log: &Logger) -> bool {
+        let Some(cause) = node.rel_waits_for() else { return true };
+        let told = |&(last, at): &(&str, std::time::Instant)| {
+            last == cause && at.elapsed() < node::READY_REPORT
+        };
+        if !self.0.as_ref().is_some_and(told) {
+            log.info("SQL does not take sessions yet", &[("waiting_for", &cause)]);
+            self.0 = Some((cause, std::time::Instant::now()));
+        }
+        false
+    }
+}
+
+/// Says that the node is ready: its line, and in the log.
+fn announce(node: &Node, format: Format, log: &Logger, out: &mut dyn Write) {
+    let id = node.node_id().0;
+    // The address the other nodes call, the one a `--join` of another node gives.
+    let peer = node.advertised_peer().to_owned();
+    let _ = out.write_all(ready_line(format, id, &node.cluster_id(), &peer).as_bytes());
+    let _ = out.flush();
+    log.info("node ready", &[("node_id", &id), ("cores", &node.cores())]);
+    log::mark_started();
+}
+
+/// Waits for the cluster, prints the ready line once the port of SQL, if the node has one, takes sessions, and runs until
+/// `stop()`; gives up if the cluster is not ready within `ready_timeout`. SQL has no time of its own: a node that ended
+/// halfway through the databases would have to make them again.
 pub fn serve(
     node: Node,
     format: Format,
@@ -1179,23 +1030,21 @@ pub fn serve(
         node.stop();
         return 1;
     }
-    let id = node.node_id().0;
-    // The address the other nodes call, the one a `--join` of another node gives.
-    let peer = node.advertised_peer().to_owned();
-    let _ = out.write_all(ready_line(format, id, &node.cluster_id(), &peer).as_bytes());
-    let _ = out.flush();
-    log.info("node ready", &[("node_id", &id), ("cores", &node.cores())]);
     // Where the cores run (012 FR-006): every shard is pinned or none is (`engine::shard_cpus`).
     let cpus: Vec<String> = node.cpus().iter().flatten().map(ToString::to_string).collect();
     if !cpus.is_empty() {
         log.info("cores' CPUs", &[("cpus", &cpus.join(","))]);
     }
-    log::mark_started();
-    for a in node.client_addrs() {
-        log.info("clients' port", &[("addr", &a.to_string())]);
+    for a in node.rel_addrs() {
+        log.info("port of SQL", &[("addr", &a.to_string())]);
     }
     if let Some(a) = node.admin_addr() {
         log.info("administration port", &[("addr", &a.to_string())]);
+    }
+    let mut sql = SqlWait::default();
+    let mut announced = sql.is_over(&node, log);
+    if announced {
+        announce(&node, format, log, out);
     }
     // Whether this node votes in Group 0, and whether it leads the data range, are logged when
     // they change, and so is its role in the data range with its term, which shows how an
@@ -1203,6 +1052,10 @@ pub fn serve(
     let (mut voter, mut leading) = (false, false);
     let mut role = None;
     while !stop() && !node.shutdown_requested() {
+        if !announced && sql.is_over(&node, log) {
+            announced = true;
+            announce(&node, format, log, out);
+        }
         // As the cores published them at their last tick: asking the cores every 50 ms kept
         // core 0 and the data range's core from resting (H-039).
         let (group0, data) = node.roles();
@@ -1228,31 +1081,9 @@ pub fn serve(
         std::thread::sleep(STOP_POLL);
     }
     crate::log::drain(log);
-    quiesce(&node, log, QUIESCE_LONGEST, QUIESCE_QUIET);
     log.info("stopping", &[]);
     node.stop();
     0
-}
-
-/// The longest quiesce period of a stop: the reference router's default for a signal, 15 s.
-pub const QUIESCE_LONGEST: Duration = Duration::from_secs(15);
-/// The quiesce period ends earlier once no client has started a command other than the
-/// handshake for this long: the drivers learnt from their `hello` that the node stops.
-pub const QUIESCE_QUIET: Duration = Duration::from_secs(1);
-
-/// The quiesce period of a stop (007 FR-027): the drivers' monitors get `ShutdownInProgress` and
-/// stop choosing the node while its connections still answer, so that none of them closes under
-/// a command a driver is starting, which some drivers then wait for forever. It lasts until no
-/// client started a command other than the handshake for `quiet`, and never past `longest`.
-pub fn quiesce(node: &Node, log: &Logger, longest: Duration, quiet: Duration) {
-    let started = std::time::Instant::now();
-    node.quiesce();
-    log.info("quiesce", &[]);
-    while started.elapsed() < longest && node.quiet_for() < quiet {
-        std::thread::sleep(STOP_POLL.min(quiet));
-    }
-    let took = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    log.info("quiesce ended", &[("ms", &took)]);
 }
 
 #[cfg(test)]

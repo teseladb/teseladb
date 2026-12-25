@@ -6,7 +6,7 @@ use std::rc::Rc;
 use teseladb_rel_core::services::{EndHook, Isolation, Snapshot, TxnModes, WaitPolicy};
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, Txn};
 use teseladb_rel_nodes::hooks::StatementContext;
-use teseladb_rel_txn::service::Txns;
+use teseladb_rel_txn::service::{Snap, Txns};
 
 use crate::logical::origin;
 use crate::node::{activity, leases};
@@ -30,6 +30,14 @@ pub(crate) fn keeps_snapshot(s: &mut Session) -> bool {
 /// The transactions of the session over the ranges, which have to say that they go on.
 #[derive(Default)]
 pub(crate) struct Beats(pub Option<Rc<Txns>>);
+
+/// The transaction of the session has begun: its channel says that it goes on while it lasts.
+pub(crate) fn keep_alive(s: &mut Session) -> SqlResult<()> {
+    let Some(txns) = s.slot::<Beats>().0.clone() else { return Ok(()) };
+    let client = txns.client(s)?;
+    channel::of(s)?.keep_alive(Some(client));
+    Ok(())
+}
 
 /// The level of the variables of a transaction that is in no other.
 const TOP: usize = 1;
@@ -77,10 +85,7 @@ impl Txn for SessionTxn {
         channel::of(s)?.transaction_started(timeout, within);
         s.slot::<HasRead>().0 = false;
         self.0.begin(s, isolation, read_only, deferrable)?;
-        if let Some(txns) = s.slot::<Beats>().0.clone() {
-            let client = txns.client(s)?;
-            channel::of(s)?.keep_alive(Some(client));
-        }
+        keep_alive(s)?;
         activity::begin(s);
         guc::begin_level(s);
         Ok(())
@@ -151,10 +156,16 @@ impl Txn for SessionTxn {
     }
 
     fn statement_snapshot(&self, s: &mut Session) -> SqlResult<Snapshot> {
-        if !std::mem::replace(&mut s.slot::<HasRead>().0, true) {
-            activity::reads(s);
+        if std::mem::replace(&mut s.slot::<HasRead>().0, true) {
+            return self.0.statement_snapshot(s);
         }
-        self.0.statement_snapshot(s)
+        activity::reads(s);
+        let snapshot = self.0.statement_snapshot(s)?;
+        // One of another service has no mark: the session goes on as if it read from before every one.
+        if let Ok(snap) = Snap::of(&snapshot) {
+            activity::reads_from(s, snap.mark.name());
+        }
+        Ok(snapshot)
     }
 
     fn push_snapshot(&self, s: &mut Session, snapshot: Snapshot) {
@@ -229,7 +240,11 @@ impl Txn for SessionTxn {
     }
 
     fn join(&self, s: &mut Session, shared: &[u8]) -> SqlResult<()> {
-        self.0.join(s, shared)
+        channel::of(s)?.transaction_started(0, false);
+        self.0.join(s, shared)?;
+        activity::begin(s);
+        guc::begin_level(s);
+        Ok(())
     }
 
     fn catalog_snapshot(&self, s: &mut Session) -> SqlResult<Snapshot> {
@@ -262,6 +277,8 @@ impl Txn for SessionTxn {
     }
 
     fn import_snapshot(&self, s: &mut Session, id: &str) -> SqlResult<()> {
+        // Its owner may end before the first statement here says from when it reads.
+        activity::reads_from(s, activity::TAKING);
         self.0.import_snapshot(s, id)
     }
 

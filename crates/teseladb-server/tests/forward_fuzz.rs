@@ -14,7 +14,6 @@ use teseladb_server::data_wire::{
 };
 use teseladb_server::forward::{Fetch, FetchReply, Request};
 use teseladb_types::{GroupId, NodeId, Rng};
-use teseladb_wire::commands::write_block::WriteGate;
 
 fn requests() -> Vec<RemoteReq> {
     let at = Hlc { physical: 7, logical: 1 };
@@ -26,15 +25,6 @@ fn requests() -> Vec<RemoteReq> {
             concern: ReadConcern::Majority,
             backward: false,
         },
-        RemoteReq::FollowerScan {
-            start: vec![1],
-            end: vec![],
-            limit: 3,
-            max_stale_ms: Some(90_000),
-            nodes: vec![(NodeId(2), false), (NodeId(1), true)],
-            backward: false,
-            at: None,
-        },
         // Backward scans (H-003) go under tags of their own.
         RemoteReq::Scan {
             start: vec![1],
@@ -42,25 +32,6 @@ fn requests() -> Vec<RemoteReq> {
             limit: 1,
             concern: ReadConcern::Local,
             backward: true,
-        },
-        RemoteReq::FollowerScan {
-            start: vec![],
-            end: vec![5],
-            limit: 2,
-            max_stale_ms: None,
-            nodes: vec![(NodeId(3), true)],
-            backward: true,
-            at: None,
-        },
-        // A SQL statement's scan at its mark (025 T074b), under tags of its own.
-        RemoteReq::FollowerScan {
-            start: vec![1],
-            end: vec![5],
-            limit: 2,
-            max_stale_ms: None,
-            nodes: vec![(NodeId(3), false)],
-            backward: false,
-            at: Some(at),
         },
         RemoteReq::Read { key: vec![1, 2, 3], at: Some(at) },
         RemoteReq::Read { key: vec![], at: None },
@@ -108,7 +79,6 @@ fn forwards() -> Vec<Request> {
         Request::Rebuild(GroupId(9)),
         Request::MergeProbe { range: GroupId(5), merge: 12 },
         Request::Meta2 { group: GroupId(7), entry: vec![1, 2, 3] },
-        Request::Gate(WriteGate { fsync_locks: 2, user_writes_blocked: true }),
     ]
 }
 

@@ -6,6 +6,7 @@ use teseladb_rel_session::stat;
 use teseladb_rel_txn::deadlock::Wait;
 use teseladb_rel_txn::locks::Object;
 
+use crate::core::Coming;
 use crate::statements::Client;
 
 fn check(c: &mut Client, cases: &[(&str, &str)]) {
@@ -108,7 +109,7 @@ fn who_waits_for_a_lock_says_its_kind() {
         (Object::Transaction { xid: 9 }, "transactionid"),
         (Object::Virtual { xid: (4, 2) }, "virtualxid"),
     ] {
-        let wait = Wait { object, mode: 8, on: Vec::new(), since_ms: 0, dying: false };
+        let wait = Wait { object, mode: 8, on: Vec::new(), since_ms: 0, dying: false, older: None };
         c.nodes.0[0].borrow_mut().waiting(other, Some(wait), 0);
         let row = format!("wait_event_type|wait_event\nLock|{name}\n[SELECT 1]\n");
         assert_eq!(seen(&mut c), row);
@@ -417,4 +418,122 @@ fn a_table_that_is_written_again_has_the_same_rows() {
     let look = "select pg_stat_get_numscans(o) s, pg_stat_get_tuples_returned(o) r, \
                 pg_stat_get_tuples_inserted(o) i from (select 't'::regclass::oid o) x";
     check(&mut c, &[(look, "s|r|i\n1|2|2\n[SELECT 1]\n")]);
+}
+
+/// There are no workers to have here, so only what is asked for is counted.
+#[test]
+fn a_database_counts_the_workers_its_statements_ask_for() {
+    let mut c = Client::new();
+    c.send("create table t (a int); insert into t select generate_series(1, 100)");
+    let read = "select parallel_workers_to_launch, parallel_workers_launched from pg_stat_database where datname = current_database()";
+    let is = |wanted: u32| {
+        format!("parallel_workers_to_launch|parallel_workers_launched\n{wanted}|0\n[SELECT 1]\n")
+    };
+    assert_eq!(c.send(read), is(0));
+    c.send("set debug_parallel_query = on; set max_parallel_workers_per_gather = 2");
+    c.send("set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0");
+    let ask = "select count(*) from t";
+    let plan = c.send(&format!("explain (costs off) {ask}"));
+    assert!(plan.contains("Workers Planned: 2"), "{plan}");
+    assert_eq!(c.send(ask), "count\n100\n[SELECT 1]\n");
+    c.send("reset debug_parallel_query; set max_parallel_workers_per_gather = 0");
+    c.send("select pg_stat_force_next_flush()");
+    assert_eq!(c.send(read), is(2));
+}
+
+// The expected output of stats.sql of the reference.
+#[test]
+fn a_checkpoint_says_what_is_wrong_with_it_and_is_counted() {
+    let mut c = Client::new();
+    let wrong = c.send("checkpoint (wrong)");
+    assert!(wrong.contains("unrecognized CHECKPOINT option \"wrong\""), "{wrong}");
+    let wrong = c.send("checkpoint (mode wrong)");
+    let text = "unrecognized value for CHECKPOINT option \"mode\": \"wrong\"";
+    assert!(wrong.contains(text), "{wrong}");
+    for good in ["checkpoint", "checkpoint (mode fast, flush_unlogged false)"] {
+        assert_eq!(c.send(good), "[CHECKPOINT]\n");
+    }
+    let count = "select num_requested, num_done from pg_stat_checkpointer";
+    assert_eq!(c.send(count), "num_requested|num_done\n2|2\n[SELECT 1]\n");
+    c.send("create role other; set role other");
+    let denied = c.send("checkpoint");
+    assert!(denied.contains("permission denied to execute CHECKPOINT command"), "{denied}");
+    c.send("reset role; grant pg_checkpoint to other; set role other");
+    assert_eq!(c.send("checkpoint"), "[CHECKPOINT]\n");
+}
+
+#[test]
+fn what_is_dropped_leaves_nothing_counted() {
+    let mut c = Client::new();
+    c.send("set track_functions = 'all'; create table t (a int); create sequence q");
+    c.send("create function f() returns int language plpgsql as 'begin return 1; end'");
+    c.send("create index i on t (a)");
+    let number = |c: &mut Client, of: &str| {
+        let answer = c.send(&format!("select {of}::oid::int n"));
+        answer.lines().nth(1).unwrap_or_default().to_owned()
+    };
+    let calls = |n: &str| format!("n\n{n}\n[SELECT 1]\n");
+    let f = number(&mut c, "'f'::regproc");
+    let of_f = format!("select pg_stat_get_function_calls({f}) n");
+    c.send("begin; select f()");
+    assert_eq!(c.send(&of_f), calls("0"), "it was called and not told");
+    c.send("commit");
+    assert_eq!(c.send(&of_f), calls("1"));
+    c.send("begin; drop function f(); rollback");
+    assert_eq!(c.send(&of_f), calls("1"));
+    c.send("begin; savepoint a; drop function f(); commit");
+    assert_eq!(c.send(&of_f), calls("null"));
+
+    let t = number(&mut c, "'t'::regclass");
+    c.send("begin; insert into t values (1); drop table t");
+    let rows = c.send(&format!("select pg_stat_get_xact_tuples_inserted({t}) n"));
+    assert_eq!(rows, calls("0"));
+    c.send("rollback; set enable_seqscan = off");
+
+    let have = |c: &mut Client, of: &str| {
+        c.send(&format!("select pg_stat_have_stats('relation', 5, {of}) n"))
+    };
+    c.send("begin; create index j on t (a)");
+    let j = number(&mut c, "'j'::regclass");
+    c.send("drop index i; select a from t where a = 3");
+    assert_eq!(have(&mut c, &j), calls("t"));
+    c.send("rollback");
+    assert_eq!(have(&mut c, &j), calls("f"));
+
+    let q = number(&mut c, "'q'::regclass");
+    c.send(&format!("select pg_stat_reset_single_table_counters({q})"));
+    let at = "select stats_reset is not null n from pg_statio_all_sequences where relname = 'q'";
+    assert_eq!(c.send(at), calls("t"));
+}
+
+#[test]
+fn what_was_read_is_forgotten_when_it_lasts_otherwise() {
+    let mut c = Client::new();
+    let there = "select pg_stat_get_snapshot_timestamp() is not null n";
+    c.send("begin; set local stats_fetch_consistency = snapshot");
+    c.send("select pg_stat_get_function_calls(0)");
+    assert_eq!(c.send(there), "n\nt\n[SELECT 1]\n");
+    c.send("set local stats_fetch_consistency = none");
+    assert_eq!(c.send(there), "n\nf\n[SELECT 1]\n");
+    let wrong = c.send("rollback; select pg_stat_have_stats('recovery_prefetch', 0, 0)");
+    assert!(wrong.contains("invalid statistics kind: \"recovery_prefetch\""), "{wrong}");
+    c.send("select pg_stat_reset_shared('recovery_prefetch')");
+    let at = "select stats_reset is not null n from pg_stat_recovery_prefetch";
+    assert_eq!(c.send(at), "n\nt\n[SELECT 1]\n");
+}
+
+#[test]
+fn a_session_that_sleeps_says_it() {
+    let mut c = Client::new();
+    let (mut other, pid) = (c.another(), c.backend());
+    let look = format!(
+        "select state, wait_event_type t, wait_event e from pg_stat_activity where pid = {pid}"
+    );
+    let asked = look.clone();
+    let sees =
+        move || assert_eq!(other.send(&asked), "state|t|e\nactive|Timeout|PgSleep\n[SELECT 1]\n");
+    c.port.coming.borrow_mut().push_back((0, Coming::Run(Box::new(sees))));
+    c.send("select pg_sleep(0.2)");
+    assert!(c.port.coming.borrow().is_empty(), "somebody looked while it slept");
+    assert_eq!(c.send(&look), "state|t|e\nactive|null|null\n[SELECT 1]\n");
 }

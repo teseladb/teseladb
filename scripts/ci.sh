@@ -70,7 +70,6 @@ gate "2. CLDR 29 data (D-043)" scripts/fetch-pinned.sh scripts/unicode-cldr.sha2
 gate "2. ICU 57.1 collation data (D-043)" scripts/fetch-pinned.sh scripts/icu-coll.sha256
 gate "2. Unicode 16.0 data of the regex engine (D-049)" scripts/fetch-pinned.sh crates/teseladb-regex/unicode/ucd.sha256
 gate "2. PCRE2 10.43 test data (006 T058)" scripts/fetch-pinned.sh crates/teseladb-regex/tests/pcre2.sha256
-gate "2. test262 subset of the JavaScript engine (016 T002)" scripts/fetch-pinned.sh crates/teseladb-js/tests/test262.sha256
 gate "2. Unicode 15.1 data of the search analyzers (011)" scripts/fetch-pinned.sh scripts/unicode-search.sha256
 gate "2. Unicode 12.1 data of the standard tokenizer (011)" scripts/fetch-pinned.sh scripts/unicode-tokenizer.sha256
 gate "2. emoji 12.1 data of the standard tokenizer (011)" scripts/fetch-pinned.sh scripts/unicode-emoji-tokenizer.sha256
@@ -197,7 +196,6 @@ gate "2. tests of miri-columns" scripts/tests/miri_columns_test.sh
 gate "2. tests of the check of the release images" scripts/tests/check_image_test.sh
 gate "2. tests of the GitHub release" scripts/tests/github_release_test.sh
 gate "2. tests of the local image of the node" scripts/tests/local_image_test.sh
-gate "2. tests of the rolling upgrade's check" scripts/tests/upgrade_check_test.sh
 gate "2. tests of test-x86_64" scripts/tests/test_x86_64_test.sh
 gate "2. tests of the platform check of the install script" scripts/tests/install_platform_test.sh
 gate "2. tests of final-phase" scripts/tests/final_phase_test.sh

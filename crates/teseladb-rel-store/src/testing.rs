@@ -9,8 +9,8 @@ use teseladb_rel_core::ids::pg_type::OIDOID;
 use teseladb_rel_core::ids::{pg_attribute, pg_class, pg_constraint, pg_database, pg_index};
 use teseladb_rel_core::relation::{ElementLayout, TypeInfo};
 use teseladb_rel_core::services::{
-    Direction, EndHook, Isolation, RowId, ScanKey, ScanSpec, Snapshot, StoredRow, WaitPolicy,
-    WriteOutcome,
+    Change, Direction, EndHook, Isolation, RowId, ScanKey, ScanSpec, Snapshot, StoredRow,
+    WaitPolicy, WriteOutcome,
 };
 use teseladb_rel_core::{
     CacheId, Catalog, Datum, FnTable, Oid, Relation, Row, Services, Session, SqlError, SqlResult,
@@ -452,6 +452,16 @@ impl Db {
         self.kit.session.store().insert(&mut self.kit.session, &rel, &Row(row), None).unwrap()
     }
 
+    /// Adds rows together in the command in course.
+    pub fn insert_all(
+        &mut self,
+        table: Oid,
+        rows: &[Row],
+    ) -> Result<Vec<RowId>, (usize, WriteOutcome)> {
+        let rel = self.rel(table);
+        self.kit.session.store().insert_all(&mut self.kit.session, &rel, rows).unwrap()
+    }
+
     /// Adds rows in a transaction of their own.
     pub fn rows(&mut self, table: Oid, rows: Vec<Vec<Option<Datum>>>) {
         self.begin();
@@ -460,6 +470,23 @@ impl Db {
             assert!(matches!(outcome, WriteOutcome::Done(_)), "{outcome:?}");
         }
         self.commit();
+    }
+
+    /// The rows that have the keys of new ones.
+    pub fn holders(
+        &mut self,
+        table: Oid,
+        rows: &[Row],
+        indexes: &[Oid],
+    ) -> Option<Vec<Option<RowId>>> {
+        let rel = self.rel(table);
+        self.kit.session.store().holders(&mut self.kit.session, &rel, rows, indexes).unwrap()
+    }
+
+    /// Makes changes together in the command in course.
+    pub fn change_all(&mut self, table: Oid, changes: &[Change]) -> Option<Vec<RowId>> {
+        let rel = self.rel(table);
+        self.kit.session.store().change_all(&mut self.kit.session, &rel, changes).unwrap()
     }
 
     pub fn update(&mut self, table: Oid, id: &RowId, row: Vec<Option<Datum>>) -> WriteOutcome {

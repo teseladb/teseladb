@@ -1,15 +1,18 @@
-//! The schemas of the temporary tables of a session (031 FR-008). Each session makes its own on first use, with a number
-//! no other session of the cluster has.
+//! The schemas of the temporary tables of a session (031 FR-008). Each session makes its own on first use, with its number,
+//! which no other session of the cluster has while it is there, or has with another round ([`Round`]).
 
 use teseladb_rel_core::ids::pg_database::DATABASE_RELATION_ID;
 use teseladb_rel_core::ids::pg_namespace::{NAMESPACE_RELATION_ID, NSPNAME, OID};
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::ACL_CREATE_TEMP;
 
-use super::{create, path};
+use super::{create, get_namespace_oid, path};
 use crate::acl::{AclResult, object_check};
 use crate::bootstrap::BOOTSTRAP_SUPERUSER;
+use crate::dependency::{Deletion, drop_object};
+use crate::forms::{Form, PgNamespace};
 use crate::lsyscache::{get_database_name, get_namespace_name};
+use crate::object::ObjectAddress;
 
 const TABLES: &str = "pg_temp_";
 const LARGE_VALUES: &str = "pg_toast_temp_";
@@ -26,6 +29,11 @@ pub struct TempState {
 #[derive(Default)]
 struct Slot(TempState);
 
+/// What tells the session from another one of the cluster with its number: how many times the numbers of the nodes went
+/// round before that of its own. It is 0 but in a cluster that has had more than a thousand nodes.
+#[derive(Default)]
+pub struct Round(pub u64);
+
 /// The temporary schemas, without those of a transaction that was undone.
 pub(crate) fn current(s: &mut Session) -> SqlResult<TempState> {
     let state = s.slot::<Slot>().0;
@@ -39,6 +47,19 @@ pub(crate) fn current(s: &mut Session) -> SqlResult<TempState> {
 pub fn note_temp_access(s: &mut Session) {
     let text = "cannot PREPARE a transaction that has operated on temporary objects";
     s.txn().cannot_prepare(s, SqlError::unsupported(text));
+}
+
+/// A temporary schema for the session. One that is there is of a session that had its number and broke: it is emptied.
+fn empty(s: &mut Session, name: &str) -> SqlResult<Oid> {
+    let found = get_namespace_oid(s, name, true)?;
+    if found.is_valid() {
+        remove_temp_namespace(s, found, true)?;
+        // It is locked now. A node may have taken it away until then.
+        if path::exists(s, found)? {
+            return Ok(found);
+        }
+    }
+    create(s, name, BOOTSTRAP_SUPERUSER)
 }
 
 /// The temporary schemas of the session, made if it has none.
@@ -57,15 +78,32 @@ pub fn access_temp_namespace(s: &mut Session) -> SqlResult<TempState> {
             format!("permission denied to create temporary tables in database \"{name}\""),
         ));
     }
-    // No two sessions of the cluster get the same identifier, so neither do they get the same name.
-    let number = s.catalog().new_oid(s, NAMESPACE_RELATION_ID)?;
-    let schema = create(s, &format!("{TABLES}{number}"), BOOTSTRAP_SUPERUSER)?;
-    let toast = create(s, &format!("{LARGE_VALUES}{number}"), BOOTSTRAP_SUPERUSER)?;
+    let mut number = s.env().backend().to_string();
+    let round = s.slot::<Round>().0;
+    if round > 0 {
+        // The names differ from the start: nobody waits for the transaction of another to know whether it is taken.
+        number = format!("{number}_{round}");
+    }
+    let schema = empty(s, &format!("{TABLES}{number}"))?;
+    let toast = empty(s, &format!("{LARGE_VALUES}{number}"))?;
     crate::increment(s)?;
     let state = TempState { schema, toast };
     s.slot::<Slot>().0 = state;
     path::forget(s);
     Ok(state)
+}
+
+/// Drops what is in a temporary schema, and the schema too unless it is kept: `RemoveTempRelations`.
+pub fn remove_temp_namespace(s: &mut Session, schema: Oid, is_kept: bool) -> SqlResult<()> {
+    let how = Deletion {
+        cascade: true,
+        internal: true,
+        quietly: true,
+        skip_original: is_kept,
+        skip_extensions: true,
+        ..Deletion::default()
+    };
+    drop_object(s, ObjectAddress::new(PgNamespace::CATALOG, schema), how)
 }
 
 /// Forgets the temporary schemas: they are no longer there.
@@ -108,7 +146,9 @@ pub fn temp_namespaces(s: &mut Session) -> SqlResult<Vec<(Oid, u32)>> {
     for row in s.catalog().scan(s, NAMESPACE_RELATION_ID, &[])? {
         let name = row.str(NSPNAME)?;
         let number = name.strip_prefix(TABLES).or_else(|| name.strip_prefix(LARGE_VALUES));
-        if let Some(number) = number.and_then(|n| n.parse().ok()) {
+        // The round comes after it.
+        let number = number.and_then(|n| n.split('_').next()?.parse().ok());
+        if let Some(number) = number {
             found.push((row.oid(OID)?, number));
         }
     }

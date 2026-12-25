@@ -5,6 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use teseladb_sim::registry::Registry;
+
 fn sim(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_teseladb-sim")).current_dir(dir).args(args).output().unwrap()
 }
@@ -48,12 +50,15 @@ fn a_line_per_seed_and_a_summary() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// The workloads that a second is too short for, and that say so: a view closes its marks three seconds behind, and the
+/// indexes are read once a cluster is founded and its changes are over.
+const SLOW: [&str; 2] = ["outside-reads", "online-ddl"];
+
 #[test]
 fn every_workload_plan_rate_and_size() {
     let d = tmp("options");
     for args in [
-        &["--seed", "1", "--sim-time", "1s", "--plan", "none", "--workload", "all"][..],
-        &["--seed", "2", "--sim-time", "2s", "--plan", "light", "--nodes", "5", "--cores", "1"],
+        &["--seed", "2", "--sim-time", "2s", "--plan", "light", "--nodes", "5", "--cores", "1"][..],
         &["--seed", "3", "--sim-time", "2s", "--plan", "default", "--fault-rate", "300"],
         &["--seed", "4", "--sim-time", "2s", "--workload", "storage", "--cores", "4"],
     ] {
@@ -61,11 +66,18 @@ fn every_workload_plan_rate_and_size() {
         assert_eq!(o.status.code(), Some(0), "{args:?}: {}{}", stdout(&o), stderr(&o));
     }
     // `all` runs every workload for each seed.
-    let all = stdout(&sim(
-        &d,
-        &["--seed", "1", "--sim-time", "1s", "--plan", "none", "--workload", "all"],
-    ));
-    assert!(all.contains("workload=storage") && all.contains("workload=testkv"), "{all}");
+    let o = sim(&d, &["--seed", "1", "--sim-time", "1s", "--plan", "none", "--workload", "all"]);
+    let all = stdout(&o);
+    let runs: Vec<&str> = all.lines().filter(|l| l.contains(" workload=")).collect();
+    assert_eq!(runs.len(), Registry::builtin().workload_names().len(), "{all}");
+    for run in runs {
+        let slow = SLOW.iter().any(|w| run.contains(&format!(" workload={w} ")));
+        assert!(
+            run.starts_with("ok ") || (slow && run.contains(" checker=")),
+            "{all}{}",
+            stderr(&o)
+        );
+    }
     std::fs::remove_dir_all(&d).unwrap();
 }
 

@@ -128,10 +128,6 @@ impl RangeHost {
         g: GroupId,
         keys: &[Vec<u8>],
     ) -> bool {
-        // Faulty variant (018 T005): the leader proposes the writes of a fenced span.
-        if cfg!(teseladb_bug = "reshard_without_fence") {
-            return false;
-        }
         let proposed = leader.fencing.as_slice();
         let sm = core.state_machine(g);
         keys.iter().any(|k| {

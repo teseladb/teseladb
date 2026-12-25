@@ -91,9 +91,6 @@ impl CappedLimits {
     }
 
     fn over(&self, bytes: u64, docs: u64) -> bool {
-        // Faulty variant (015 T010): an insert evicts only past `max`, never past `size`.
-        #[cfg(teseladb_bug = "capped_exceeds_size")]
-        let bytes = bytes.min(self.size);
         bytes > self.size || self.max.is_some_and(|m| docs > m)
     }
 }

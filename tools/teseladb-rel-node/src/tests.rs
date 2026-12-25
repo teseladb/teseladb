@@ -1,8 +1,11 @@
 //! What a client sees of the storage of a node, from the text of its statements to the rows that come back.
 
+mod crew;
+
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
+use std::time::{Duration, Instant};
 
 use teseladb_names::rel::PRODUCT_LOWER as NAME;
 
@@ -25,11 +28,41 @@ impl Client {
     }
 
     fn at(port: u16) -> Client {
-        let mut client = Client(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap());
-        let start = format!("\0\x03\0\0user\0{NAME}\0database\0{NAME}\0\0");
-        client.put(&[], start.as_bytes());
+        let mut client = Client::entering(port, NAME);
         client.answer();
         client
+    }
+
+    /// A client that asks for a database and does not wait for the answer.
+    fn entering(port: u16, database: &str) -> Client {
+        let mut client = Client(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap());
+        let start = format!("\0\x03\0\0user\0{NAME}\0database\0{database}\0\0");
+        client.put(&[], start.as_bytes());
+        client
+    }
+
+    /// Reads until the node closes the connection.
+    fn ends(mut self) {
+        // One that is cut while it is written to is closed too.
+        let _ = self.0.read_to_end(&mut Vec::new());
+    }
+
+    /// Asks until the answer is yes.
+    fn waits_for(&mut self, question: &str) {
+        let since = Instant::now();
+        while self.send(question) != "t\n" {
+            assert!(since.elapsed() < Duration::from_secs(120), "{question}");
+        }
+    }
+
+    /// Changes what all the databases share, twice for each name: one that nobody lets go of stops the second change.
+    fn changes_what_is_shared(&mut self, name: &str) {
+        self.run("set statement_timeout = '20s'");
+        for _ in 0..2 {
+            self.run(&format!("create role {name}"));
+            self.run(&format!("drop role {name}"));
+        }
+        self.run("reset statement_timeout");
     }
 
     fn put(&mut self, tag: &[u8], body: &[u8]) {
@@ -37,19 +70,24 @@ impl Client {
         self.0.write_all(&[tag, &len, body].concat()).unwrap();
     }
 
+    /// The next message: its tag and what it has.
+    fn next(&mut self) -> (u8, Vec<u8>) {
+        let mut head = [0; 5];
+        self.0.read_exact(&mut head).unwrap();
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]);
+        let mut body = vec![0; len as usize - 4];
+        self.0.read_exact(&mut body).unwrap();
+        (head[0], body)
+    }
+
     /// The rows and errors until the node is ready for more, a line for each.
     fn answer(&mut self) -> String {
         let mut out = String::new();
         loop {
-            let mut head = [0; 5];
-            self.0.read_exact(&mut head).unwrap();
-            let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]);
-            let mut body = vec![0; len as usize - 4];
-            self.0.read_exact(&mut body).unwrap();
-            match head[0] {
-                b'D' => writeln!(out, "{}", row(&body)).unwrap(),
-                b'E' => writeln!(out, "{}", message(&body)).unwrap(),
-                b'Z' => return out,
+            match self.next() {
+                (b'D', body) => writeln!(out, "{}", row(&body)).unwrap(),
+                (b'E', body) => writeln!(out, "{}", message(&body)).unwrap(),
+                (b'Z', _) => return out,
                 _ => {}
             }
         }
@@ -137,6 +175,53 @@ fn the_leases_are_renewed_though_the_schema_changes_all_the_time() {
         client.run("create table d1 (id int)");
         client.run("drop table d1");
     }
+}
+
+/// Whoever changes the schema waits for the statements that work at an older version of it, not for a session that is gone.
+#[test]
+fn a_session_that_ends_in_any_way_holds_back_no_change_of_the_schema() {
+    let mut c = Client::new();
+    let port = c.0.peer_addr().unwrap().port();
+    Client::entering(port, "nowhere").ends();
+    c.changes_what_is_shared("after_an_error");
+
+    let mut other = c.beside();
+    let pid = other.send("select pg_backend_pid()");
+    other.put(b"Q", b"select count(*), pg_sleep(60) from pg_authid\0");
+    let locks = "select count(*) > 0 from pg_locks where relation = 'pg_authid'::regclass";
+    c.waits_for(&format!("{locks} and pid = {pid}"));
+    assert_eq!(c.send(&format!("select pg_terminate_backend({pid})")), "t\n");
+    other.ends();
+    c.changes_what_is_shared("after_an_order");
+
+    let mut other = c.beside();
+    other.run("begin");
+    other.put(b"Q", b"select count(*), pg_sleep(1) from pg_authid\0");
+    drop(other);
+    c.changes_what_is_shared("after_a_cut");
+}
+
+/// A database is made and dropped by several clients that leave without waiting for it.
+#[test]
+fn a_database_is_made_though_those_that_were_making_it_left() {
+    let mut c = Client::new();
+    let port = c.0.peer_addr().unwrap().port();
+    for _ in 0..4 {
+        let mut gone: Vec<Client> = (0..3).map(|_| c.beside()).collect();
+        for other in &mut gone {
+            other.put(b"Q", b"drop database if exists d with (force)\0");
+            other.put(b"Q", b"create database d\0");
+        }
+        drop(gone);
+        drop(Client::entering(port, "d"));
+    }
+    // Those that are gone still end what they had asked for.
+    let others = "select count(*) = 0 from pg_stat_activity where pid <> pg_backend_pid()";
+    c.waits_for(others);
+    c.run("set statement_timeout = '20s'");
+    c.run("drop database if exists d");
+    c.run("create database d");
+    c.run("drop database d");
 }
 
 #[test]
@@ -677,4 +762,61 @@ fn the_error_of_a_repeated_key_says_what_the_index_calls() {
         let given = c.send(&format!("insert into {table} values ('x')"));
         assert!(given.starts_with(wrong), "{given}");
     }
+}
+
+/// Two sessions that wait each for something of the other: one to change the schema, the other for a lock of the first one.
+/// The one that waits for the lock is in the way of no change, so both end.
+#[test]
+fn a_change_of_the_schema_and_a_lock_make_no_deadlock() {
+    let mut one = Client::new();
+    one.run("create table t (a int primary key, b int)");
+    one.run("insert into t values (1, 1)");
+    let (mut two, mut looks) = (one.beside(), one.beside());
+    let pid = two.send("select pg_backend_pid()");
+    let waits = format!("select cardinality(pg_blocking_pids({})) = 1", pid.trim_end());
+    let advisory = "select from pg_authid where pg_advisory_xact_lock(7) is null";
+    for (takes, wants) in [
+        ("update t set b = 2", "update t set b = 3"),
+        ("lock table t", "select a from t where a = 2"),
+        ("select from t where pg_advisory_xact_lock(7) is null", advisory),
+    ] {
+        one.run("begin");
+        one.run("set local statement_timeout = '20s'");
+        one.run(takes);
+        two.put(b"Q", &[wants.as_bytes(), b"\0"].concat());
+        looks.waits_for(&waits);
+        for text in ["create table more (a int)", "drop table more"] {
+            looks.run(text);
+        }
+        one.run("create table made (a int)");
+        one.run("commit");
+        assert_eq!(two.answer(), "", "{wants}");
+        one.run("drop table made");
+    }
+}
+
+/// Whoever waits for a statement that works at an older version of the schema says for whom.
+#[test]
+fn a_change_of_the_schema_says_for_whom_it_waits() {
+    let mut works = Client::new();
+    let (mut one, mut two, mut looks) = (works.beside(), works.beside(), works.beside());
+    let by = works.send("select pg_backend_pid()");
+    let pid = one.send("select pg_backend_pid()");
+    let long = "select count(*) from pg_am, generate_series(1, 2000000000) g where g % 7 = 8";
+    works.put(b"Q", &[long.as_bytes(), b"\0"].concat());
+    let runs = "select count(*) > 0 from pg_locks where relation = 'pg_am'::regclass and pid = ";
+    looks.waits_for(&format!("{runs}{by}"));
+    two.run("create table first (a int)");
+    one.put(b"Q", b"create table second (a int)\0");
+    let blocked = format!("select unnest(pg_blocking_pids({}))", pid.trim_end());
+    let since = Instant::now();
+    while looks.send(&blocked) != by {
+        assert!(since.elapsed() < Duration::from_secs(60), "nobody");
+    }
+    let event = "select wait_event_type from pg_stat_activity where pid = ";
+    assert_eq!(looks.send(&format!("{event}{pid}")), "Lock\n");
+    assert_eq!(looks.send(&format!("select pg_cancel_backend({by})")), "t\n");
+    assert_eq!(works.answer(), "ERROR: canceling statement due to user request\n");
+    assert_eq!(one.answer(), "");
+    assert_eq!(looks.send(&blocked), "");
 }

@@ -57,6 +57,29 @@ fn a_lease_is_renewed_at_half_its_life_and_the_old_ones_go_back() {
 }
 
 #[test]
+fn a_core_that_stops_holds_nobody_back() {
+    const OTHER: Oid = Oid(6);
+    let (mut kit, mut other) = (kit(), kit());
+    let (a, b) = two();
+    let t = &mut other.session;
+    b.acquire(t, DB).unwrap();
+    b.acquire(t, OTHER).unwrap();
+    b.leave_all(t).unwrap();
+    let s = &mut kit.session;
+    for database in [DB, OTHER] {
+        assert!(a.host.leases(s, database).unwrap().is_empty());
+        let before = kit.clock.get();
+        a.change(s, database).unwrap();
+        a.change(s, database).unwrap();
+        assert_eq!(kit.clock.get(), before);
+    }
+    // Nothing is left to renew either.
+    t.env().sleep(TTL.cast_unsigned()).unwrap();
+    b.renew(t).unwrap();
+    assert!(b.host.leases(t, DB).unwrap().is_empty());
+}
+
+#[test]
 fn two_cores_never_give_the_same_identifier() {
     let mut kit = kit();
     let (a, b) = two();
@@ -76,15 +99,63 @@ fn a_change_is_seen_when_it_commits_and_not_only_when_the_lease_is_renewed() {
     let (s, t) = (&mut kit.session, &mut other.session);
     let first = b.acquire(t, DB).unwrap();
     // The holders are told before the commit, and this one asks for a lease before it too.
-    a.host.notify(s, DB).unwrap();
+    a.host.notify(s, DB, first + 1).unwrap();
     assert_eq!(b.acquire(t, DB).unwrap(), first);
-    a.host.notify(s, DB).unwrap();
+    assert_eq!(b.valid(DB, t.env().now()), None);
     assert!(a.host.advance(s, DB, first).unwrap());
     assert_eq!(b.acquire(t, DB).unwrap(), first + 1);
+    assert_eq!(b.valid(DB, t.env().now()), Some(first + 1));
     // The second change is still to come.
+    a.host.notify(s, DB, first + 2).unwrap();
+    assert_eq!(b.acquire(t, DB).unwrap(), first + 1);
+    assert_eq!(b.valid(DB, t.env().now()), None);
     assert!(a.host.advance(s, DB, first + 1).unwrap());
     assert_eq!(b.acquire(t, DB).unwrap(), first + 2);
     assert_eq!(b.valid(DB, t.env().now()), Some(first + 2));
+}
+
+#[test]
+fn a_core_knows_with_its_first_lease_that_the_changes_it_was_told_of_are_done() {
+    let (mut kit, mut other) = (kit(), kit());
+    let (a, b) = two();
+    let (s, t) = (&mut kit.session, &mut other.session);
+    (0..3).for_each(|_| a.change(s, DB).unwrap());
+    let last = b.acquire(t, DB).unwrap();
+    assert_eq!(b.valid(DB, t.env().now()), Some(last));
+}
+
+#[test]
+fn several_changes_in_a_row_and_a_notice_that_comes_late_leave_no_doubt() {
+    let (mut kit, mut other) = (kit(), kit());
+    let (a, b) = two();
+    let (s, t) = (&mut kit.session, &mut other.session);
+    let first = b.acquire(t, DB).unwrap();
+    (0..3).for_each(|_| a.change(s, DB).unwrap());
+    assert_eq!(b.valid(DB, t.env().now()), None);
+    assert_eq!(b.acquire(t, DB).unwrap(), first + 3);
+    assert_eq!(b.valid(DB, t.env().now()), Some(first + 3));
+    a.host.notify(s, DB, first + 2).unwrap();
+    assert_eq!(b.valid(DB, t.env().now()), Some(first + 3));
+}
+
+#[test]
+fn the_change_after_one_that_was_undone_makes_the_same_version_and_is_waited_for() {
+    let (mut kit, mut other) = (kit(), kit());
+    let (a, b) = two();
+    let (s, t) = (&mut kit.session, &mut other.session);
+    let first = b.acquire(t, DB).unwrap();
+    a.host.notify(s, DB, first + 1).unwrap();
+    b.acquire(t, DB).unwrap();
+    t.env().sleep(TTL as u64).unwrap();
+    b.acquire(t, DB).unwrap();
+    assert_eq!(b.valid(DB, t.env().now()), Some(first));
+    a.host.notify(s, DB, first + 1).unwrap();
+    assert_eq!(b.valid(DB, t.env().now()), None);
+    assert_eq!(b.acquire(t, DB).unwrap(), first);
+    assert_eq!(b.valid(DB, t.env().now()), None);
+    assert!(a.host.advance(s, DB, first).unwrap());
+    assert_eq!(b.acquire(t, DB).unwrap(), first + 1);
+    assert_eq!(b.valid(DB, t.env().now()), Some(first + 1));
 }
 
 #[test]
@@ -92,10 +163,44 @@ fn the_first_lease_of_a_core_can_be_of_a_version_that_is_about_to_change() {
     let (mut kit, mut other) = (kit(), kit());
     let (a, b) = two();
     a.change(&mut kit.session, DB).unwrap();
-    a.host.notify(&mut kit.session, DB).unwrap();
+    let next = a.host.committed(&mut kit.session, DB).unwrap() + 1;
+    a.host.notify(&mut kit.session, DB, next).unwrap();
     let first = b.acquire(&mut other.session, DB).unwrap();
     assert!(a.host.advance(&mut kit.session, DB, first).unwrap());
     assert_eq!(b.acquire(&mut other.session, DB).unwrap(), first + 1);
+}
+
+#[test]
+fn a_core_that_can_miss_a_notice_reads_the_committed_version_for_each_statement() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    let host = Rc::new(MemoryHost::new());
+    let a = Leases::new(host.clone());
+    assert_eq!(a.acquire(s, DB).unwrap(), 0);
+    assert!(a.valid(DB, s.env().now()).is_some());
+    // Its link is cut, and a change that nobody tells it of commits.
+    host.hears(DB, None);
+    host.advance(s, DB, 0).unwrap();
+    assert_eq!(a.valid(DB, s.env().now()), None);
+    assert_eq!(a.acquire(s, DB).unwrap(), 1);
+    assert_eq!(a.valid(DB, s.env().now()), None);
+    host.advance(s, DB, 1).unwrap();
+    assert_eq!(a.acquire(s, DB).unwrap(), 2);
+    // It hears of the changes again, but what it read before can be of one it missed.
+    host.advance(s, DB, 2).unwrap();
+    host.hears(DB, Some(7));
+    assert_eq!(a.valid(DB, s.env().now()), None);
+    assert_eq!(a.acquire(s, DB).unwrap(), 3);
+    assert_eq!(a.valid(DB, s.env().now()), Some(3));
+    // The others told it of one that is still to commit.
+    host.hears(DB, None);
+    host.notify(s, DB, 4).unwrap();
+    host.hears(DB, Some(9));
+    assert_eq!(a.acquire(s, DB).unwrap(), 3);
+    assert_eq!(a.valid(DB, s.env().now()), None);
+    host.advance(s, DB, 3).unwrap();
+    assert_eq!(a.acquire(s, DB).unwrap(), 4);
+    assert_eq!(a.valid(DB, s.env().now()), Some(4));
 }
 
 #[test]
@@ -104,7 +209,7 @@ fn a_change_that_never_commits_is_forgotten() {
     let (a, b) = two();
     let t = &mut other.session;
     let first = b.acquire(t, DB).unwrap();
-    a.host.notify(&mut kit.session, DB).unwrap();
+    a.host.notify(&mut kit.session, DB, first + 1).unwrap();
     assert_eq!(b.acquire(t, DB).unwrap(), first);
     assert_eq!(b.valid(DB, t.env().now()), None);
     t.env().sleep(TTL as u64).unwrap();
@@ -231,10 +336,10 @@ impl Host for Told {
     fn advance(&self, s: &mut Session, database: Oid, from: u64) -> SqlResult<bool> {
         self.host.advance(s, database, from)
     }
-    fn notify(&self, s: &mut Session, database: Oid) -> SqlResult<()> {
-        self.host.notify(s, database)
+    fn notify(&self, s: &mut Session, database: Oid, version: u64) -> SqlResult<()> {
+        self.host.notify(s, database, version)
     }
-    fn notices(&self, database: Oid) -> u64 {
+    fn notices(&self, database: Oid) -> Notices {
         self.host.notices(database)
     }
     fn reserve_oids(&self, s: &mut Session, count: u32) -> SqlResult<u32> {
@@ -250,7 +355,7 @@ fn a_lease_given_back_before_the_statement_uses_it_is_asked_for_again() {
     let leases = Rc::new(Leases::new(host.clone()));
     let first = leases.acquire(s, DB).unwrap();
     assert!(host.advance(s, DB, first).unwrap());
-    host.notify(s, DB).unwrap();
+    host.notify(s, DB, first + 1).unwrap();
     // It gives back the lease of the first version as it takes that of the second.
     host.leases.replace(Rc::downgrade(&leases));
     leases.start(s);

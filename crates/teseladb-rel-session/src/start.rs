@@ -5,6 +5,12 @@
 //! The session is made before, with no role and in no database: only the catalogs that all the databases share are read
 //! until the client is who it says.
 
+mod logged;
+mod proof;
+
+pub use proof::Proof;
+pub(crate) use proof::proves;
+
 use core::net::{IpAddr, SocketAddr};
 use std::cell::RefCell;
 
@@ -29,7 +35,7 @@ use teseladb_sqlwire::rel::start::{self, Replication, Startup};
 use teseladb_sqlwire::rel::tag;
 
 use crate::encoding::Encoding;
-use crate::{channel, dispatch, guc, stat};
+use crate::{channel, dispatch, guc, limits, stat};
 
 /// `ACL_CONNECT`.
 const CONNECT: u64 = 1 << 11;
@@ -112,6 +118,14 @@ pub struct Login {
     warnings: Vec<SqlError>,
     /// Why the secret of the role is no good, for the log.
     reason: Option<String>,
+    /// The address of the client.
+    address: Option<IpAddr>,
+    /// The whole name of the certificate of the client.
+    whole: Option<String>,
+    /// Whether the role is a superuser, once it is known.
+    superuser: bool,
+    /// By which door of the HTTP port it comes, if it is not a connection.
+    pub(crate) door: Option<limits::Door>,
 }
 
 #[cold]
@@ -120,7 +134,7 @@ fn fatal(code: teseladb_rel_core::SqlState, message: impl Into<String>) -> SqlEr
 }
 
 /// An address as a value has it, with a whole mask.
-fn inet(address: IpAddr) -> Inet {
+pub(crate) fn inet(address: IpAddr) -> Inet {
     match address.to_canonical() {
         IpAddr::V4(a) => Inet::v4(a.octets()),
         IpAddr::V6(a) => Inet { is_v6: true, bits: 128, address: a.octets() },
@@ -181,10 +195,40 @@ fn left_in_words(seconds: i64) -> Option<String> {
     Some(format!("{n} {unit}{}", if n == 1 { "" } else { "s" }))
 }
 
+/// The connection of a session ends: tells the log, if it was asked for.
+pub(crate) fn ended(s: &mut Session) {
+    logged::ended(s);
+}
+
 impl Login {
     /// The start of a connection that said what it wants.
     pub fn new(startup: Startup, key: CancelKey) -> Login {
-        Login { startup, key, exchange: None, warnings: Vec::new(), reason: None }
+        Login {
+            startup,
+            key,
+            exchange: None,
+            warnings: Vec::new(),
+            reason: None,
+            address: None,
+            whole: None,
+            superuser: false,
+            door: None,
+        }
+    }
+
+    /// Whether its client is a superuser, once it is in.
+    pub fn is_superuser(&self) -> bool {
+        self.superuser
+    }
+
+    /// The database the client asked for.
+    pub fn database(&self) -> &str {
+        &self.startup.database
+    }
+
+    /// The name of the method of its rule, once it has one.
+    pub fn method(&self) -> Option<&'static str> {
+        self.exchange.as_ref().map(|exchange| logged::name(exchange.rule().method))
     }
 
     /// Asks the client for what its rule needs.
@@ -194,6 +238,18 @@ impl Login {
         site: &dyn Site,
         client: Client,
     ) -> SqlResult<Progress> {
+        let (exchange, next) = self.starts(s, site, client)?;
+        self.exchange = Some(exchange);
+        self.follow(s, site, next)
+    }
+
+    /// The session is of a client from now on, whose rule is found.
+    fn starts(
+        &mut self,
+        s: &mut Session,
+        site: &dyn Site,
+        client: Client,
+    ) -> SqlResult<(Exchange, Next)> {
         channel::of(s)?.statement_started();
         *s.slot::<Connection>() = Connection {
             client: client.address.map(|a| (inet(a), client.port)),
@@ -202,6 +258,23 @@ impl Login {
                 .filter(|_| client.address.is_some())
                 .map(|a| (inet(a.ip()), a.port())),
         };
+        self.address = client.address;
+        self.whole = client.certificate.as_ref().and_then(|names| names.whole.clone());
+        let met = in_transaction(s, |s| {
+            guc::start_cluster(s)?;
+            logged::received(s, &client);
+            self.meet(s, site, client)
+        });
+        met.flatten().map_err(as_fatal)
+    }
+
+    /// The method of the rule that fits a client, which is not told of it yet, or the error for it.
+    fn meet(
+        &mut self,
+        s: &mut Session,
+        site: &dyn Site,
+        client: Client,
+    ) -> SqlResult<SqlResult<(Exchange, Next)>> {
         let startup = self.startup.clone();
         let peer = Peer {
             address: client.address,
@@ -210,24 +283,18 @@ impl Login {
             database: &startup.database,
             replication: startup.replication,
         };
-        let begun = in_transaction(s, |s| {
-            guc::start_cluster(s)?;
-            let rules = site.rules();
-            let reader = Reader { s: RefCell::new(&mut *s), site };
-            let rule = hba::find(&rules, &peer, &reader).ok_or_else(|| no_rule(&peer))?;
-            let secret = self.secret(s)?;
-            let known = Known {
-                secret: secret.as_deref(),
-                certificate: client.certificate,
-                binding: client.binding,
-                nonce: client.nonce,
-                decoy_key: client.decoy_key,
-            };
-            Exchange::new(rule, &peer, known)
-        });
-        let (exchange, next) = begun.map_err(as_fatal)?;
-        self.exchange = Some(exchange);
-        self.follow(s, site, next)
+        let rules = site.rules();
+        let reader = Reader { s: RefCell::new(&mut *s), site };
+        let Some(rule) = hba::find(&rules, &peer, &reader) else { return Ok(Err(no_rule(&peer))) };
+        let secret = self.secret(s)?;
+        let known = Known {
+            secret: secret.as_deref(),
+            certificate: client.certificate,
+            binding: client.binding,
+            nonce: client.nonce,
+            decoy_key: client.decoy_key,
+        };
+        Ok(Exchange::new(rule, &peer, known))
     }
 
     /// Goes on with the answer of the client.
@@ -277,6 +344,9 @@ impl Login {
                     for request in requests.iter().chain([&AuthRequest::Ok]) {
                         channel.write(s, |out| out::authentication(out, request))?;
                     }
+                    let rule = self.exchange()?.rule().clone();
+                    let identity = logged::identity(&rule, &user, self.whole.as_deref());
+                    logged::authenticated(s, &rule, &self.startup, identity);
                     self.enter(s, site).map_err(as_fatal)?;
                     return Ok(Progress::Ready);
                 }
@@ -345,6 +415,7 @@ impl Login {
         // Nobody catches an error of theirs: it ends the session.
         teseladb_rel_lang::event_trigger::login(s)
             .map_err(|e| SqlError { severity: Severity::Fatal, ..e })?;
+        logged::ready(s);
         dispatch::ready(s)
     }
 
@@ -361,6 +432,7 @@ impl Login {
             return Err(fatal(states::INVALID_AUTHORIZATION_SPECIFICATION, message));
         }
         let is_superuser = role.bool(pg_authid::ROLSUPER)?;
+        self.superuser = is_superuser;
         site.count(oid, Oid::INVALID)?;
         let limit = i64::from(role.need(pg_authid::ROLCONNLIMIT)?.as_i32()?);
         if limit >= 0 && !is_superuser && site.connections(Of::Role(oid))? > limit {
@@ -412,7 +484,14 @@ impl Login {
                 guc::set_at_start(s, name, value, context, source)?;
             }
         }
-        guc::start(s, &name, &self.settings()?)
+        guc::start(s, &name, &self.settings()?)?;
+        if is_superuser || !s.database.is_valid() {
+            return Ok(());
+        }
+        if let Some(door) = self.door {
+            limits::is_open(s, door, s.database)?;
+        }
+        limits::lets_in(s, site, &self.startup.database, self.address)
     }
 
     fn check_database(

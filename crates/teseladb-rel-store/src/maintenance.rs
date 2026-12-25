@@ -7,7 +7,7 @@ use teseladb_rel_core::services::WaitPolicy;
 use teseladb_rel_core::{Oid, Session, SqlResult};
 
 use crate::key::corrupted;
-use crate::kv::{Expect, KvHandle, KvSource, KvWrite, ReadAt, ScanOpts, Span, WriteBatch};
+use crate::kv::{Expect, KvHandle, KvSource, KvWrite, ReadAt, ScanOpts, Span, Version, WriteBatch};
 use crate::temp::discard;
 
 /// The table whose keys are the notes of what to free. No relation has it.
@@ -70,23 +70,55 @@ pub fn note(source: &Rc<dyn KvSource>, s: &mut Session, garbage: Garbage) -> Sql
     Ok(())
 }
 
-/// Frees what the committed transactions left in a database, and gives how many notes there were. `at` is outside any
-/// transaction, at a mark no reader is behind of: who read those keys has finished. The background work of a node calls
-/// it.
-pub fn sweep(kv: &KvHandle, database: u32, at: ReadAt) -> SqlResult<usize> {
+/// What a committed transaction left to free.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    key: Vec<u8>,
+    version: Version,
+    span: Span,
+}
+
+/// The notes of a database that are seen at a moment.
+///
+/// # Errors
+///
+/// The ranges do not answer, or no longer have that moment.
+pub fn notes(kv: &KvHandle, database: u32, at: ReadAt) -> SqlResult<Vec<Note>> {
     let notes = TableSpace { database, table: NOTES };
     debug_assert_eq!(notes.prefix().len(), TABLE_LEN);
     let span = Span::prefix(notes.part(WHOLE));
     let mut cursor = kv.borrow_mut().scan(span, at, ScanOpts::default())?;
-    let mut count = 0;
-    while let Some((key, _)) = cursor.next()? {
-        kv.borrow_mut().clear(Garbage::read(&key)?.span())?;
-        let mut batch = WriteBatch { at, ..WriteBatch::default() };
-        batch.delete(key);
-        kv.borrow_mut().write(batch)?;
-        count += 1;
+    let mut found = Vec::new();
+    while let Some((key, note)) = cursor.next()? {
+        let span = Garbage::read(&key)?.span();
+        found.push(Note { key, version: note.version, span });
     }
-    Ok(count)
+    Ok(found)
+}
+
+/// Frees what a note says, and gives whether it did: another one may be at it, or have done it. No session reads those
+/// keys any more; who reads the ranges at a mark of before, as a backup does, finds them while their history lasts. It
+/// takes the note out in the transaction of the caller, which commits after this and so only when the keys are gone; one
+/// that is undone leaves the note, and to free them again does no harm.
+///
+/// # Errors
+///
+/// The ranges do not answer.
+pub fn free(kv: &KvHandle, at: ReadAt, note: &Note) -> SqlResult<bool> {
+    let mut batch = WriteBatch { at, wait: WaitPolicy::Skip, ..WriteBatch::default() };
+    batch.add(note.key.clone(), None, Expect::Version(note.version));
+    if !matches!(kv.borrow_mut().write(batch)?, KvWrite::Done(_)) {
+        return Ok(false);
+    }
+    kv.borrow_mut().clear(note.span.clone())?;
+    Ok(true)
+}
+
+/// Frees everything that is noted in a database, with nobody else there.
+#[cfg(test)]
+pub(crate) fn sweep(kv: &KvHandle, database: u32, at: ReadAt) -> SqlResult<usize> {
+    let notes = notes(kv, database, at)?;
+    notes.iter().map(|note| free(kv, at, note).map(usize::from)).sum()
 }
 
 /// The keys of a database.

@@ -1,6 +1,6 @@
 //! `rel-txn` workload (033 SC-003): the transactions of SQL, as a node runs them, over two ranges with a replica in every
 //! node. Each session runs on a thread of its own ([`crate::sql_session`]) transactions of the three levels that read and
-//! append to lists, lock rows, undo savepoints and are prepared, and which another session may end. A node that crashes
+//! append to lists, insert rows, lock them, undo savepoints and are prepared, and which another session may end. A node that crashes
 //! takes its sessions with it. The history of all of them is what
 //! [`check_levels`](crate::checkers::snapshot_isolation::check_levels) reads.
 
@@ -33,6 +33,12 @@ const THINKS_MS: u64 = 40;
 /// And of those of a transaction over the pair.
 const PAUSES_MS: u64 = 8;
 
+/// The key of a list that is not there yet, in the first range. Each number is for two statements, which mostly go at once:
+/// both insert the row, as two sessions that insert one value of a unique index.
+fn new_key(number: usize) -> Vec<u8> {
+    format!("\x01new{number}").into_bytes()
+}
+
 /// The transaction a session runs.
 #[derive(Debug)]
 struct Running {
@@ -55,6 +61,8 @@ struct Script {
     /// The prepared transactions, by name, with their places in the history. One that may not be there is here too.
     prepared: BTreeMap<String, usize>,
     names: u64,
+    /// The statements that inserted a row.
+    inserts: usize,
     healed: bool,
 }
 
@@ -89,6 +97,11 @@ impl Script {
             6 => {
                 works.push(Work::Save);
                 *saved = true;
+            }
+            7 => {
+                let key = new_key(self.inserts / 2);
+                self.inserts += 1;
+                works.push(self.append(key));
             }
             _ => works.push(self.append(key)),
         }
@@ -147,7 +160,8 @@ impl driver::Script<Plan, Report> for Script {
         };
         let mut works = Vec::new();
         if self.healed {
-            works.push(Work::Read(KEYS.map(<[u8]>::to_vec).to_vec()));
+            let new = (0..self.inserts.div_ceil(2)).map(new_key);
+            works.push(Work::Read(KEYS.iter().map(|key| key.to_vec()).chain(new).collect()));
         } else if skewed {
             works.push(Work::Read(PAIR.map(<[u8]>::to_vec).to_vec()));
             works.push(Work::Think(w.rng.range(0, PAUSES_MS)));

@@ -9,11 +9,15 @@
 //!
 //! The balancer reads them ([`Zones::placement`]): a range whose keys are inside a zone's
 //! interval keeps its replicas on the zone's nodes, one that crosses the edge of an interval is
-//! cut there first, and the others go anywhere.
+//! cut there first, and the others go anywhere. The keys of the tables with a zone go to theirs the same way
+//! ([`crate::table_zones`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use teseladb_types::{DecodeError, Decoder, Encoder, NodeId};
+
+use crate::group0::Group0Sm;
+use crate::table_zones::{ZoneSpan, nodes_by_zone, spans};
 
 /// Prefix of a node's membership of a zone.
 pub const SHARD_PREFIX: &[u8] = b"zone.shard.";
@@ -96,9 +100,19 @@ pub struct Zones {
     pub shards: BTreeMap<NodeId, Vec<String>>,
     /// The intervals, in the order they were added per namespace.
     pub ranges: Vec<ZoneRange>,
+    /// The keys of the tables with a zone (039), in order and without two that share a key.
+    pub spans: Vec<ZoneSpan>,
+    /// The nodes that were started in each zone, which those keys go to.
+    pub started: BTreeMap<String, BTreeSet<NodeId>>,
 }
 
 impl Zones {
+    /// The zones of the cluster, with those its nodes were started in.
+    pub fn of(sm: &Group0Sm) -> Zones {
+        let nodes = sm.nodes.iter().map(|(id, node)| (*id, node.tags.as_slice()));
+        Zones { started: nodes_by_zone(nodes), ..Zones::from_settings(&sm.settings) }
+    }
+
     /// The zones in Group 0's settings; a value that does not decode is skipped.
     pub fn from_settings(settings: &BTreeMap<Vec<u8>, Vec<u8>>) -> Zones {
         let mut z = Zones::default();
@@ -120,7 +134,29 @@ impl Zones {
             .take_while(|(k, _)| k.starts_with(RANGE_PREFIX))
             .filter_map(|(_, v)| ZoneRange::decode(v).ok())
             .collect();
+        z.spans = spans(settings);
         z
+    }
+
+    /// Where the range `[start, end)` may go for the keys of the tables; `None` when it has none with a zone.
+    fn placement_of_tables(&self, start: &[u8], end: &[u8]) -> Option<Placement> {
+        let below_end = |k: &[u8]| end.is_empty() || k < end;
+        let next = self.spans.partition_point(|s| s.end.as_slice() <= start);
+        let span = self.spans.get(next).filter(|s| below_end(&s.start))?;
+        if span.start.as_slice() > start {
+            return Some(Placement::CutAt(span.start.clone()));
+        }
+        if below_end(&span.end) {
+            return Some(Placement::CutAt(span.end.clone()));
+        }
+        Some(Placement::On(self.started.get(&span.zone).cloned().unwrap_or_default()))
+    }
+
+    /// The keys where a zone begins or ends: a range is cut there and two are not merged across.
+    pub fn edges(&self) -> BTreeSet<Vec<u8>> {
+        let intervals = self.ranges.iter().filter_map(|r| r.keys.as_ref());
+        let intervals = intervals.flat_map(|(start, end)| [start.clone(), end.clone()]);
+        intervals.chain(self.spans.iter().flat_map(|s| [s.start.clone(), s.end.clone()])).collect()
     }
 
     /// Whether some node is in `zone`.
@@ -135,6 +171,9 @@ impl Zones {
 
     /// Where the replicas of the range `[start, end)` may go (an empty `end`: no end).
     pub fn placement(&self, start: &[u8], end: &[u8]) -> Placement {
+        if let Some(place) = self.placement_of_tables(start, end) {
+            return place;
+        }
         let below_end = |k: &[u8]| end.is_empty() || k < end;
         for (zs, ze) in self.ranges.iter().filter_map(|r| r.keys.as_ref()) {
             let overlaps = below_end(zs) && start < ze.as_slice();

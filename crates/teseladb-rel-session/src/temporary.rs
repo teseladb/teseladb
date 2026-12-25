@@ -1,12 +1,15 @@
 //! Translated from catalog/namespace.c of the reference (see NOTICE): the temporary tables of a session go when it asks for
-//! it and when it ends.
+//! it and when it ends, or some time after when it broke.
 
-use teseladb_rel_catalog::dependency::{Deletion, drop_object};
-use teseladb_rel_catalog::forms::{Form, PgNamespace};
-use teseladb_rel_catalog::namespace::{TempState, access_temp_namespace, forget_temp_namespace};
-use teseladb_rel_catalog::object::ObjectAddress;
+use teseladb_rel_catalog::namespace::{
+    TempState, access_temp_namespace, forget_temp_namespace, remove_temp_namespace, temp_namespaces,
+};
 use teseladb_rel_core::services::Isolation;
-use teseladb_rel_core::{Oid, Session, SqlResult, functions};
+use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, functions, states};
+use teseladb_rel_store::online::alone;
+
+use crate::node::activity::{all, now_one};
+use crate::node::peers;
 
 /// The temporary schemas of the session, if it has them.
 fn schemas(s: &mut Session) -> SqlResult<Option<TempState>> {
@@ -16,27 +19,16 @@ fn schemas(s: &mut Session) -> SqlResult<Option<TempState>> {
     }
 }
 
-fn remove(s: &mut Session, schema: Oid, skip_original: bool) -> SqlResult<()> {
-    let how = Deletion {
-        cascade: true,
-        internal: true,
-        quietly: true,
-        skip_original,
-        skip_extensions: true,
-        ..Deletion::default()
-    };
-    drop_object(s, ObjectAddress::new(PgNamespace::CATALOG, schema), how)
-}
-
 /// Drops what is in the temporary schema of the session: `ResetTempTableNamespace`.
 pub fn reset(s: &mut Session) -> SqlResult<()> {
     match schemas(s)? {
-        Some(state) => remove(s, state.schema, true),
+        Some(state) => remove_temp_namespace(s, state.schema, true),
         None => Ok(()),
     }
 }
 
-/// The session ends, with no transaction open: its temporary schemas go too, because no other session takes their names.
+/// The session ends, with no transaction open: its temporary schemas go too, because it can be long until another has its
+/// number.
 pub fn end(s: &mut Session) -> SqlResult<()> {
     s.txn().begin(s, Isolation::ReadCommitted, false, false)?;
     let removed = seen(s);
@@ -57,9 +49,37 @@ fn seen(s: &mut Session) -> SqlResult<()> {
 
 fn remove_all(s: &mut Session) -> SqlResult<()> {
     if let Some(TempState { schema, toast }) = schemas(s)? {
-        remove(s, schema, false)?;
-        remove(s, toast, false)?;
+        remove_temp_namespace(s, schema, false)?;
+        remove_temp_namespace(s, toast, false)?;
         forget_temp_namespace(s);
+    }
+    Ok(())
+}
+
+/// Drops the temporary schemas of the database whose sessions are not there: their nodes fell before they ended. The
+/// background work of a node calls it, outside any transaction. Without the answer of every node it drops nothing.
+///
+/// # Errors
+///
+/// A node does not answer, or a schema cannot be dropped.
+pub(crate) fn sweep(s: &mut Session) -> SqlResult<()> {
+    let found = alone(s, temp_namespaces)?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let there: Vec<_> = all(&peers(s)?)?.iter().map(|a| a.backend.cast_unsigned()).collect();
+    for (schema, number) in found.into_iter().filter(|(_, number)| !there.contains(number)) {
+        alone(s, |s| {
+            remove_temp_namespace(s, schema, false)?;
+            // A session that has just come can have the number, and take the schema for its own.
+            match now_one(s, number.cast_signed())? {
+                None => Ok(()),
+                Some(_) => Err(SqlError::new(
+                    states::OBJECT_IN_USE,
+                    format!("the temporary schema of session {number} is in use again"),
+                )),
+            }
+        })?;
     }
     Ok(())
 }

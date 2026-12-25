@@ -23,6 +23,7 @@ use teseladb_embed::encoder::input::Role;
 use teseladb_embed::encoder::job::{Embedding, TextOutput};
 use teseladb_infer::exec::Cancellation;
 use teseladb_io::engine::wait::Waiter;
+use teseladb_io::engine::{CoreInput, CoreSender};
 use teseladb_io::peer::{
     InferFrame, InferMode, InferRefusal, InferReply, InferRequest, InferResponse, InferText,
     MAX_INFER_FRAME_LEN, PeerMsg, RESPONSE_BOUND, request_bound, request_text_bound,
@@ -32,6 +33,7 @@ use teseladb_types::NodeId;
 
 use crate::embed_infer::{InferAsk, InferError, Until};
 use crate::inference_pool::{self, QueueKind, Submission};
+use crate::logic::NodeMsg;
 
 /// How long a leader waits for one node before it turns to the next.
 const REMOTE_WAIT: Duration = Duration::from_secs(10);
@@ -361,12 +363,31 @@ fn model_of(sha256: &[u8; 32]) -> Option<(u32, u32)> {
     view().models.get(sha256).copied()
 }
 
+/// The mailboxes of the node's cores, to hand a frame to the one that sends it.
+static CORES: LazyLock<Mutex<Vec<CoreSender<NodeMsg>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// The cores of the node, in core order: the core of each shard sends that shard's frames.
+pub fn set_cores(cores: &[CoreSender<NodeMsg>]) {
+    *CORES.lock().unwrap_or_else(PoisonError::into_inner) = cores.to_vec();
+}
+
+/// Sends `msg` to node `to` through the core of the caller's shard (core 0 from an inference thread, which is no
+/// shard), which writes it on its connection; whether a core took it.
+fn send_peer(to: NodeId, msg: PeerMsg) -> bool {
+    let core = teseladb_io::engine::wait::this_shard().unwrap_or(0) as usize;
+    let cores = CORES.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(sender) = cores.get(core).or_else(|| cores.first()) else {
+        return false;
+    };
+    sender.send(CoreInput::App(NodeMsg::ToPeer(to, msg))).is_ok()
+}
+
 /// The link of the node: a frame goes to a core of the node, which writes it on its connection.
 struct PeerLink;
 
 impl Link for PeerLink {
     fn send(&self, to: NodeId, frame: InferFrame) -> bool {
-        crate::sql_exchange::send_peer(to, PeerMsg::Infer(frame))
+        send_peer(to, PeerMsg::Infer(frame))
     }
 }
 
@@ -403,7 +424,7 @@ pub fn deliver(from: NodeId, frame: InferFrame) {
         InferFrame::Request(req) => serve_with(
             req,
             Arc::new(move |r| {
-                crate::sql_exchange::send_peer(from, PeerMsg::Infer(InferFrame::Response(r)));
+                send_peer(from, PeerMsg::Infer(InferFrame::Response(r)));
             }),
         ),
         InferFrame::Response(r) => CALLS.deliver(r),

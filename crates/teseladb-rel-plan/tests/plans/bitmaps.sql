@@ -283,3 +283,13 @@ set enable_seqscan = off; set enable_bitmapscan = off;
 select b.id from tiny t join big b on b.id = t.x or b.id = t.y
 %%
 select * from measure where at = 10 or at = 1500
+%%
+select count(*) from big where a = 7 and (b = 3 or b = 5)
+%%
+select count(*) from big where a = 7 and (b < 42 or b < 99 or 43 > b or 42 > b)
+%%
+select count(*) from big where a = 7 and (b = 3 or b = 9 or id < 20) or b = 41
+%%
+select count(*) from big where a = 7 and (b = 3 or b = 4 or b = 9 and id < 50)
+%%
+select count(*) from big where a = 7 and (b = 3 or b = 4 or id < 20)

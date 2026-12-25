@@ -1,6 +1,6 @@
 //! `teseladb admin model list|load|drop` (026 FR-014, FR-101; 007 `contracts/admin-cli.md`): the routes of the
-//! administration port under [`MODELS`], which run the commands of
-//! [`teseladb_wire::commands::embedding_models`], and the command line's part.
+//! administration port under [`MODELS`], which change the catalog as [`crate::model_catalog`] says, and the command line's
+//! part.
 //!
 //! `load <file>` sends a model file by portions of [`PORTION`] bytes, whose request stays under the port's 1 MiB body
 //! cap once its data is Extended JSON base64; it starts at offset 0 and follows the `nextOffset` of each answer, so a
@@ -12,16 +12,12 @@
 
 use std::io::Write;
 
-use teseladb_bson::{Document, Value};
-use teseladb_wire::commands::embedding_models::{
-    DROP_EMBEDDING_MODEL, LIST_EMBEDDING_MODELS, LOAD_EMBEDDING_MODEL,
-};
-
 use crate::admin::{AdminBackend, AdminError, AdminOpts, body_doc, component, json};
 use crate::admin_http::{HttpRequest, HttpResponse, Method};
 use crate::admin_model_import::{
     FROM_ONNX, FROM_SAFETENSORS, ImportRequest, NORMALIZE, VALUE_OPTIONS, import, request,
 };
+use teseladb_bson::{Document, Value};
 
 /// `GET`: the catalog; `POST /admin/models/load` with a portion, and `POST /admin/models/<name>/drop`.
 pub const MODELS: &str = "/admin/models";
@@ -33,6 +29,17 @@ pub const DROP: &str = "drop";
 pub const PORTION: usize = 512 * 1024;
 // The portion's base64 and the fields around it fit in a request of the port.
 const _: () = assert!(PORTION.div_ceil(3) * 4 + 1024 < crate::admin_http::MAX_BODY);
+
+/// What a route asks of the catalog of models.
+#[derive(Clone, Copy, Debug)]
+pub enum ModelRequest<'a> {
+    /// The list.
+    List,
+    /// A portion of a model.
+    Load(&'a Document),
+    /// A model that goes.
+    Drop(&'a str),
+}
 
 /// What `teseladb admin model` does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,39 +136,23 @@ pub fn route(
 ) -> Option<HttpResponse> {
     if path == MODELS {
         return Some(match req.method {
-            Method::Get => {
-                json(b.embedding_models(&Document::new().with(LIST_EMBEDDING_MODELS, 1), caller))
-            }
+            Method::Get => json(b.embedding_models(ModelRequest::List, caller)),
             Method::Post => HttpResponse::text(405, ""),
         });
     }
     let rest = path.strip_prefix(MODELS)?.strip_prefix('/')?;
     Some(match (req.method, rest.rsplit_once('/')) {
-        (Method::Post, None) if rest == LOAD => {
-            json(load_command(req).and_then(|cmd| b.embedding_models(&cmd, caller)))
-        }
+        (Method::Post, None) if rest == LOAD => json(body_doc(req).and_then(|body| {
+            let portion = body.ok_or_else(|| AdminError::bad("the portion is missing"))?;
+            b.embedding_models(ModelRequest::Load(&portion), caller)
+        })),
         (Method::Post, Some((name, DROP))) => match decode_component(name) {
-            Some(name) => {
-                json(b.embedding_models(&Document::new().with(DROP_EMBEDDING_MODEL, name), caller))
-            }
+            Some(name) => json(b.embedding_models(ModelRequest::Drop(&name), caller)),
             None => json(Err(AdminError::bad(format!("not a model name: {name}")))),
         },
         (Method::Get, _) => HttpResponse::text(405, ""),
         (Method::Post, _) => HttpResponse::text(404, ""),
     })
-}
-
-/// `loadEmbeddingModel` from the body `{name, offset, totalBytes, sha256, memoryBytes, data}`.
-fn load_command(req: &HttpRequest) -> Result<Document, AdminError> {
-    let body = body_doc(req)?.ok_or_else(|| AdminError::bad("the portion is missing"))?;
-    let Some(Value::String(name)) = body.get("name") else {
-        return Err(AdminError::bad("name must be a string"));
-    };
-    let mut cmd = Document::new().with(LOAD_EMBEDDING_MODEL, name.as_str());
-    for (k, v) in body.iter().filter(|(k, _)| *k != "name") {
-        cmd.push(k, v.clone());
-    }
-    Ok(cmd)
 }
 
 /// The memory a model file declares (the file's length with `static`, its descriptor's bound with `graph`), its
@@ -288,7 +279,7 @@ fn import_to(request: &ImportRequest, path: &str) -> Result<Document, String> {
     std::fs::write(path, &imported.file).map_err(|e| format!("{path}: {e}"))?;
     let warnings = imported.warnings.iter().map(|w| Value::String(w.clone())).collect();
     Ok(Document::new()
-        .with("sha256", teseladb_wire::commands::embedding_models::hex(&imported.sha256))
+        .with("sha256", crate::model_catalog::hex(&imported.sha256))
         .with("memoryBytes", Value::Int64(i64::try_from(imported.memory_bytes).unwrap_or(i64::MAX)))
         .with("out", path)
         .with("warnings", Value::Array(warnings)))
@@ -318,8 +309,7 @@ fn load(
 
 /// The answer to `m` as text: a line per model and per load in progress, or what changed.
 pub fn text(m: &ModelAction, doc: Option<&Document>) -> String {
-    let show =
-        |d: &Document, f: &str| d.get(f).map_or_else(String::new, teseladb_wire::commands::display);
+    let show = |d: &Document, f: &str| d.get(f).map_or_else(String::new, crate::admin_fields::show);
     let field = |d: &Document, f: &str| match d.get(f) {
         Some(Value::String(s)) => s.clone(),
         _ => show(d, f),

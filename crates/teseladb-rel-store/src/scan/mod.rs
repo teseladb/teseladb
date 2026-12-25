@@ -23,7 +23,7 @@ use teseladb_keys::rel::PART_LEN;
 use teseladb_rel_core::services::{Direction, RowScan, ScanKey, ScanSpec, StoredRow};
 use teseladb_rel_core::{Datum, Row, Session, SqlError, SqlResult};
 
-use crate::heap::{Reader, decode, row_id};
+use crate::heap::{KeptRows, Reader, decode, row_id};
 use crate::index::brin::scan::BrinScan;
 use crate::index::distance::NearestRows;
 use crate::index::search::FoundRows;
@@ -278,13 +278,7 @@ impl OrderedScan {
         {
             return Ok(more);
         }
-        let mut found = Vec::new();
-        while found.len() < self.reading.1 {
-            match self.walk.next(direction)? {
-                Some((key, value)) => found.push((self.walk.place().clone(), key, value)),
-                None => break,
-            }
-        }
+        let found = self.walk.read(direction, self.reading.1)?;
         if found.is_empty() {
             return Ok(false);
         }
@@ -297,9 +291,13 @@ impl OrderedScan {
         let reader = Reader { columns, ..self.reader.clone() };
         match &self.source {
             Source::Rows => {
-                for (place, key, value) in found {
+                let kept = KeptRows::of(s, reader.table.rel.oid);
+                for (span, key, value) in found {
+                    if let Some(kept) = &kept {
+                        kept.add(&key, reader.at, &value);
+                    }
                     let row = decode(s, &reader, &key[PART_LEN..], &value)?;
-                    self.keep(s, place, row)?;
+                    self.keep(s, Place::At(span, key), row)?;
                 }
             }
             Source::Entries(_) => {
@@ -308,17 +306,18 @@ impl OrderedScan {
                     suffixes.push(entry_row(&key[PART_LEN..], &value.bytes)?.0.to_vec());
                 }
                 let rows = reader.rows(s, &suffixes)?;
-                for ((place, ..), row) in found.into_iter().zip(rows) {
-                    self.keep(s, place, row)?;
+                for ((span, key, _), row) in found.into_iter().zip(rows) {
+                    self.keep(s, Place::At(span, key), row)?;
                 }
             }
             Source::Covered(index) => {
                 let (index, width) = (index.clone(), reader.table.rel.desc.len());
-                for (place, key, value) in found {
+                for (span, key, value) in found {
                     let (suffix, payload) = entry_row(&key[PART_LEN..], &value.bytes)?;
                     let row = payload_row(s, &index, &key[PART_LEN..], payload, width)?;
                     let id = row_id(value.version, suffix);
-                    self.keep(s, place, Some(StoredRow { id, row, xmin: 0, ctid: (0, 0) }))?;
+                    let row = StoredRow { id, row, xmin: 0, ctid: (0, 0) };
+                    self.keep(s, Place::At(span, key), Some(row))?;
                 }
             }
         }

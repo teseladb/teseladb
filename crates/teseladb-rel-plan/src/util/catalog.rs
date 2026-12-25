@@ -140,8 +140,8 @@ pub fn rel_persistence(s: &mut Session, relation: Oid) -> SqlResult<u8> {
     s.need(CacheId::Reloid, &[relation.into()])?.char(pg_class::RELPERSISTENCE)
 }
 
-/// Whether every row fulfils the `NOT NULL` of a column: one that is `NOT VALID` says nothing of the old ones.
-pub fn not_null_is_valid(s: &mut Session, relation: Oid, attnum: i16) -> SqlResult<bool> {
+/// The columns of a relation with a `NOT NULL` that is `NOT VALID`, which says nothing of the old rows.
+pub fn unproved_not_nulls(s: &mut Session, relation: Oid) -> SqlResult<Vec<i16>> {
     let filter = [
         (pg_constraint::CONRELID, relation.into()),
         (pg_constraint::CONTYPE, Datum::from(pg_constraint::CONSTRAINT_NOTNULL)),
@@ -149,13 +149,14 @@ pub fn not_null_is_valid(s: &mut Session, relation: Oid, attnum: i16) -> SqlResu
     ];
     let layout = s.type_info(pg_type::INT2OID)?.layout;
     let catalog = s.catalog();
-    for row in catalog.scan(s, pg_constraint::CONSTRAINT_RELATION_ID, &filter)? {
+    let mut found = Vec::new();
+    for row in catalog.known(s, pg_constraint::CONSTRAINT_RELATION_ID, &filter)?.iter() {
         let columns = Array::from_datum(row.need(pg_constraint::CONKEY)?, layout)?;
-        if columns.values.contains(&Some(attnum.into())) {
-            return Ok(false);
+        for column in columns.values.iter().flatten() {
+            found.push(column.as_i16()?);
         }
     }
-    Ok(true)
+    Ok(found)
 }
 
 #[cfg(test)]

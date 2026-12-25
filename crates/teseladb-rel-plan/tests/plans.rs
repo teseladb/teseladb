@@ -77,6 +77,11 @@ fn some_of_the_rows_of_a_table() {
 }
 
 #[test]
+fn the_columns_of_a_group_that_others_settle() {
+    check_all(include_str!("plans/settled.txt"));
+}
+
+#[test]
 fn a_helper_of_a_user_is_called() {
     check_helpers(include_str!("plans/helpers.txt"));
 }

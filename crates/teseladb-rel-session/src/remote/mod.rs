@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use teseladb_rel_core::remote::{Answer, Block, Copied, Dial, Remote, Request};
+use teseladb_rel_core::services::SchemaInUse;
 use teseladb_rel_core::{Session, SqlError, SqlResult};
 use teseladb_sqlwire::rel::client::{
     Conversation, Files, Keepalive, Login, Options, Place, Taken, tls_config,
@@ -127,6 +128,8 @@ impl Until {
         if left.is_some_and(|l| l <= 0) {
             return Ok(false);
         }
+        // The other server can wait for who changes the schema here.
+        s.slot::<SchemaInUse>().let_go();
         net.wait(s, seen, left.map(|l| Duration::from_micros(l.unsigned_abs())))?;
         Ok(true)
     }

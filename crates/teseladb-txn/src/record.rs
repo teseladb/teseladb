@@ -9,6 +9,10 @@ use teseladb_types::Nanos;
 /// transaction be aborted.
 pub const HEARTBEAT_EVERY_MS: u64 = ABANDONED_AFTER_MS / 5;
 
+/// How long what a transaction reads counts after its record last heard of it. Nobody undoes the transaction meanwhile:
+/// the rest of the time is for clocks that differ and for requests on their way.
+pub const STANDS_MS: u64 = ABANDONED_AFTER_MS / 2;
+
 /// Longest key the record keeps whole: a longer one goes as the interval of the keys that start
 /// with its first bytes, so that a document whose index entries carry megabytes (008 T036) does not
 /// make a record too large for its Raft entry.
@@ -104,12 +108,14 @@ fn merge(spans: Vec<Span>, mut with: impl FnMut(&Span, &Span) -> bool) -> Vec<Sp
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Heartbeat {
     last: Nanos,
+    /// When the last one that the record took was sent.
+    heard: Nanos,
 }
 
 impl Heartbeat {
     /// The record was written (created or beaten) at `now`.
     pub fn new(now: Nanos) -> Heartbeat {
-        Heartbeat { last: now }
+        Heartbeat { last: now, heard: now }
     }
 
     /// Whether a heartbeat is due at `now`.
@@ -120,6 +126,16 @@ impl Heartbeat {
     /// A heartbeat went at `now`.
     pub fn sent(&mut self, now: Nanos) {
         self.last = now;
+    }
+
+    /// The record took the last one.
+    pub fn taken(&mut self) {
+        self.heard = self.last;
+    }
+
+    /// Whether somebody may have undone the transaction by `now`.
+    pub fn in_doubt(&self, now: Nanos) -> bool {
+        now.0.saturating_sub(self.heard.0) >= Nanos::from_millis(STANDS_MS).0
     }
 }
 
@@ -135,6 +151,18 @@ mod tests {
         let mut spans = Spans::default();
         keys.into_iter().for_each(|k| spans.add(&k));
         spans.intervals()
+    }
+
+    #[test]
+    fn a_heartbeat_counts_once_the_record_has_it() {
+        let ms = Nanos::from_millis;
+        let mut h = Heartbeat::new(ms(0));
+        assert!(!h.in_doubt(ms(STANDS_MS - 1)) && h.in_doubt(ms(STANDS_MS)));
+        h.sent(ms(2_000));
+        assert!(h.in_doubt(ms(STANDS_MS)), "it is on its way");
+        h.taken();
+        assert!(!h.in_doubt(ms(STANDS_MS)), "it counts from when it was sent");
+        assert!(h.in_doubt(ms(2_000 + STANDS_MS)));
     }
 
     #[test]

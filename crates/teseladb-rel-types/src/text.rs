@@ -61,21 +61,31 @@ fn characters(mut bytes: &[u8]) -> impl Iterator<Item = SqlResult<&[u8]>> {
     })
 }
 
+/// [`characters`] up to a zero that stands for one, which only a damaged text has.
+fn characters_to_zero(bytes: &[u8]) -> impl Iterator<Item = SqlResult<&[u8]>> {
+    characters(bytes).take_while(|c| !matches!(c, Ok([0])))
+}
+
+/// The bytes as text, unless they are damaged.
+pub fn sound(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes).ok().filter(|_| !bytes.contains(&0))
+}
+
 /// [`length`] of bytes that can be damaged.
 fn length_of(bytes: &[u8]) -> SqlResult<i32> {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => Ok(length(text) as i32),
-        Err(_) => characters(bytes).try_fold(0, |n, c| c.map(|_| n + 1)),
+    match sound(bytes) {
+        Some(text) => Ok(length(text) as i32),
+        None => characters_to_zero(bytes).try_fold(0, |n, c| c.map(|_| n + 1)),
     }
 }
 
 /// [`substring`] of bytes that can be damaged: what is after its end is not looked at.
 fn part_of(bytes: &[u8], start: i32, length: Option<i32>) -> SqlResult<Vec<u8>> {
-    if let Ok(text) = std::str::from_utf8(bytes) {
+    if let Some(text) = sound(bytes) {
         return substring(text, start, length).map(|part| part.as_bytes().to_vec());
     }
     let (from, end) = span(start, length)?;
-    let read = characters(bytes).take(end.unwrap_or(usize::MAX));
+    let read = characters_to_zero(bytes).take(end.unwrap_or(usize::MAX));
     let read = read.collect::<SqlResult<Vec<_>>>()?;
     Ok(read.get(from..).unwrap_or_default().concat())
 }
@@ -223,6 +233,14 @@ mod tests {
         }
         assert_eq!(reversed(whole).unwrap(), b"abcd\xc3\0fac");
         assert_eq!(reversed("año".as_bytes()).unwrap(), "oña".as_bytes());
+        // One in the place of a character ends the text, except to reverse it.
+        let ended = "café\0dcba".as_bytes();
+        assert_eq!(length_of(ended).unwrap(), 4);
+        for (from, part) in [(3, "f"), (4, "é"), (5, "")] {
+            assert_eq!(part_of(ended, from, Some(1)).unwrap(), part.as_bytes(), "{from}");
+        }
+        assert_eq!(part_of(ended, 1, None).unwrap(), "café".as_bytes());
+        assert_eq!(reversed(ended).unwrap(), "abcd\0éfac".as_bytes());
     }
 
     #[test]

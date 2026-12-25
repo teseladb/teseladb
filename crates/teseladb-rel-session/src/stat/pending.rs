@@ -129,14 +129,15 @@ impl Pending {
         &mut levels[last]
     }
 
-    /// Counts a row that changes at a depth of the transaction.
-    pub fn changed(&mut self, database: Oid, table: Oid, depth: usize, change: Change) {
-        let rows = &mut self.level((database, table), depth).rows;
-        match change {
-            Change::Insert => rows.inserted += 1,
-            Change::Update => rows.updated += 1,
-            Change::Delete => rows.deleted += 1,
-        }
+    /// Counts rows that change at a depth of the transaction.
+    pub fn changed(&mut self, table: (Oid, Oid), depth: usize, change: Change, count: usize) {
+        let rows = &mut self.level(table, depth).rows;
+        let counter = match change {
+            Change::Insert => &mut rows.inserted,
+            Change::Update => &mut rows.updated,
+            Change::Delete => &mut rows.deleted,
+        };
+        *counter += count as i64;
     }
 
     /// Counts that a table is left empty at a depth of the transaction.
@@ -148,7 +149,28 @@ impl Pending {
 
     /// Notes that an object is made or dropped at a depth of the transaction.
     pub fn fated(&mut self, key: Key, depth: usize, fate: Fate) {
+        if fate == Fate::Dropped && key.kind == Kind::Relation {
+            self.dropped((key.database, Oid(key.object as u32)), depth);
+        }
         self.fate.push((depth, key, fate));
+    }
+
+    /// The rows that the level which drops a table changed in it are not there any more, unless the level is undone.
+    fn dropped(&mut self, table: (Oid, Oid), depth: usize) {
+        let level = self.tables.get_mut(&table).and_then(|t| t.levels.last_mut());
+        if let Some(level) = level.filter(|l| l.depth == depth) {
+            level.before = Some(level.rows);
+            level.rows = Rows::default();
+        }
+    }
+
+    /// Whether something is counted of an object that was not told yet.
+    #[must_use]
+    pub fn has(&self, key: &Key) -> bool {
+        match key.kind {
+            Kind::Relation => self.tables.contains_key(&(key.database, Oid(key.object as u32))),
+            _ => self.others.contains_key(key),
+        }
     }
 
     /// A part of the transaction ends. Gives the objects that are not there any more.
@@ -279,7 +301,7 @@ mod tests {
     const T: Oid = Oid(100);
 
     fn times(p: &mut Pending, depth: usize, change: Change, n: usize) {
-        (0..n).for_each(|_| p.changed(DB, T, depth, change));
+        p.changed((DB, T), depth, change, n);
     }
 
     /// Inserted, updated, deleted, live, dead and changed, and whether it was emptied.
@@ -342,6 +364,21 @@ mod tests {
         times(&mut p, 1, Change::Insert, 1);
         p.ended(false);
         assert_eq!(told(&mut p), ([2, 0, 0, 0, 2, 0], false));
+    }
+
+    #[test]
+    fn a_table_that_is_dropped_has_no_rows_until_the_drop_is_undone() {
+        let key = Key { kind: Kind::Relation, database: DB, object: u64::from(T.0) };
+        let inserted = |p: &Pending| p.so_far(DB, T).map(|c| c.get(relation::INSERTED));
+        let mut p = Pending::default();
+        times(&mut p, 1, Change::Insert, 2);
+        p.fated(key, 1, Fate::Dropped);
+        assert_eq!((inserted(&p), p.has(&key)), (Some(0), true));
+        p.ended(false);
+        assert_eq!(inserted(&p), Some(2));
+        p.fated(key, 1, Fate::Dropped);
+        assert_eq!(p.ended(true), [key]);
+        assert!(!p.has(&key));
     }
 
     #[test]

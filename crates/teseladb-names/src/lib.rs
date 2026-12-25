@@ -91,15 +91,6 @@ pub const AUDIT_SCHEMA_ERROR: &str = "auditSchema must be one of 'mongo' or 'OCS
 /// The product name of the OCSF audit records.
 pub const OCSF_PRODUCT: &str = "MongoDB Server";
 
-/// The name of the MCP tool that reads the server log.
-pub const MCP_TOOL_LOGS: &str = "mongodb-logs";
-
-/// The URI of the MCP debug resource.
-pub const MCP_RESOURCE_DEBUG: &str = "debug://mongodb";
-
-/// The name of the MCP debug resource.
-pub const MCP_RESOURCE_DEBUG_NAME: &str = "debug-mongodb";
-
 /// The stage `explain` shows for `$search`.
 pub const STAGE_INTERNAL_SEARCH_REMOTE: &str = "$_internalSearchMongotRemote";
 
@@ -335,8 +326,7 @@ pub const PROVIDER_API_PLAIN: &str = "openai";
 /// in its error.
 pub const SEARCH_DEFAULT_EMBEDDING_MODEL: &str = "voyage-3-large";
 
-/// The provider's models the reference MCP server's search tools accept (`reference_tools.json`): the fourth
-/// generation.
+/// The provider's model of the fourth generation.
 pub const PROVIDER_MODEL_GEN4: &str = "voyage-4";
 
 /// The large model of the fourth generation.
@@ -399,9 +389,6 @@ pub const ALL: &[(&str, &str)] = &[
     ("AUDIT_SCHEMA_NATIVE", AUDIT_SCHEMA_NATIVE),
     ("AUDIT_SCHEMA_ERROR", AUDIT_SCHEMA_ERROR),
     ("OCSF_PRODUCT", OCSF_PRODUCT),
-    ("MCP_TOOL_LOGS", MCP_TOOL_LOGS),
-    ("MCP_RESOURCE_DEBUG", MCP_RESOURCE_DEBUG),
-    ("MCP_RESOURCE_DEBUG_NAME", MCP_RESOURCE_DEBUG_NAME),
     ("STAGE_INTERNAL_SEARCH_REMOTE", STAGE_INTERNAL_SEARCH_REMOTE),
     ("ERR_SEARCH_NOT_CONFIGURED", ERR_SEARCH_NOT_CONFIGURED),
     ("ERR_NEAR_NOT_ALLOWED", ERR_NEAR_NOT_ALLOWED),

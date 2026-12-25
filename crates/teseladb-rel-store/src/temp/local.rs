@@ -209,7 +209,7 @@ impl Local {
     /// How much a span holds. It is all in this node.
     pub fn stats(&mut self, span: &Span) -> SqlResult<SpanStats> {
         let (keys, bytes) = self.pages.measure(span)?;
-        Ok(SpanStats { leaders: Vec::new(), keys, bytes })
+        Ok(SpanStats { keys, bytes, ..SpanStats::default() })
     }
 
     /// What was read and written since the last time.

@@ -21,7 +21,7 @@ const SYNCWAIT: u8 = b'w';
 const TURN: i64 = 1_500_000;
 
 /// A session that is a worker.
-fn worker(here: &mut Client, job: &Job) -> Client {
+pub fn worker(here: &mut Client, job: &Job) -> Client {
     let mut c = here.another();
     // It reaches the same publisher.
     let network = here.session.slot::<Network>().0.clone();
@@ -35,19 +35,19 @@ fn worker(here: &mut Client, job: &Job) -> Client {
 }
 
 /// Runs a worker to its end and gives what it left in the log.
-fn work(mut c: Client, job: &Job) -> Vec<String> {
+pub fn work(mut c: Client, job: &Job) -> Vec<String> {
     apply::run(&mut c.session, job);
     c.nodes.note(c.backend(), &mut |a| a.applying = None);
     c.port.logged.take()
 }
 
 /// What was asked to start since the last time.
-fn asked(here: &Client) -> Vec<Job> {
+pub fn asked(here: &Client) -> Vec<Job> {
     here.nodes.2.borrow_mut().drain(..).collect()
 }
 
 /// The worker that a turn of who starts them asks for.
-fn look(here: &mut Client, launcher: &mut Launcher) -> Vec<Job> {
+pub fn look(here: &mut Client, launcher: &mut Launcher) -> Vec<Job> {
     // The one before ended some time ago.
     here.port.rest(10_000_000);
     launcher.look(&mut here.session).expect("a look");
@@ -150,12 +150,21 @@ fn a_table_is_copied_and_then_follows_the_changes_of_its_publisher() {
 }
 
 /// A subscription to a table with a key and no copy, with the options given.
-fn following(with: &str) -> (Client, Client) {
+pub fn following(with: &str) -> (Client, Client) {
+    let table = ["create table t (a int primary key, b text)"];
+    joined(&table, &table, with)
+}
+
+/// The same with the tables of each side.
+pub fn joined(theirs: &[&str], ours: &[&str], with: &str) -> (Client, Client) {
     let (mut there, mut here, _) = both();
-    let table = "create table t (a int primary key, b text)";
-    there.send(table);
-    there.send("create publication p for table t");
-    here.send(table);
+    for text in theirs {
+        there.send(text);
+    }
+    there.send("create publication p for table t with (publish_via_partition_root)");
+    for text in ours {
+        here.send(text);
+    }
     let create = format!(
         "create subscription s connection 'host=a' publication p with (copy_data = false{with})"
     );

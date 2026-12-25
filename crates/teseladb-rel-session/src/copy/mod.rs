@@ -2,8 +2,8 @@
 
 mod file;
 mod from;
-mod lines;
-mod options;
+pub(crate) mod lines;
+pub(crate) mod options;
 mod rows;
 #[cfg(test)]
 mod tests;

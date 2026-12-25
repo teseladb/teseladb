@@ -34,6 +34,34 @@ pub struct Lease {
     pub expiry: i64,
 }
 
+/// What a core was told of the changes of the schema of a database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Notices {
+    /// How many times.
+    pub count: u64,
+    /// The newest version that one of those changes makes. One that is undone never commits it, and the next change makes
+    /// the same.
+    pub version: u64,
+    /// Since when its node hears of every change, by a mark that is another each time. `None` while it can miss one, as
+    /// it starts or its link was cut: who changes the schema tells only the nodes that are there.
+    pub since: Option<i64>,
+}
+
+impl Default for Notices {
+    /// What a process that works alone was told of: it misses nothing.
+    fn default() -> Notices {
+        Notices { count: 0, version: 0, since: Some(0) }
+    }
+}
+
+impl Notices {
+    /// The core is told of a change that makes a version. The notices can come in another order than the changes.
+    pub fn add(&mut self, version: u64) {
+        self.count += 1;
+        self.version = self.version.max(version);
+    }
+}
+
 /// What the leases need of the node. The database 0 stands for the catalogs that all of them share.
 pub trait Host {
     /// Writes a lease of the committed version for this core and gives the version, which is still the committed one once
@@ -41,10 +69,12 @@ pub trait Host {
     fn lease(&self, s: &mut Session, database: Oid, expiry: i64) -> SqlResult<u64>;
     /// Writes the lease of a version that is in use with another end.
     fn renew(&self, s: &mut Session, database: Oid, version: u64, expiry: i64) -> SqlResult<()>;
-    /// Waits while something is so because someone works at an old version. The host sees how long it may.
+    /// Waits while something is so because someone works at a version of a database older than one. The host sees how
+    /// long it may, and tells the others for whom it waits.
     fn wait_while(
         &self,
         s: &mut Session,
+        _older: (Oid, u64),
         still: &mut dyn FnMut(&mut Session) -> SqlResult<bool>,
     ) -> SqlResult<()> {
         while still(s)? {
@@ -61,10 +91,11 @@ pub trait Host {
     fn committed(&self, s: &mut Session, database: Oid) -> SqlResult<u64>;
     /// Writes version `from + 1` in the transaction of the session. `false` if the committed one is no longer `from`.
     fn advance(&self, s: &mut Session, database: Oid, from: u64) -> SqlResult<bool>;
-    /// Tells every holder that the version is about to change, and waits until each one knows or has no lease left.
-    fn notify(&self, s: &mut Session, database: Oid) -> SqlResult<()>;
-    /// How many times this core was told so.
-    fn notices(&self, database: Oid) -> u64;
+    /// Tells every holder which version is about to be the committed one, and waits until each one knows or has no lease
+    /// left.
+    fn notify(&self, s: &mut Session, database: Oid, version: u64) -> SqlResult<()>;
+    /// What this core was told so.
+    fn notices(&self, database: Oid) -> Notices;
     /// Reserves some identifiers in a row that no other node gets, and gives the first one.
     fn reserve_oids(&self, s: &mut Session, count: u32) -> SqlResult<u32>;
 }
@@ -92,27 +123,41 @@ struct Held {
     newest: u64,
     /// The leases, the newest one at the end, with how many statements run at each.
     leases: Vec<(u64, i64, u32)>,
-    /// The last of `Host::notices` whose change is known to have committed, or to be of no use.
-    notices: u64,
-    /// The version there was then.
-    base: u64,
-    /// The notices of changes that were still to commit, and until when they are waited for.
+    /// How many notices there were when the change of the last one was given up: it did not commit in all its time.
+    given_up: u64,
+    /// The notices there were of a change that was still to commit, and until when it is waited for.
     doubt: Option<(u64, i64)>,
+    /// Since when the node heard of every change as the committed version was read. One that was read before can be older
+    /// than a change that is over, of which nobody tells any more.
+    since: Option<i64>,
 }
 
 impl Held {
-    /// Takes note of the committed version, read after there were so many notices. The notice of a change comes before it
-    /// commits: until the version moves once for each one, a lease may be of a version that is about to be replaced.
-    fn settle(&mut self, version: u64, notices: u64, now: i64) {
-        let missing = version < self.base + notices.saturating_sub(self.notices);
+    /// Whether no change that the core was told of can replace a version. The notice of a change comes before it commits:
+    /// until the version it makes is the committed one, that of before is about to be replaced.
+    fn is_last(&self, version: u64, told: Notices) -> bool {
+        let hears = told.since.is_some() && self.since == told.since;
+        hears && (version >= told.version || self.given_up == told.count)
+    }
+
+    /// Takes note of the committed version, read after there were those notices. The change of one that was undone is
+    /// waited for some time and then given up.
+    fn settle(&mut self, version: u64, told: Notices, now: i64) {
+        self.since = told.since;
+        if told.since.is_none() {
+            return;
+        }
+        if self.is_last(version, told) {
+            self.doubt = None;
+            return;
+        }
         let until = match self.doubt {
-            Some((seen, until)) if seen == notices => until,
+            Some((seen, until)) if seen == told.count => until,
             _ => now + TTL,
         };
-        if missing && now < until {
-            self.doubt = Some((notices, until));
-        } else {
-            (self.notices, self.base, self.doubt) = (notices, version, None);
+        self.doubt = (now < until).then_some((told.count, until));
+        if self.doubt.is_none() {
+            self.given_up = told.count;
         }
     }
 }
@@ -147,7 +192,8 @@ impl<H: Host> Leases<H> {
         let held = held.get(&database)?;
         let (version, expiry, _) = held.leases.last()?;
         // When nobody uses the newest one it goes back, and a longer statement can still have an older one.
-        let is_last = *version == held.newest && held.notices == self.host.notices(database);
+        let is_last =
+            *version == held.newest && held.is_last(*version, self.host.notices(database));
         (*expiry > now && is_last).then_some(*version)
     }
 
@@ -169,12 +215,7 @@ impl<H: Host> Leases<H> {
         let version = self.host.lease(s, database, expiry)?;
         let now = s.env().now();
         let mut held_by_core = self.held.borrow_mut();
-        // The last change this core was told of before its first lease can be still to commit.
-        let held = held_by_core.entry(database).or_insert_with(|| Held {
-            notices: notices.saturating_sub(1),
-            base: version,
-            ..Held::default()
-        });
+        let held = held_by_core.entry(database).or_default();
         held.settle(version, notices, now);
         held.newest = held.newest.max(version);
         match held.leases.iter_mut().find(|(v, ..)| *v == version) {
@@ -248,12 +289,13 @@ impl<H: Host> Leases<H> {
             return false;
         };
         lease.2 += 1;
-        in_use(s).borrow_mut().push((database, version));
+        s.slot::<SchemaInUse>().add(database, version);
         true
     }
 
     fn unpin(&self, s: &mut Session) {
-        self.free(in_use(s).take());
+        let versions = s.slot::<SchemaInUse>().take();
+        self.free(versions);
     }
 
     /// Statements no longer work at some versions. The leases go when the core is told of a change, or when it renews them.
@@ -345,7 +387,7 @@ impl<H: Host> Leases<H> {
             let old = |l: &Lease| l.version < kept && l.expiry + MAX_SKEW > now;
             Ok(self.host.leases(s, database)?.iter().any(old))
         };
-        self.host.wait_while(s, &mut still)
+        self.host.wait_while(s, (database, kept), &mut still)
     }
 }
 
@@ -381,7 +423,7 @@ impl<H: Host> Versions for Leases<H> {
             let from = self.host.committed(s, database)?;
             self.wait(s, database, from)?;
             if self.host.advance(s, database, from)? {
-                return self.host.notify(s, database);
+                return self.host.notify(s, database, from + 1);
             }
         }
     }
@@ -414,6 +456,14 @@ impl<H: Host> Leases<H> {
             held.leases.retain(|l| l.2 > 0);
         }
         gone.into_iter().try_for_each(|version| self.host.release(s, database, version))
+    }
+
+    /// The same for every database. A node that stops calls it once its sessions ended, so that no change of the schema
+    /// waits for leases that nobody uses until they run out. One that cannot be given back does not keep the others.
+    pub fn leave_all(&self, s: &mut Session) -> SqlResult<()> {
+        let databases: Vec<Oid> = self.held.borrow().keys().copied().collect();
+        let left = databases.into_iter().map(|database| self.leave(s, database));
+        left.fold(Ok(()), Result::and)
     }
 }
 

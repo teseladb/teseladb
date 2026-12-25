@@ -24,8 +24,8 @@ use teseladb_raft::{Role, Status};
 use teseladb_range::host::RangeHost;
 use teseladb_range::sm::{RangeOpening, RangeSm};
 use teseladb_types::{GroupId, Nanos, NodeId};
-use teseladb_wire::commands::parameters;
 
+use crate::cluster_parameters;
 use crate::coresm::CoreSm;
 use crate::hosting::Hosting;
 use crate::replicas::{Step, next_step_with, successor_with};
@@ -109,10 +109,9 @@ pub struct Ranges {
     /// The first key of every partition but the first of each collection spread over partitions
     /// (003 FR-012, D-186): each partition is cut into a range of its own from the start.
     pub partition_edges: BTreeMap<Vec<u8>, u8>,
-    /// The split size of the collections that have their own (`configureCollectionBalancing`'s
-    /// `chunkSize`, 018 FR-004), by tenant and collection.
-    pub chunk_bytes: BTreeMap<(u32, u32), u64>,
-    /// The split size of the other ranges, once `config.settings` has a `chunksize`.
+    /// Where a zone begins or ends (018 FR-003, 039 D-265): two ranges are not merged across.
+    pub zone_edges: BTreeSet<Vec<u8>>,
+    /// The split size of the ranges, once the cluster's settings have one.
     pub chunk_size: Option<u64>,
     /// Every node reads the writes that carry their change of documents (007 FR-039).
     pub counted_writes: bool,
@@ -148,9 +147,6 @@ pub struct Ranges {
     pub non_voting: Vec<NodeId>,
     /// What the catalog holds of the data space: a range that holds none of it is vacant.
     pub occupied: Occupied,
-    /// The search indexes whose vectors come from derived writes (026 FR-065), which every range
-    /// of the node asks ([`crate::embed_ranges::RangeCatalog`]).
-    pub embed: std::sync::Arc<crate::embed_ranges::EmbedIndexes>,
 }
 
 /// What the catalog holds of the data space (007 FR-009): the key span of each of its collections,
@@ -237,13 +233,6 @@ fn collection_of(key: &[u8]) -> Option<(u32, u32)> {
     Some((word(1)?, word(5)?))
 }
 
-/// The stored value of cluster parameter `name` in a copy of Group 0.
-fn parameter<'a>(sm: &'a Group0Sm, name: &str) -> Option<&'a [u8]> {
-    let mut key = crate::backend::PARAMETER_PREFIX.to_vec();
-    key.extend_from_slice(name.as_bytes());
-    sm.settings.get(&key).map(Vec::as_slice)
-}
-
 impl Ranges {
     /// The ranges of a copy of Group 0 and of the copies of the `Meta2` ranges (007 FR-014): a
     /// `Meta2` range that applied its seed holds the descriptors of its interval, which replace
@@ -281,10 +270,8 @@ impl Ranges {
             last_group: sm.last_group,
             collections: sm.catalog.collections.values().map(|c| (c.id, c.uuid)).collect(),
             relocations: sm.relocations.clone(),
-            history_ms: parameter(sm, parameters::HISTORY_RETENTION)
-                .map(|v| parameters::history_retention_ms(Some(v))),
-            load_split_ops: parameter(sm, parameters::LOAD_SPLIT_OPS)
-                .map(|v| parameters::load_split_ops(Some(v))),
+            history_ms: cluster_parameters::history_retention_ms(&sm.settings),
+            load_split_ops: cluster_parameters::load_split_ops(&sm.settings),
             automerge_off: !teseladb_meta::config_settings::automerge(&sm.settings),
             last_ids: BTreeMap::new(),
             meta2_groups: BTreeSet::new(),
@@ -295,15 +282,7 @@ impl Ranges {
                     .values()
                     .filter_map(|c| c.partitions().ok().map(|p| (c.tenant, p))),
             ),
-            chunk_bytes: sm
-                .catalog
-                .collections
-                .values()
-                .filter_map(|c| {
-                    let bytes = teseladb_wire::commands::balancing::max_chunk_bytes(&c.options)?;
-                    Some(((c.tenant, c.id), bytes))
-                })
-                .collect(),
+            zone_edges: teseladb_meta::zones::Zones::of(sm).edges(),
             chunk_size: teseladb_meta::config_settings::chunk_size_bytes(&sm.settings),
             counted_writes: crate::node_versions::counted_writes(sm),
             reaching_records: crate::node_versions::reaching_records(sm),
@@ -323,7 +302,6 @@ impl Ranges {
                 }),
                 &sm.catalog.dropped,
             ),
-            embed: std::sync::Arc::new(crate::embed_ranges::EmbedIndexes::of(sm)),
         }
     }
 }
@@ -362,8 +340,10 @@ pub struct Replicas {
     capped: BTreeSet<(u32, u32)>,
     /// The partitions' edges, each partition cut out into a range of its own (D-186).
     partition_edges: BTreeMap<Vec<u8>, u8>,
-    /// The split sizes of `Ranges::chunk_bytes` and `Ranges::chunk_size`.
-    chunks: (BTreeMap<(u32, u32), u64>, Option<u64>),
+    /// The edges of the zones, across which no two ranges are merged.
+    zone_edges: BTreeSet<Vec<u8>>,
+    /// `Ranges::chunk_size`.
+    chunk_size: Option<u64>,
     /// The cores of the node, among which the new half of a split moves (FR-040).
     cores: u16,
     /// The splits this core asked for, by range, with their cut: the new half moves to the least
@@ -396,8 +376,6 @@ pub struct Replicas {
     /// Those of `born_away` found since [`Replicas::take_born_away`]: the range, its target core
     /// and its intervals.
     fresh_away: Vec<BornAway>,
-    /// The catalog of the indexes with derived writes every replica of the core asks (026 FR-065).
-    embed: std::rc::Rc<crate::embed_ranges::RangeCatalog>,
     /// The openings of ranges waiting for the disk, with the bounds they open: each goes on from
     /// the block it missed. Started again at each attempt, an opening whose local keys took more
     /// blocks than the cache kept at once never ended (026 T375).
@@ -566,11 +544,12 @@ impl Replicas {
             all: Vec::new(),
             capped: BTreeSet::new(),
             partition_edges: BTreeMap::new(),
+            zone_edges: BTreeSet::new(),
             cores: 1,
             cuts: BTreeMap::new(),
             moving_to: BTreeMap::new(),
             asked_moves: BTreeMap::new(),
-            chunks: (BTreeMap::new(), None),
+            chunk_size: None,
             told: BTreeMap::new(),
             occupied: Occupied::default(),
             now: Nanos::ZERO,
@@ -580,7 +559,6 @@ impl Replicas {
             split_to: false,
             born_away: BTreeSet::new(),
             fresh_away: Vec::new(),
-            embed: std::rc::Rc::default(),
             openings: BTreeMap::new(),
             waits_old_core: BTreeSet::new(),
             not_cut_here: BTreeMap::new(),
@@ -595,13 +573,6 @@ impl Replicas {
     /// The core of these replicas.
     pub fn core(&self) -> u16 {
         self.core
-    }
-
-    /// Hands `sm` the core's catalog of the indexes with derived writes; the host reads their
-    /// vectors back by version (026 FR-065).
-    pub fn embed_into(&self, sm: &mut teseladb_range::sm::RangeSm) {
-        sm.set_embed_catalog(self.embed.clone());
-        sm.set_reads_back(true);
     }
 
     /// The ranges whose hand-over this core is taking now: none of them opens.
@@ -642,7 +613,6 @@ impl Replicas {
 
     /// Group 0's ranges changed.
     pub fn set(&mut self, ranges: &Ranges) {
-        self.embed.set(ranges.embed.clone());
         self.all.clone_from(&ranges.descs);
         self.moving_to = ranges.relocations.iter().map(|(g, (core, _))| (*g, *core)).collect();
         // A move Group 0 recorded, or one that ended, no longer waits as asked.
@@ -657,7 +627,8 @@ impl Replicas {
         self.merges = ranges.merges.clone();
         self.capped.clone_from(&ranges.capped);
         self.partition_edges.clone_from(&ranges.partition_edges);
-        self.chunks = (ranges.chunk_bytes.clone(), ranges.chunk_size);
+        self.zone_edges.clone_from(&ranges.zone_edges);
+        self.chunk_size = ranges.chunk_size;
         self.occupied.clone_from(&ranges.occupied);
         self.split_to = ranges.split_cores;
         self.keep_born_away();
@@ -703,6 +674,11 @@ impl Replicas {
     /// Group 0's descriptor of range `g`, if this node holds it on this core.
     pub fn desc(&self, g: GroupId) -> Option<&RangeDesc> {
         self.descs.get(&g)
+    }
+
+    /// Whether a zone begins or ends at `key`.
+    pub fn is_zone_edge(&self, key: &[u8]) -> bool {
+        self.zone_edges.contains(key)
     }
 
     /// The range of this core that starts at `key`.
@@ -891,7 +867,7 @@ impl Replicas {
                 continue;
             }
             sm.set_core(self.core);
-            self.embed_into(&mut sm);
+            sm.count_in(self.hosting.0.written().clone());
             // A replica whose range moves to another core goes on applying here while its files
             // are exported, until its cut (007 FR-011, H-059 of the native tests).
             sm.set_lingers(true);
@@ -1352,7 +1328,7 @@ impl Replicas {
             self.ask_split(g, (at, own), SplitRule::Capped, l.live, out);
             return;
         }
-        let split_bytes = split_size(start, &self.chunks, self.split_bytes);
+        let split_bytes = self.chunk_size.unwrap_or(self.split_bytes);
         let disk_limit = split_bytes.saturating_mul(SPLIT_DISK_FACTOR);
         // By size (FR-005) at the files' middle key, or else by load (FR-006) at the median of the
         // keys the leader served. The keys are walked only when the range could be past the disk
@@ -1502,23 +1478,6 @@ impl Replicas {
         self.conf_ops.remove(&g);
         true
     }
-}
-
-/// The size at which a range that starts at `start` splits: its collection's own
-/// (`configureCollectionBalancing`, 018 FR-004), else `config.settings`' `chunksize`, else
-/// `default`.
-fn split_size(
-    start: &[u8],
-    chunks: &(BTreeMap<(u32, u32), u64>, Option<u64>),
-    default: u64,
-) -> u64 {
-    let word =
-        |i: usize| start.get(i..i + 4).and_then(|w| w.try_into().ok()).map(u32::from_be_bytes);
-    let own = match (word(1), word(5)) {
-        (Some(t), Some(c)) => chunks.0.get(&(t, c)).copied(),
-        _ => None,
-    };
-    own.or(chunks.1).unwrap_or(default)
 }
 
 /// Where a split by size cuts `[start, end)` (FR-005), given `cut`, the key that leaves half of
@@ -3134,66 +3093,15 @@ mod tests {
     }
 
     #[test]
-    fn a_collection_s_chunk_size_is_where_its_ranges_split() {
-        // 018 FR-004: `configureCollectionBalancing`'s `chunkSize`, else `config.settings`'
-        // `chunksize`, else the node's split size.
-        use teseladb_keys::KeyBuilder;
-        use teseladb_meta::catalog::{CatalogCommand, Namespace};
-        let mut sm = Group0Sm::default();
-        let first_node = teseladb_meta::command::NodeAddrs {
-            name: b"n1".to_vec(),
-            peer_addr: b"n1:7421".to_vec(),
-            http_addr: b"n1:8080".to_vec(),
-            native_addr: b"n1:27017".to_vec(),
-            cores: 1,
-        };
-        let boot =
-            Group0Command::Bootstrap { cluster_id: [9; 16], first_node, cert_fingerprint: [1; 32] };
-        sm.apply_command(1, &boot);
-        let ns = Namespace { db: "z".into(), coll: "t".into() };
-        let options = teseladb_bson::Document::new().with(
-            "$shardKey",
-            teseladb_bson::Document::new()
-                .with("key", teseladb_bson::Document::new().with("a", 1))
-                .with(
-                    "balancing",
-                    teseladb_bson::Document::new().with("maxChunkSizeBytes", 2i64 << 20),
-                ),
-        );
-        let create = CatalogCommand::Create {
-            ns,
-            uuid: [1; 16],
-            options: options.to_bytes().unwrap(),
-            if_absent: false,
-        };
-        sm.apply_command(2, &Group0Command::Catalog(create));
-        let r = Ranges::of(&sm);
-        let id = sm.catalog.collections.values().next().map(|c| (c.tenant, c.id)).unwrap();
-        assert_eq!(r.chunk_bytes, BTreeMap::from([(id, 2 << 20)]));
-        assert_eq!(r.chunk_size, None);
-        let chunks = (r.chunk_bytes.clone(), Some(8 << 20));
-        let inside = KeyBuilder::collection_start(id.0, id.1).as_bytes().to_vec();
-        let other = KeyBuilder::collection_start(id.0, id.1 + 1).as_bytes().to_vec();
-        assert_eq!(split_size(&inside, &chunks, 64), 2 << 20);
-        assert_eq!(split_size(&other, &chunks, 64), 8 << 20);
-        assert_eq!(split_size(&[1], &chunks, 64), 8 << 20);
-        assert_eq!(split_size(&other, &(BTreeMap::new(), None), 64), 64);
-        let mut replicas = Replicas::new(ME, 0, 64);
-        let bytes = r.chunk_bytes.clone();
-        replicas.set(&Ranges { chunk_size: Some(1), ..r });
-        assert_eq!(replicas.chunks, (bytes, Some(1)));
-    }
-
-    #[test]
     fn the_cluster_parameters_of_007_reach_the_ranges() {
         let mut sm = Group0Sm::default();
         assert_eq!((Ranges::of(&sm).history_ms, Ranges::of(&sm).load_split_ops), (None, None));
-        let mut key = crate::backend::PARAMETER_PREFIX.to_vec();
-        key.extend_from_slice(parameters::HISTORY_RETENTION.as_bytes());
+        let mut key = teseladb_meta::command::CLUSTER_PARAMETER_PREFIX.to_vec();
+        key.extend_from_slice(cluster_parameters::HISTORY_RETENTION.as_bytes());
         let v = teseladb_bson::Document::new().with("seconds", 60i64);
         sm.settings.insert(key, v.to_bytes().unwrap());
-        let mut key = crate::backend::PARAMETER_PREFIX.to_vec();
-        key.extend_from_slice(parameters::LOAD_SPLIT_OPS.as_bytes());
+        let mut key = teseladb_meta::command::CLUSTER_PARAMETER_PREFIX.to_vec();
+        key.extend_from_slice(cluster_parameters::LOAD_SPLIT_OPS.as_bytes());
         let v = teseladb_bson::Document::new().with("opsPerSecond", 9i64);
         sm.settings.insert(key, v.to_bytes().unwrap());
         let r = Ranges::of(&sm);

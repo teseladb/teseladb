@@ -39,8 +39,13 @@ fn int2(_: &mut Session, c: &mut FnCall<'_>) -> Result {
     number(f64::from(c.arg(1)?.as_i16()?) - f64::from(c.arg(0)?.as_i16()?))
 }
 
+/// `integer`, and `oid` with the same bits.
 fn int4(_: &mut Session, c: &mut FnCall<'_>) -> Result {
-    number(f64::from(c.arg(1)?.as_i32()?) - f64::from(c.arg(0)?.as_i32()?))
+    let read = |value: &Datum| match value {
+        Datum::Oid(oid) => Ok(oid.0 as i32),
+        value => value.as_i32(),
+    };
+    number(f64::from(read(c.arg(1)?)?) - f64::from(read(c.arg(0)?)?))
 }
 
 fn int8(_: &mut Session, c: &mut FnCall<'_>) -> Result {

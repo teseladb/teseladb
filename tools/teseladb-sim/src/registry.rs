@@ -4,12 +4,10 @@
 use crate::checkers::Violation;
 use crate::history::History;
 use crate::workloads::{
-    Workload, authz_fence::AuthzFence, indexes::Indexes, kv::KvWorkload, lsm::LsmWorkload,
-    lsm_ingest::LsmIngest, meta2::Meta2Workload, multirange::MultiRangeWorkload, queries::Queries,
-    range_docs::RangeDocsWorkload, relocate::RelocateWorkload, reshard::Reshard,
-    special_collections::SpecialCollections, splits::SplitsWorkload, sql::Sql,
-    sql_archive::SqlArchive, storage::StorageWorkload, tenants::Tenants, txn_append::Append,
-    txn_bank::Bank, zones::ZonesWorkload,
+    Workload, authz_fence::AuthzFence, kv::KvWorkload, lsm::LsmWorkload, lsm_ingest::LsmIngest,
+    meta2::Meta2Workload, multirange::MultiRangeWorkload, range_docs::RangeDocsWorkload,
+    relocate::RelocateWorkload, splits::SplitsWorkload, storage::StorageWorkload, tenants::Tenants,
+    txn_append::Append, txn_bank::Bank, zones::ZonesWorkload,
 };
 use crate::world::World;
 
@@ -37,9 +35,12 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// The workloads of 001 (`storage`, `testkv`), 004 (`lsm`, `lsm-ingest`), 005 (`range-docs`), 007
-    /// (`multirange`, `splits`, `split-merge`, `follower-reads`, `outside-reads`, `relocate`, `meta2`, `merge-refreeze`, `merge-restart`), 008 (`txn-append`), 033 (`rel-txn`), 032 (`online-ddl`), 009 (`indexes`), 013 (`authz-fence`) and 015 (`special-collections`), in the order `--workload all` runs them, and no
-    /// extra checkers: the generic ones live in the workloads and the world.
+    /// The workloads of 001 (`storage`, `testkv`), 004 (`lsm`, `lsm-ingest`), 005 (`range-docs`,
+    /// `outside-reads`), 007 (`multirange`, `splits`, `split-merge`, `follower-reads`, `relocate`,
+    /// `meta2`, `merge-refreeze`, `merge-restart`, `tenants`), 008 (`txn-bank`, `txn-append`), 033
+    /// (`rel-txn`), 032 (`online-ddl`), 014 (`changes`), 011 (`search`, `vector`), 026 (`embed`),
+    /// 018 (`zones`), 013 (`authz-fence`) and 025 (`non-voting`), in the order `--workload all`
+    /// runs them, and no extra checkers: the generic ones live in the workloads and the world.
     pub fn builtin() -> Registry {
         let mut r = Registry::default();
         r.register_workload("storage", StorageWorkload::boxed).expect("a new name");
@@ -61,15 +62,7 @@ impl Registry {
             .expect("a new name");
         r.register_workload("online-ddl", crate::workloads::online_ddl::OnlineDdl::boxed)
             .expect("a new name");
-        r.register_workload("indexes", Indexes::boxed).expect("a new name");
-        r.register_workload("special-collections", SpecialCollections::boxed).expect("a new name");
-        r.register_workload("queries", Queries::boxed).expect("a new name");
-        r.register_workload("sql", Sql::boxed).expect("a new name");
-        r.register_workload("sql-exchange", crate::workloads::sql_exchange::SqlExchange::boxed)
-            .expect("a new name");
-        r.register_workload("sql-archive", SqlArchive::boxed).expect("a new name");
-        r.register_workload("changestream", SplitsWorkload::streams).expect("a new name");
-        r.register_workload("reshard", Reshard::boxed).expect("a new name");
+        r.register_workload("changes", SplitsWorkload::following).expect("a new name");
         r.register_workload("search", SplitsWorkload::searching).expect("a new name");
         r.register_workload("vector", SplitsWorkload::vectors).expect("a new name");
         r.register_workload("embed", crate::workloads::embed::EmbedWorkload::boxed)

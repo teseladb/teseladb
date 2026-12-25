@@ -183,6 +183,11 @@ impl Numeric {
 
     /// The value of the bytes of a datum.
     pub fn from_bytes(bytes: &[u8]) -> SqlResult<Numeric> {
+        Numeric::read_into(bytes, Vec::new())
+    }
+
+    /// The same, with its digits in the place that others leave.
+    pub(crate) fn read_into(bytes: &[u8], mut digits: Vec<i16>) -> SqlResult<Numeric> {
         let bad = || SqlError::internal("a numeric value has the wrong length");
         let (header, rest) = bytes.split_first_chunk::<2>().ok_or_else(bad)?;
         let header = u16::from_le_bytes(*header);
@@ -201,7 +206,8 @@ impl Numeric {
             let weight = i32::from(i16::from_le_bytes(*weight));
             (header & NEGATIVE != 0, i32::from(header & 0x3fff), weight, rest)
         };
-        let digits = rest.as_chunks::<2>().0.iter().map(|d| i16::from_le_bytes(*d)).collect();
+        digits.clear();
+        digits.extend(rest.as_chunks::<2>().0.iter().map(|d| i16::from_le_bytes(*d)));
         Ok(Numeric { kind: Kind::Finite, negative, weight, dscale, digits })
     }
 

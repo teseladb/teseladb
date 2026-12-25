@@ -12,6 +12,7 @@ use teseladb_rel_nodes::{
 
 use super::allowed::{ALLOWED, Kernel, Order, Reduce, TRANSITIONS, find, internal_name};
 use super::expr::{Expr, compile, compile_all, storage_of};
+use crate::hash::Estimate;
 use crate::lookup::operator_function;
 use crate::typing::{need, target};
 use crate::volatile::is_volatile;
@@ -48,6 +49,7 @@ pub(super) struct Joined {
     pub shape: Shape,
     /// The number of the node of the table.
     pub hash: i32,
+    pub estimate: Estimate,
     pub kind: JoinType,
     pub left: Side,
     pub right: Side,
@@ -374,7 +376,8 @@ fn join(s: &mut Session, n: &HashJoin) -> SqlResult<Option<Joined>> {
     let Some(mut filter) = compile_all(s, &n.join.joinqual, &mut places)? else { return Ok(None) };
     let filter = if filter.len() > 1 { Some(Expr::And(filter)) } else { filter.pop() };
     let Some(shape) = shape(s, plan, &outer, Some((from, &inner)))? else { return Ok(None) };
-    Ok(Some(Joined { shape, hash: hash.plan.plan_node_id, kind, left, right, filter }))
+    let (estimate, hash) = (Estimate::new(hash), hash.plan.plan_node_id);
+    Ok(Some(Joined { shape, hash, estimate, kind, left, right, filter }))
 }
 
 fn sorted(s: &mut Session, n: &Sort, part: &Part) -> SqlResult<Option<Top>> {

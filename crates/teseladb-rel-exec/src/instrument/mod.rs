@@ -118,14 +118,27 @@ pub(crate) fn firing<T>(
     result
 }
 
+/// Adds what a node did in a later turn, when it was made again for it. The table of a join says the most it took, and any
+/// other thing is of the last turn.
+pub(crate) fn again(all: &mut NodeReport, one: NodeReport) {
+    let detail = match (&all.facts.detail, &one.facts.detail) {
+        (Detail::Hash(before), Detail::Hash(now)) => Detail::Hash(before.most(*now)),
+        (before, Detail::None) => before.clone(),
+        (_, now) => now.clone(),
+    };
+    crate::exchange::add(all, one);
+    all.facts.detail = detail;
+}
+
 /// Adds what a node and those below it did.
-fn add(node: &PlanNode, detail: Detail, report: &mut Report) {
+pub(crate) fn add(node: &PlanNode, detail: Detail, report: &mut Report) {
     let mut own = node.stats.as_ref().map_or_else(NodeReport::default, |stats| stats.report());
     own.facts = node.kind.facts();
     if detail != Detail::None {
         own.facts.detail = detail;
     }
-    report.nodes.insert(node.id, own);
+    // The node over it may know what it did before it was made again.
+    again(report.nodes.entry(node.id).or_default(), own);
     node.kind.others(&mut |id, other| {
         report.nodes.insert(id, other);
     });

@@ -177,6 +177,19 @@ impl<'a> RowView<'a> {
     /// [`Cell::Absent`]. `None` when the bytes end before the columns do.
     pub fn cells(&self, kinds: &[Kind], out: &mut Vec<Cell<'a>>) -> Option<()> {
         out.clear();
+        let push = |_, cell| {
+            out.push(cell);
+            Ok::<_, ()>(())
+        };
+        self.each(kinds, push).and_then(Result::ok)
+    }
+
+    /// Shows the same columns one by one, until something goes wrong with one.
+    pub fn each<E>(
+        &self,
+        kinds: &[Kind],
+        mut see: impl FnMut(usize, Cell<'a>) -> Result<(), E>,
+    ) -> Option<Result<(), E>> {
         let mine = &kinds[..self.columns.min(kinds.len())];
         // A row can have more columns than a description read before they came: all are needed to place the rest.
         if self.columns > kinds.len() {
@@ -197,7 +210,7 @@ impl<'a> RowView<'a> {
         let mut ends = ends.chunks_exact(width);
         let mut start = 0;
         for (i, kind) in mine.iter().enumerate() {
-            out.push(if !present(i) {
+            let cell = if !present(i) {
                 Cell::Null
             } else {
                 match kind.width() {
@@ -224,10 +237,17 @@ impl<'a> RowView<'a> {
                         Cell::Var(form as u8, bytes)
                     }
                 }
-            });
+            };
+            if let Err(e) = see(i, cell) {
+                return Some(Err(e));
+            }
         }
-        out.resize(kinds.len(), Cell::Absent);
-        Some(())
+        for i in mine.len()..kinds.len() {
+            if let Err(e) = see(i, Cell::Absent) {
+                return Some(Err(e));
+            }
+        }
+        Some(Ok(()))
     }
 }
 

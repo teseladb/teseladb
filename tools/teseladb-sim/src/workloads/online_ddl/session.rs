@@ -117,7 +117,7 @@ impl Port for Wire {
         x
     }
     fn sleep(&self, micros: u64) {
-        // A session that is closed finds it out in its next question.
+        // A session that is closed ends when it looks whether it is stopping.
         let _ = self.remote.sleep_ms(micros.div_ceil(1_000).max(1));
     }
     fn turn(&self) {
@@ -125,6 +125,9 @@ impl Port for Wire {
         if let Some(desk) = self.desk.borrow().upgrade() {
             desk.tend();
         }
+    }
+    fn is_stopping(&self) -> bool {
+        self.remote.is_closed()
     }
     fn stack_left(&self) -> usize {
         self.remote.stack_left()
@@ -202,7 +205,7 @@ impl Desk {
         };
         let core = Core::new(place, initial)?;
         let (own, _) = core.session(Rc::new(remote.aside()), wire.clone());
-        let (renewed, seen) = (Cell::new(wire.now()), SCHEMAS.map(|d| remote.changes(d)));
+        let (renewed, seen) = (Cell::new(wire.now()), SCHEMAS.map(|d| remote.changes(d).count));
         let (own, seen, placed) = (RefCell::new(own), Cell::new(seen), Cell::new(false));
         let desk = Rc::new(Desk { remote, wire, core, own, seen, renewed, placed });
         desk.wire.desk.replace(Rc::downgrade(&desk));
@@ -231,9 +234,9 @@ impl Desk {
         }
         for (at, database) in SCHEMAS.into_iter().enumerate() {
             let (changes, mut seen) = (self.remote.changes(database), self.seen.get());
-            if changes != seen[at] {
-                leases.told(own, database)?;
-                seen[at] = changes;
+            if changes.count != seen[at] {
+                leases.told(own, database, changes.version)?;
+                seen[at] = changes.count;
                 self.seen.set(seen);
             }
         }
@@ -388,5 +391,38 @@ pub fn body(remote: Remote<Plan, Report>) {
                 Report::Tended
             }
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use teseladb_rel_core::services::Env;
+    use teseladb_rel_core::states;
+    use teseladb_rel_session::channel::Channel;
+
+    use super::*;
+    use crate::sql_session::{SimSession, Step};
+    use crate::workloads::rel_cluster::remote::{Question, Who};
+
+    #[test]
+    fn a_session_that_is_closed_ends_what_it_waits_for() {
+        let (told, heard) = mpsc::channel();
+        let (session, step) = SimSession::start(1 << 20, move |link| {
+            let who = Who { session: 1, backend: 1, seat: 0 };
+            let remote = Rc::new(Remote::new(link, who, Vec::new(), 0));
+            let (random, desk) = (Cell::new(1), RefCell::default());
+            let wire = Wire { remote: remote.clone(), out: RefCell::default(), random, desk };
+            let waited = Channel::new(Rc::new(wire)).sleep(3_600_000_000);
+            // What it undoes waits too, and its hour comes with nobody to tell it.
+            let before = remote.now().physical;
+            let _ = remote.sleep_ms(5);
+            told.send((waited.map_err(|e| e.code), remote.now().physical - before)).unwrap();
+        })
+        .unwrap();
+        assert!(matches!(step, Step::Ask(Question::Now)));
+        drop(session);
+        assert_eq!(heard.recv(), Ok((Err(states::ADMIN_SHUTDOWN), 5)));
     }
 }

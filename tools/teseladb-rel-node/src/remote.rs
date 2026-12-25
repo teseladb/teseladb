@@ -84,6 +84,10 @@ pub trait Watch {
     fn told(&self) -> Vec<SessionView> {
         Vec::new()
     }
+    /// What some sessions run.
+    fn running(&self, _: &[i32]) -> Vec<(i32, String)> {
+        Vec::new()
+    }
     /// It waits for something, or no longer does.
     fn waiting(&self, _: Option<Wait>) {}
 }
@@ -294,9 +298,13 @@ impl Cluster for Remote {
             if let Some(own) = told.iter().find(|own| own.pid == view.pid) {
                 view.in_transaction = own.in_transaction;
                 view.virtual_xid = own.virtual_xid;
+                view.schema.clone_from(&own.schema);
             }
         }
         Ok(views)
+    }
+    fn running(&self, pids: &[i32]) -> Vec<(i32, String)> {
+        self.watch.running(pids)
     }
     fn sleep_ms(&self, ms: u64) -> SqlResult<()> {
         let until = self.line.wall() + ms;

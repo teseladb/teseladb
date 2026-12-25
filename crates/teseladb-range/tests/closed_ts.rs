@@ -3,7 +3,7 @@
 use teseladb_hlc::Hlc;
 use teseladb_range::closed_ts::{
     CLOSED_LAG_MS, ClosedDemand, STREAM_CLOSE_LAG_MS, closing, follower_mark, view_closed,
-    view_kept, view_serves_at,
+    view_serves_at,
 };
 use teseladb_range::host::CLOSED_DEMAND_SPAN;
 use teseladb_types::Nanos;
@@ -85,10 +85,4 @@ fn views_close_at_the_clock_from_an_ask_until_the_span_passes_without_another() 
     assert!(demand.closing(true, at(55_000)));
     assert!(demand.closing(false, at(55_000) + CLOSED_DEMAND_SPAN - Nanos(1)));
     assert!(!demand.closing(false, at(55_000) + CLOSED_DEMAND_SPAN));
-}
-
-#[test]
-fn a_leader_builds_every_view_afresh_whether_a_statement_asks_or_not() {
-    assert!(!view_kept(true));
-    assert!(!view_kept(false), "after a quiet spell too: no view keeps an old closed mark");
 }

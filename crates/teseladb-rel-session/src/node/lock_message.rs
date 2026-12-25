@@ -158,7 +158,10 @@ fn put_wait(e: &mut Encoder, w: &Wait) {
         put_blocker(e, blocker);
         e.bool(*soft);
     }
-    e.u64(w.since_ms).bool(w.dying);
+    e.u64(w.since_ms).bool(w.dying).bool(w.older.is_some());
+    if let Some(older) = w.older {
+        put_version(e, older);
+    }
 }
 
 fn get_wait(d: &mut Decoder<'_>) -> Decoded<Wait> {
@@ -169,7 +172,16 @@ fn get_wait(d: &mut Decoder<'_>) -> Decoded<Wait> {
         on: get_all(d, 10, blocker)?,
         since_ms: d.u64()?,
         dying: d.bool()?,
+        older: if d.bool()? { Some(get_version(d)?) } else { None },
     })
+}
+
+fn put_version(e: &mut Encoder, (database, version): (Oid, u64)) {
+    e.u32(database.0).u64(version);
+}
+
+fn get_version(d: &mut Decoder<'_>) -> Decoded<(Oid, u64)> {
+    Ok((Oid(d.u32()?), d.u64()?))
 }
 
 pub(super) fn put_view(e: &mut Encoder, v: &SessionView) {
@@ -180,6 +192,8 @@ pub(super) fn put_view(e: &mut Encoder, v: &SessionView) {
     if let Some(wait) = &v.wait {
         put_wait(e, wait);
     }
+    e.var(v.schema.len() as u64);
+    v.schema.iter().for_each(|of| put_version(e, *of));
 }
 
 pub(super) fn get_view(d: &mut Decoder<'_>) -> Decoded<SessionView> {
@@ -194,5 +208,6 @@ pub(super) fn get_view(d: &mut Decoder<'_>) -> Decoded<SessionView> {
         virtual_xid,
         in_transaction,
         wait,
+        schema: get_all(d, 12, get_version)?,
     })
 }

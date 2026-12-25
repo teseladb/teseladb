@@ -4,7 +4,7 @@
 //! waits are the same both times was there in between.
 
 use teseladb_range::intents::TxnId;
-use teseladb_rel_core::{SqlError, SqlResult, states};
+use teseladb_rel_core::{Oid, SqlError, SqlResult, states};
 
 use crate::client::ids::{session_of, xid_of};
 use crate::locks::node::Owner;
@@ -40,7 +40,13 @@ pub struct Wait {
     pub since_ms: u64,
     /// Whether it found itself in a circle and is about to give up.
     pub dying: bool,
+    /// When it waits until nobody works at a version of the schema of a database older than this one: a session is in its
+    /// way only while it does.
+    pub older: Option<Older>,
 }
+
+/// The versions of the schema of a database older than one.
+pub type Older = (Oid, u64);
 
 /// A session, as the others see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +63,8 @@ pub struct SessionView {
     pub in_transaction: bool,
     /// What it waits for.
     pub wait: Option<Wait>,
+    /// The versions of the schemas its statement works at, by database.
+    pub schema: Vec<(Oid, u64)>,
 }
 
 impl SessionView {
@@ -66,6 +74,12 @@ impl SessionView {
             Blocker::Xid(xid) => self.xid == Some(xid),
             Blocker::Session(s) => self.session == s,
         }
+    }
+
+    /// Whether its statement works at any of those versions.
+    #[must_use]
+    pub fn works_at(&self, (database, version): Older) -> bool {
+        self.schema.iter().any(|(d, v)| *d == database && *v < version)
     }
 }
 
@@ -99,6 +113,10 @@ impl Graph {
             let mut edges = Vec::new();
             for (blocker, came_first) in &wait.on {
                 let Some(at) = sessions.iter().position(|o| o.is(*blocker)) else { continue };
+                // Whoever waits left its version before: what the other one said of it can be of before too.
+                if wait.older.is_some_and(|older| !sessions[at].works_at(older)) {
+                    continue;
+                }
                 // One that has the turn of an object in its range and still waits for the nodes has nothing yet.
                 let asks = sessions[at].wait.as_ref().is_some_and(|w| w.object == wait.object);
                 let nothing = || !has(sessions[at].session, wait.object, wait.mode);
@@ -171,8 +189,16 @@ impl Graph {
     }
 }
 
-/// The error of the session that finds a circle.
-fn report(sessions: &[SessionView], circle: &Circle) -> SqlError {
+/// The error of the session that finds a circle: `DeadLockReport`.
+fn report(cluster: &dyn Cluster, sessions: &[SessionView], circle: &Circle) -> SqlError {
+    let pids: Vec<i32> = circle.iter().map(|(at, ..)| sessions[*at].pid).collect();
+    let mut error = described(sessions, circle);
+    error.fields.running = cluster.running(&pids);
+    error
+}
+
+/// The same as the client is told of it.
+fn described(sessions: &[SessionView], circle: &Circle) -> SqlError {
     let line = |(at, blocker, _): &(usize, usize, bool)| {
         let (pid, next) = (sessions[*at].pid, sessions[*blocker].pid);
         let wait = sessions[*at].wait.as_ref()?;
@@ -234,7 +260,7 @@ pub fn look(cluster: &dyn Cluster, own: &Wait) -> SqlResult<Verdict> {
         cluster.waiting(Some(own.clone()));
         return Ok(Verdict::Wait);
     }
-    Ok(Verdict::Die(report(&before, &found)))
+    Ok(Verdict::Die(report(cluster, &before, &found)))
 }
 
 /// The same for one that begins to wait for an object of which it has something already, with those who wait for that same
@@ -256,7 +282,7 @@ pub fn look_at_once(cluster: &dyn Cluster, own: &Wait) -> SqlResult<Verdict> {
         }
         if has(view.session, own.object, own.mode) {
             let circle = vec![(me, at, false), (at, me, false)];
-            return Ok(Verdict::Die(report(&sessions, &circle)));
+            return Ok(Verdict::Die(report(cluster, &sessions, &circle)));
         }
         if own.on.iter().any(|(b, _)| view.is(*b)) {
             return Ok(Verdict::Reorder(vec![(own.object, session, view.session)]));
@@ -276,6 +302,7 @@ mod tests {
             on: on.to_vec(),
             since_ms: 1,
             dying: false,
+            older: None,
         };
         SessionView {
             session,
@@ -284,6 +311,26 @@ mod tests {
             virtual_xid: (session as i32, 1),
             in_transaction: true,
             wait: Some(wait),
+            schema: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn who_left_the_older_versions_is_in_the_way_of_no_change() {
+        let mut views =
+            [view(1, &[(Blocker::Session(2), false)]), view(2, &[(Blocker::Session(1), false)])];
+        if let Some(wait) = &mut views[0].wait {
+            wait.older = Some((Oid(5), 9));
+        }
+        let circle = |views: &[SessionView]| Graph::new(views, |_, _, _| false).circle(0).is_some();
+        for (schema, is_one) in [
+            (vec![], false),
+            (vec![(Oid(5), 9)], false),
+            (vec![(Oid(6), 8)], false),
+            (vec![(Oid(5), 8)], true),
+        ] {
+            views[1].schema = schema;
+            assert_eq!(circle(&views), is_one, "{:?}", views[1].schema);
         }
     }
 
@@ -296,7 +343,7 @@ mod tests {
             view(3, &[(Blocker::Xid(11), false)]),
             view(4, &[]),
         ];
-        let e = report(&views, &Graph::new(&views, |_, _, _| false).circle(1).unwrap());
+        let e = described(&views, &Graph::new(&views, |_, _, _| false).circle(1).unwrap());
         assert_eq!(e.message, "deadlock detected");
         assert_eq!(
             e.fields.detail.unwrap(),

@@ -5,21 +5,20 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use teseladb_columns::account::MemoryAccount;
-use teseladb_columns::array::ArrayRef;
 use teseladb_columns::compute::SortOptions;
-use teseladb_columns::compute::cast;
-use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
-use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
-use teseladb_rel_core::columns::{BATCH_ROWS, ColumnBuilder, ColumnScan};
+use teseladb_columns::datatypes::SchemaRef;
+use teseladb_columns::record_batch::RecordBatch;
+use teseladb_rel_core::columns::BATCH_ROWS;
 use teseladb_rel_core::relation::Storage;
-use teseladb_rel_core::services::{Direction, RowScan, ScanSpec, TempFile};
-use teseladb_rel_core::{Relation, Session, SqlError, SqlResult};
+use teseladb_rel_core::services::TempFile;
+use teseladb_rel_core::{Session, SqlError, SqlResult};
 use teseladb_rel_nodes::JoinType;
+use teseladb_rel_nodes::instrument::{Detail, SortMethod, SortReport, Space};
 use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::driver::{Advance, Node as Tree, PlanStats, Stepper, Stepping};
 use teseladb_sqlexec::filter::Filter;
 use teseladb_sqlexec::join::{BuildSide, HashJoin, JoinType as Kind};
-use teseladb_sqlexec::operator::{Inputs, IoRequest, IoResult, Operator, StatementEnv, Step};
+use teseladb_sqlexec::operator::{Inputs, IoRequest, IoResult, Operator, StatementEnv, Step, Took};
 use teseladb_sqlexec::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use teseladb_sqlexec::project::Projection;
 use teseladb_sqlexec::sort::ExternalSort;
@@ -27,8 +26,9 @@ use teseladb_sqlexec::topk::TopK;
 use teseladb_sqlexec::union::Union;
 use teseladb_sqlplan::common::SqlError as BatchError;
 
-use super::expr::{Expr, bind, bind_order, type_of};
-use super::plan::{OrderedBy, Part, Section, Shape, Side, Top};
+use super::expr::{Expr, bind, bind_order};
+use super::leaf::{Leaf, Origin, Table, schema_of};
+use super::plan::{Joined, OrderedBy, Part, Section, Shape, Side, Top};
 use crate::exchange::Share;
 use crate::node::{PlanNode, build};
 use crate::rows::{hash_mem, work_mem};
@@ -36,10 +36,6 @@ use crate::state::EState;
 
 /// The work of one step: some batches of rows of a few columns. The session is asked between two whether it was cancelled.
 const STEP_UNITS: u64 = 1 << 20;
-/// The most bytes a batch takes from the rows, unless it has only one.
-const BATCH_BYTES: usize = 8 << 20;
-/// The largest value in a column whose bytes are all together: a batch of them fits in one.
-const TOGETHER_BYTES: usize = 128 << 10;
 /// The most rows of a sort with a limit that are kept in a heap.
 const HEAP_ROWS: u64 = 1 << 16;
 
@@ -68,7 +64,7 @@ type Result<T> = std::result::Result<T, Failure>;
 
 /// What a source and the session share.
 #[derive(Debug, Default)]
-struct Feed {
+pub(super) struct Feed {
     batch: Option<RecordBatch>,
     wanted: bool,
     done: bool,
@@ -108,114 +104,6 @@ impl Operator for Source {
     }
 }
 
-/// Where the batches of a source come from.
-enum Origin {
-    Table { rel: Rc<Relation>, columns: Vec<i16>, share: Share },
-    Batches(Box<dyn ColumnScan>),
-    Rows { scan: Box<dyn RowScan>, columns: Vec<i16>, share: Share },
-    Node(PlanNode),
-}
-
-/// A source as the session sees it.
-struct Leaf {
-    from: Origin,
-    storages: Vec<Storage>,
-    schema: SchemaRef,
-    feed: Rc<RefCell<Feed>>,
-}
-
-fn schema_of(storages: &[Storage], views: bool) -> SchemaRef {
-    let field = |(i, s): (usize, &Storage)| Field::new(i.to_string(), type_of(*s, views), true);
-    Rc::new(Schema::new(storages.iter().enumerate().map(field).collect::<Vec<_>>()))
-}
-
-fn batch_of(schema: &SchemaRef, columns: Vec<ArrayRef>, rows: usize) -> Result<RecordBatch> {
-    let options = RecordBatchOptions::new().with_row_count(Some(rows));
-    RecordBatch::try_new_with_options(schema.clone(), columns, &options)
-        .map_err(|e| Failure::Columns(e.into()))
-}
-
-impl Leaf {
-    /// Opens the scan of a table: by columns when the store has them.
-    fn open(&mut self, s: &mut Session) -> SqlResult<()> {
-        let Origin::Table { rel, columns, share } = &mut self.from else { return Ok(()) };
-        let part = share.part();
-        let (rel, columns) = (rel.clone(), std::mem::take(columns));
-        let store = share.store(s, &rel)?;
-        if let Some(scan) = store.scan_columns(s, &rel, &columns, (part.at, part.of))? {
-            self.from = Origin::Batches(scan);
-            return Ok(());
-        }
-        let spec = ScanSpec { columns: Some(columns.clone()), ..ScanSpec::default() };
-        let scan = share.open(s, &rel, spec)?;
-        let share = std::mem::replace(share, Share::whole());
-        self.from = Origin::Rows { scan, columns, share };
-        Ok(())
-    }
-
-    fn views(&self) -> bool {
-        self.schema.fields().iter().any(|f| f.data_type() == &DataType::BinaryView)
-    }
-
-    /// The next batch, or `None` at the end.
-    fn next(&mut self, s: &mut Session, es: &Rc<EState>) -> Result<Option<RecordBatch>> {
-        self.open(s)?;
-        if let Origin::Batches(scan) = &mut self.from {
-            let Some(batch) = scan.next(s)? else { return Ok(None) };
-            let mut columns = Vec::with_capacity(batch.num_columns());
-            for (column, field) in batch.columns().iter().zip(self.schema.fields()) {
-                columns.push(if column.data_type() == field.data_type() {
-                    column.clone()
-                } else {
-                    cast(column, field.data_type()).map_err(|e| Failure::Columns(e.into()))?
-                });
-            }
-            return batch_of(&self.schema, columns, batch.num_rows()).map(Some);
-        }
-        let views = self.views();
-        let mut builders: Vec<_> =
-            self.storages.iter().map(|storage| ColumnBuilder::new(*storage, views)).collect();
-        let (mut rows, mut bytes) = (0, 0);
-        while rows < BATCH_ROWS && bytes < BATCH_BYTES {
-            let mut add = |builder: &mut ColumnBuilder, value: Option<&_>| -> Result<()> {
-                if let Some(teseladb_rel_core::Datum::Bytes(value)) = value {
-                    if !views && value.len() > TOGETHER_BYTES {
-                        let error = "a value is too long for a column";
-                        return Err(Failure::Columns(BatchError::Execution(error.into())));
-                    }
-                    bytes += value.len();
-                }
-                Ok(builder.push(value)?)
-            };
-            match &mut self.from {
-                Origin::Rows { scan, columns, share } => {
-                    let Some(row) = scan.next(s, Direction::Forward)? else { break };
-                    s.check()?;
-                    if !share.takes() {
-                        continue;
-                    }
-                    for (builder, column) in builders.iter_mut().zip(&*columns) {
-                        add(builder, row.row.get(*column))?;
-                    }
-                }
-                Origin::Node(node) => {
-                    let Some(row) = node.next(s, es, Direction::Forward)? else { break };
-                    for (builder, value) in builders.iter_mut().zip(&row.row.0) {
-                        add(builder, value.as_ref())?;
-                    }
-                }
-                Origin::Table { .. } | Origin::Batches(_) => break,
-            }
-            rows += 1;
-        }
-        if rows == 0 {
-            return Ok(None);
-        }
-        let columns = builders.iter_mut().map(ColumnBuilder::finish).collect();
-        batch_of(&self.schema, columns, rows).map(Some)
-    }
-}
-
 /// A file of what does not fit in memory, with where each piece starts and how long it is.
 struct Spilled {
     file: Box<dyn TempFile>,
@@ -235,6 +123,9 @@ pub(super) struct Machine {
     leaves: Vec<Leaf>,
     files: BTreeMap<u64, Spilled>,
     stats: Rc<PlanStats>,
+    /// What the operators that keep rows took, by their node, and the memory each one may take.
+    took: BTreeMap<i32, Rc<Took>>,
+    memory: usize,
     time: bool,
 }
 
@@ -246,6 +137,7 @@ struct Grower<'a> {
     leaves: &'a mut std::vec::IntoIter<Origin>,
     ready: Vec<Leaf>,
     stats: Rc<PlanStats>,
+    took: BTreeMap<i32, Rc<Took>>,
 }
 
 /// The sources of a section, in the order its operators take them. They are made before the plan runs, as all its nodes.
@@ -264,7 +156,7 @@ impl Sources {
             Part::Table { table, aware, columns, .. } => {
                 let rel = es.scanned(s, *table)?;
                 let share = Share::new(es, *aware, Some(&rel));
-                all.push(Origin::Table { rel, columns: columns.clone(), share });
+                all.push(Origin::Table(Table::new(rel, columns.clone(), share)));
             }
             Part::Rows(node, _) => all.push(Origin::Node(build(s, es, node)?)),
             Part::Append { parts, .. } => {
@@ -278,6 +170,17 @@ impl Sources {
             }
         }
         Ok(())
+    }
+
+    /// The same to run again: the tables go on with what they had, whose rows no parameter changes.
+    pub fn again(self, s: &mut Session, es: &Rc<EState>, section: &Section) -> SqlResult<Sources> {
+        let mut all = Sources::new(s, es, section)?;
+        for (new, old) in all.0.iter_mut().zip(self.0) {
+            if let (Origin::Table(new), Origin::Table(old)) = (new, old) {
+                *new = old.again(s);
+            }
+        }
+        Ok(all)
     }
 
     /// Shows the nodes that work by rows.
@@ -395,13 +298,20 @@ impl Grower<'_> {
                     join.right.keys.clone(),
                     BuildSide::Right,
                 )?
-                .with_filter(filter);
+                .with_filter(filter)
+                .with_took(self.took.entry(join.hash).or_default().clone());
                 self.shaped(Tree::new(Box::new(op), vec![left, right]), &join.shape)
             }
         }
     }
 
-    fn sorted(&mut self, tree: Tree, keys: &[OrderedBy], bound: Option<u64>) -> Result<Tree> {
+    fn sorted(
+        &mut self,
+        id: i32,
+        tree: Tree,
+        keys: &[OrderedBy],
+        bound: Option<u64>,
+    ) -> Result<Tree> {
         let mut by = Vec::with_capacity(keys.len());
         for key in keys {
             let options = SortOptions { descending: key.descending, nulls_first: key.nulls_first };
@@ -412,9 +322,12 @@ impl Grower<'_> {
         }
         let from = schema(&tree);
         let rows = bound.and_then(|b| usize::try_from(b).ok());
+        let took = self.took.entry(id).or_default().clone();
         Ok(match (rows, bound) {
-            (Some(rows), Some(..=HEAP_ROWS)) => over(TopK::try_new(by, from, rows)?, tree),
-            _ => over(ExternalSort::try_new(by, from)?.with_fetch(rows), tree),
+            (Some(rows), Some(..=HEAP_ROWS)) => {
+                over(TopK::try_new(by, from, rows)?.with_took(took), tree)
+            }
+            _ => over(ExternalSort::try_new(by, from)?.with_fetch(rows).with_took(took), tree),
         })
     }
 }
@@ -445,13 +358,20 @@ impl Machine {
         // A hash of the groups is faster over bytes that are together; what gives rows takes values of any length.
         let views = !matches!(section.top, Top::Groups { .. });
         let mut leaves = sources.0.into_iter();
-        let mut grower =
-            Grower { s, es, views, leaves: &mut leaves, ready: Vec::new(), stats: stats.clone() };
+        let mut grower = Grower {
+            s,
+            es,
+            views,
+            leaves: &mut leaves,
+            ready: Vec::new(),
+            stats: stats.clone(),
+            took: BTreeMap::new(),
+        };
         let tree = grower.part(&section.part)?;
         let root = match &section.top {
             Top::Rows => tree,
             Top::Sorted { id, keys, list } => {
-                let tree = grower.sorted(tree, keys, bound)?;
+                let tree = grower.sorted(*id, tree, keys, bound)?;
                 let tree = grower.project(tree, list)?;
                 wrapped(tree).counted(&stats, number(*id, false))
             }
@@ -465,7 +385,7 @@ impl Machine {
                 over(super::groups::aggregate(by, states, &input, &mut bind)?, tree)
             }
         };
-        let leaves = grower.ready;
+        let (leaves, took) = (grower.ready, grower.took);
         let time = es.measure.time;
         Ok(Machine {
             root,
@@ -474,6 +394,8 @@ impl Machine {
             leaves,
             files: BTreeMap::new(),
             stats,
+            took,
+            memory: hash_mem(s),
             time,
         })
     }
@@ -545,6 +467,32 @@ impl Machine {
     pub fn counted(&self, id: i32) -> (u64, u64, u64) {
         let (gave, had) = (self.stats.get(number(id, false)), self.stats.get(number(id, true)));
         (gave.rows, had.rows, gave.time_micros + had.time_micros)
+    }
+
+    /// The sources, when it is not going on.
+    pub fn sources(self) -> Sources {
+        Sources(self.leaves.into_iter().map(|leaf| leaf.from).collect())
+    }
+
+    /// What the table of a join says of itself, with `came` rows.
+    pub fn table(&self, join: &Joined, came: u64) -> Detail {
+        let took = self.took.get(&join.hash).cloned().unwrap_or_default();
+        Detail::Hash(join.estimate.report(self.memory, came, &took))
+    }
+
+    /// How the node `id` sorted its rows, which would give only `bound`.
+    pub fn sort(&self, id: i32, bound: Option<u64>) -> Detail {
+        let Some(took) = self.took.get(&id) else { return Detail::None };
+        let some = bound.is_some_and(|b| b <= HEAP_ROWS && took.rows.get() > b.saturating_mul(2));
+        let method = match took.runs.get() {
+            0 if some => SortMethod::TopN,
+            0 => SortMethod::Quick,
+            1 => SortMethod::External,
+            _ => SortMethod::ExternalMerge,
+        };
+        let on_disk = took.runs.get() > 0;
+        let bytes = if on_disk { took.written.get() } else { took.peak.get() as u64 };
+        Detail::Sort(SortReport { method, space: Space { on_disk, bytes } })
     }
 
     /// Shows the nodes that work by rows.

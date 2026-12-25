@@ -16,112 +16,30 @@ path = "src/main.rs"
 # The engine crate is also named `teseladb`; only the library documents under that name.
 doc = false
 
-# Its own `main`: the same binary is the test and, in node mode, the cluster's processes.
-[[test]]
-name = "cluster_local"
-harness = false
-
-# Their own `main` (tests/common/procs.rs): every node of a test runs in a process of its own, one
-# process per node (D4), and the binary is that process in node mode.
-[[test]]
-name = "admin"
-harness = false
-
-[[test]]
-name = "client_port_engine"
-harness = false
-
-[[test]]
-name = "client_tasks"
-harness = false
-
 # A node with its own engine, then ports on the engine the process starts for them: in order, in
 # one `main` (D4).
 [[test]]
-name = "quiesce"
+name = "fresh_cluster"
 harness = false
 
 [[test]]
-name = "xdp_clients"
+name = "enroll"
 harness = false
 
 [[test]]
-name = "admin_port"
+name = "replicas"
 harness = false
 
 [[test]]
-name = "rel_http_cluster"
+name = "removed_replica"
 harness = false
 
 [[test]]
-name = "api_keys"
+name = "split"
 harness = false
 
 [[test]]
-name = "backup"
-harness = false
-
-[[test]]
-name = "concurrent_joins"
-harness = false
-
-# Its own `main`: nodes that lack a model of the catalog of embedding models and are refused, each in a process of
-# its own (026 T082).
-[[test]]
-name = "embed_join"
-harness = false
-
-# Its own `main`: the build of an `autoEmbed` index and the search by text on a node in a process of its own (026 T094).
-[[test]]
-name = "embed_build"
-harness = false
-
-# Its own `main`: search indexes of the three kinds answer at once after a restart of their node, killed or stopped
-# (011 FR-012, finding F008).
-[[test]]
-name = "search_restart"
-harness = false
-
-# Its own `main`: an `autoEmbed` index without `numDimensions` takes the model's on a node in a process of its own.
-[[test]]
-name = "embed_dimensions"
-harness = false
-
-[[test]]
-name = "embed_redefine"
-harness = false
-
-[[test]]
-name = "rest_embeddings"
-harness = false
-
-[[test]]
-name = "embed_views"
-harness = false
-
-[[test]]
-name = "embed_read_your_writes"
-harness = false
-[[test]]
-name = "embed_large_document"
-harness = false
-
-[[test]]
-name = "embed_split"
-harness = false
-
-# Its own `main`: `shardCollection` of a filled collection, with and without a vector index (018 FR-001).
-[[test]]
-name = "shard_filled"
-harness = false
-
-# Its own `main`: the loads, lists and drops of embedding models over nodes in processes of their own (026 T083).
-[[test]]
-name = "embed_models"
-harness = false
-
-[[test]]
-name = "embed_graph_model"
+name = "search"
 harness = false
 
 [[test]]
@@ -133,19 +51,63 @@ name = "embed_rerank_node"
 harness = false
 
 [[test]]
-name = "embed_encoder_index"
-harness = false
-
-[[test]]
-name = "embed_sparse"
-harness = false
-
-[[test]]
 name = "embed_remote"
 harness = false
 
 [[test]]
 name = "embed_providers"
+harness = false
+
+[[test]]
+name = "embed_graph_model"
+harness = false
+
+[[test]]
+name = "embed_models"
+harness = false
+
+[[test]]
+name = "embed_join"
+harness = false
+
+[[test]]
+name = "founding"
+harness = false
+
+[[test]]
+name = "rel_http_cluster"
+harness = false
+
+[[test]]
+name = "drops_free_ranges"
+harness = false
+
+[[test]]
+name = "seed_failover"
+harness = false
+
+[[test]]
+name = "tables_made_in_a_row"
+harness = false
+
+[[test]]
+name = "cluster_local"
+harness = false
+
+[[test]]
+name = "concurrent_joins"
+harness = false
+
+[[test]]
+name = "node"
+harness = false
+
+[[test]]
+name = "stop"
+harness = false
+
+[[test]]
+name = "logins_cluster"
 harness = false
 
 [[test]]
@@ -156,130 +118,8 @@ harness = false
 name = "procs_non_voting"
 harness = false
 
-# Its own `main`: the SQL of a non-voting node among processes (025 T198, D4).
-[[test]]
-name = "sql_non_voting"
-harness = false
-
-[[test]]
-name = "crud"
-harness = false
-
-[[test]]
-name = "fresh_cluster"
-harness = false
-
-[[test]]
-name = "oplog_tools"
-harness = false
-
-[[test]]
-name = "tenant_access"
-harness = false
-
-[[test]]
-name = "logins_cluster"
-harness = false
-
-[[test]]
-name = "tenant_rate_limits"
-harness = false
-
-[[test]]
-name = "tenant_storage_quota"
-harness = false
-
-[[test]]
-name = "tenant_suspend"
-harness = false
-
-[[test]]
-name = "tenant_usage"
-harness = false
-
-[[test]]
-name = "enroll"
-harness = false
-
-[[test]]
-name = "mcp"
-harness = false
-
-[[test]]
-name = "large_history"
-harness = false
-
-[[test]]
-name = "node"
-harness = false
-
-[[test]]
-name = "rel_waits"
-harness = false
-
-[[test]]
-name = "replicas"
-harness = false
-
-[[test]]
-name = "rest"
-harness = false
-
-[[test]]
-name = "rest_idempotency"
-harness = false
-
-[[test]]
-name = "rollback"
-harness = false
-
-[[test]]
-name = "search"
-harness = false
-
-# Its own `main`: the segments' files written from engine threads, in one engine (D4).
-[[test]]
-name = "search_segments_engine"
-harness = false
-
-# Its own `main`: a node stopped while a segment file is being written, and started again (D4).
-[[test]]
-name = "search_segments_stop"
-harness = false
-
-# Its own `main`: a node whose index is written again, redefined, dropped and started again (D4).
-[[test]]
-name = "search_graph_files"
-harness = false
-
-# Its own `main`: nodes whose collection's range splits, merges and leaves one of them (D4).
-[[test]]
-name = "search_segments_leave"
-harness = false
-
-# Its own `main`: nodes whose replica of a range a drain removes, while up and while down.
-[[test]]
-name = "removed_replica"
-harness = false
-
-[[test]]
-name = "sessions"
-harness = false
-
-[[test]]
-name = "seed_failover"
-harness = false
-
-[[test]]
-name = "split"
-harness = false
-
 [[test]]
 name = "transactions"
-harness = false
-
-[[test]]
-name = "driver_semantics"
 harness = false
 
 [[test]]
@@ -287,116 +127,47 @@ name = "work_on_leaders"
 harness = false
 
 [[test]]
-name = "primary_preferred_reads"
+name = "admin"
 harness = false
 
 [[test]]
-name = "write_block"
+name = "admin_port"
 harness = false
 
 [[test]]
-name = "stop"
-harness = false
-
-# Its own `main`: the statements of the native SQL in the engines it starts, one after another (D4).
-[[test]]
-name = "sql_driver"
-harness = false
-
-# Its own `main`: the `sql` command on a running node (D4).
-[[test]]
-name = "sql_statement"
-harness = false
-
-# Its own `main`: cursors of more than 16 MiB read in full batches on a running node (D4).
-[[test]]
-name = "cursor_batches"
-harness = false
-
-# Its own `main`: databases created and dropped one after another on one node free their ranges (D4).
-[[test]]
-name = "drops_free_ranges"
-harness = false
-
-# Its own `main`: collections made and filled one after another in one database answer in bounded time (D4).
-[[test]]
-name = "tables_made_in_a_row"
-harness = false
-
-# Its own `main`: the cursor of the `sql` command reading its statement as it is asked, on a running node (D4).
-[[test]]
-name = "sql_cancel"
-harness = false
-
-# Its own `main`: the spill of statements to the node's temporary store in one engine (D4).
-[[test]]
-name = "sql_spill"
-harness = false
-
-# Its own `main`: the frees of the statements' batches on their shards in one engine (D4).
-[[test]]
-name = "sql_foreign_frees"
-harness = false
-
-# Its own `main`: the node's queue of SQL statements in one engine (D4).
-[[test]]
-name = "sql_admission"
-harness = false
-
-# Its own `main`: statements over collections spread over cores and nodes, a node per process (D4).
-[[test]]
-name = "sql_spread"
-harness = false
-
-# Its own `main`: the port of the BI tools on every node of a cluster of three, a node per process (D4).
-[[test]]
-name = "sql_bi_cluster"
-harness = false
-
-# Its own `main`: statements whose coordinator or fragment node is killed, a node per process (D4).
-[[test]]
-name = "sql_liveness"
+name = "rel_zones"
 harness = false
 
 [[test]]
-name = "sql_read_mark"
+name = "rel_subscription"
 harness = false
 
 [[test]]
-name = "sql_vector"
-harness = false
-
-# Its own `main`: nodes with a cold tier on a folder, in this process, one after another (D4).
-[[test]]
-name = "sql_archive_job"
-harness = false
-
-# Its own `main`: SQL over released windows against the MQL reads, on one node and on three node processes (D4).
-[[test]]
-name = "sql_archive_reads"
-harness = false
-
-# Its own `main`: a read of a slow archive store in an engine thread leaves its core running, in one engine (D4).
-[[test]]
-name = "archive_store_off_core"
+name = "rel_workers"
 harness = false
 
 [[test]]
-name = "sql_secrets"
+name = "backup"
 harness = false
 
-# Its own `main`: nodes whose pieces are read where their fragment runs, by the reactors or by fold threads, each in
-# a process of its own (the size of a piece is set for the process).
+# Its own `main`: nodes that lack a model of the catalog of embedding models and are refused, each in a process of
+# its own (026 T082).
+# Its own `main`: search indexes of the three kinds answer at once after a restart of their node, killed or stopped
+# (011 FR-012, finding F008).
+# Its own `main`: the loads, lists and drops of embedding models over nodes in processes of their own (026 T083).
+# Its own `main`: a session of a node that waits for one of another (033, D4).
 [[test]]
-name = "sql_pieces"
+name = "rel_requests"
 harness = false
 
-# Its own `main`: nodes whose joins send the bounds of their build sides to the fragments of their probe sides, each
-# in a process of its own (the size of a piece is set for the process).
 [[test]]
-name = "sql_join_filters"
+name = "rel_waits"
 harness = false
 
+# Its own `main`: the segments' files written from engine threads, in one engine (D4).
+# Its own `main`: a node stopped while a segment file is being written, and started again (D4).
+# Its own `main`: a node whose index is written again, redefined, dropped and started again (D4).
+# Its own `main`: nodes whose collection's range splits, merges and leaves one of them (D4).
 [dependencies]
 teseladb-names = { workspace = true }
 teseladb-stages = { path = "../teseladb-stages" }
@@ -428,14 +199,8 @@ teseladb-keys = { path = "../teseladb-keys" }
 teseladb-json = { workspace = true }
 teseladb-mcp = { path = "../teseladb-mcp" }
 teseladb-rest = { path = "../teseladb-rest" }
-teseladb-wire = { path = "../teseladb-wire" }
-teseladb-topology = { path = "../teseladb-topology" }
-teseladb-exec = { path = "../teseladb-exec" }
-teseladb-plan = { path = "../teseladb-plan" }
-teseladb-mql = { path = "../teseladb-mql" }
 teseladb-auth = { path = "../teseladb-auth" }
 teseladb-bson = { workspace = true }
-teseladb-changestream = { path = "../teseladb-changestream" }
 teseladb-crypto = { workspace = true }
 teseladb-x509 = { workspace = true }
 teseladb-tls = { workspace = true }
@@ -449,18 +214,14 @@ teseladb-parquet = { path = "../teseladb-parquet" }
 teseladb-rel-catalog = { workspace = true }
 teseladb-rel-core = { workspace = true }
 teseladb-rel-nodes = { workspace = true }
+teseladb-rel-parse = { workspace = true }
 teseladb-rel-search = { workspace = true }
 teseladb-rel-session = { workspace = true }
 teseladb-rel-store = { workspace = true }
 teseladb-rel-txn = { workspace = true }
-# The numbers of the cursors, which say in which node each one is.
-teseladb-session = { path = "../teseladb-session" }
-teseladb-sql = { path = "../teseladb-sql" }
 teseladb-sqlexec = { path = "../teseladb-sqlexec" }
 teseladb-sqlwire = { path = "../teseladb-sqlwire" }
 teseladb-sqlplan = { path = "../teseladb-sqlplan" }
-# The embedding source the indexer of an `autoEmbed` index takes its jobs from (026 T093).
-teseladb-search = { path = "../teseladb-search" }
 
 [dev-dependencies]
 teseladb-rel-testkit = { workspace = true }

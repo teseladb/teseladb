@@ -59,18 +59,17 @@ pub fn view_closed(
 
 /// Whether a leader's view whose closed mark is `closed` ([`view_closed`]) serves a read at the fixed mark `at` (025
 /// FR-023): only at or below it, where no write the view lacks can be. Above it a write still in the log may be at or
-/// below `at`, and the read goes through the core. The faulty variant `sql_view_serves_above_closed` serves any mark;
-/// the simulator's `sql` workload catches it with `sql_equivalence`.
+/// below `at`, and the read goes through the core. The faulty variant `view_serves_above_closed` serves any mark;
+/// the simulator's `outside-reads` workload catches it with its `mvcc` checker.
 pub fn view_serves_at(at: Hlc, closed: Hlc) -> bool {
-    at <= closed || cfg!(teseladb_bug = "sql_view_serves_above_closed")
+    at <= closed || cfg!(teseladb_bug = "view_serves_above_closed")
 }
 
 /// Whether the views a leader publishes close its idle ranges at the clock (025 FR-023, FR-084; MQLR row 4): from the
 /// publication after a reader asked for closed marks (a SQL statement, `RangeViews::ask_closed`) until
 /// [`CLOSED_DEMAND_SPAN`](crate::host::CLOSED_DEMAND_SPAN) passes without another ask. Without the demand a view
 /// closes as if writes were in flight ([`view_closed`] without the last index nor the clock), so the core reads
-/// neither. The core keeps one; the simulator's `sql` workload drives the same one across quiet spells longer than
-/// the span.
+/// neither. The core keeps one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClosedDemand {
     /// Until when the views close idle ranges at the clock; `None` while no ask is in force.
@@ -93,17 +92,6 @@ impl ClosedDemand {
             None => false,
         }
     }
-}
-
-/// Whether a leader keeps the view of a range it published before instead of building it at this publication
-/// (`closing`: the views close idle ranges at the clock, [`ClosedDemand::closing`]): never, a view's contents and
-/// closed mark are those of the poll that publishes it. The faulty variant `sql_closed_mark_stale_after_idle` keeps
-/// the last view while no statement asks: after a quiet spell the view still holds what it applied and the clock
-/// mark it closed at before the spell, and the first statement takes them as current, missing the writes the range
-/// answered since. The simulator's `sql` workload catches it with `sql_equivalence`.
-#[must_use]
-pub fn view_kept(closing: bool) -> bool {
-    !closing && cfg!(teseladb_bug = "sql_closed_mark_stale_after_idle")
 }
 
 /// The mark a replica that applied up to `applied` reads at, from the closed marks it knows

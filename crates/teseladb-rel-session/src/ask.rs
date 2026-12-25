@@ -6,25 +6,22 @@ use core::net::IpAddr;
 use std::collections::VecDeque;
 
 use teseladb_rel_catalog::lsyscache::format_type;
-use teseladb_rel_core::ids::pg_authid;
-use teseladb_rel_core::{CacheId, Datum, Oid, Session, SqlError, SqlResult, states};
+use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, states};
 use teseladb_sqlwire::rel::PROTOCOL_3_0;
+use teseladb_sqlwire::rel::auth::{CertNames, Given};
 use teseladb_sqlwire::rel::cancel::CancelKey;
 use teseladb_sqlwire::rel::client::statement::{self, Page};
 use teseladb_sqlwire::rel::frame::Message;
-use teseladb_sqlwire::rel::hba::{self, Rule};
-use teseladb_sqlwire::rel::password;
 use teseladb_sqlwire::rel::start::{Replication, Startup};
 
 use crate::channel;
 use crate::dispatch::{self, Flow};
-use crate::start::{Client, Login, Of, Progress, Site};
+use crate::guc::check::is_superuser;
+use crate::limits::{self, Door};
+use crate::start::{self, Client, Login, Proof, Site};
 
 /// The most rows asked of a statement at a time.
 const CHUNK: usize = 1_000;
-/// The rules for who proved who it is before it came here.
-const PROVEN: &str = "local all all trust\nhost all all all trust\n";
-
 /// Takes what the session sent since the last time.
 pub type Sent<'a> = &'a dyn Fn() -> Vec<u8>;
 
@@ -44,98 +41,89 @@ pub struct Asker {
     pub address: Option<(IpAddr, u16)>,
     /// Whether its connection is encrypted.
     pub encrypted: bool,
+    /// The names of its certificate, if it gave a good one.
+    pub certificate: Option<CertNames>,
+    /// That it proved who it is; without it, only a rule that asks for nothing lets it in.
+    pub proof: Option<Proof>,
+    /// By which door it comes.
+    pub door: Option<Door>,
 }
 
-/// The node for who proved who it is before: the role and the database still have to let it in.
-struct Proven<'a>(&'a dyn Site, Vec<Rule>);
-
-impl Site for Proven<'_> {
-    fn rules(&self) -> Vec<Rule> {
-        self.1.clone()
-    }
-    fn connections(&self, of: Of) -> SqlResult<i64> {
-        self.0.connections(of)
-    }
-    fn count(&self, role: Oid, database: Oid) -> SqlResult<()> {
-        self.0.count(role, database)
-    }
-    fn places(&self) -> i64 {
-        self.0.places()
-    }
-    fn is_at(&self, address: IpAddr, name: &str) -> bool {
-        self.0.is_at(address, name)
-    }
-    fn interfaces(&self) -> Vec<(IpAddr, u8)> {
-        self.0.interfaces()
-    }
-    fn check_directory(&self, _: &Rule, _: &str, _: &str) -> SqlResult<bool> {
-        Ok(false)
-    }
-    fn check_token(&self, _: &Rule, _: &str, _: &str) -> SqlResult<bool> {
-        Ok(false)
+impl Asker {
+    /// What it would say and be as a client of a connection.
+    fn starts(self) -> (Startup, Client) {
+        let (address, port) = self.address.unzip();
+        let startup = Startup {
+            protocol: PROTOCOL_3_0,
+            user: self.user,
+            database: self.database,
+            options: None,
+            settings: self.settings,
+            replication: Replication::No,
+        };
+        let client = Client {
+            address,
+            port: port.unwrap_or_default(),
+            encrypted: self.encrypted,
+            certificate: self.certificate,
+            ..Client::default()
+        };
+        (startup, client)
     }
 }
 
-/// Makes the session one of who asks, as the start of a connection does.
+/// Makes the session one of who asks, as the start of a connection does, by the rules of the node.
 ///
 /// # Errors
 ///
-/// The role or the database is not there or does not let it in.
+/// The rules, the role or the database do not let it in.
 pub fn enter(
     s: &mut Session,
     sent: Sent<'_>,
     site: &dyn Site,
     key: CancelKey,
     asker: Asker,
-) -> SqlResult<()> {
-    let (address, port) = asker.address.unzip();
-    let startup = Startup {
-        protocol: PROTOCOL_3_0,
-        user: asker.user,
-        database: asker.database,
-        options: None,
-        settings: asker.settings,
-        replication: Replication::No,
-    };
-    let site = Proven(site, hba::parse(PROVEN, "")?);
-    let client = Client {
-        address,
-        port: port.unwrap_or_default(),
-        encrypted: asker.encrypted,
-        ..Client::default()
-    };
-    match Login::new(startup, key).begin(s, &site, client)? {
-        Progress::Ready => {}
-        Progress::Wait => return Err(SqlError::internal("a client that proved who it is")),
-    }
+) -> SqlResult<bool> {
+    let (proof, door) = (asker.proof.clone(), asker.door);
+    let (startup, client) = asker.starts();
+    let mut login = Login::new(startup, key);
+    login.door = door;
+    login.begin_proved(s, site, client, proof.as_ref())?;
     channel::of(s)?.flush(s)?;
     // What a session tells its client at the start, which nobody waits for here.
     drop(sent());
-    Ok(())
+    Ok(login.is_superuser())
 }
 
-/// A secret that no password has, with the work of any other. It is that of the roles that have none.
-const NOBODY: &str = "SCRAM-SHA-256$4096:AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-
-/// Whether a password is that of a role that can start a session. Whoever asks does not learn what is wrong when it is
-/// not, nor by the time it takes.
+/// Whether who asks is who it says: its proof, or why not, which nobody but the log learns, nor by the time it takes. It has
+/// to give what the rule of the node asks a connection like its own for. One that names no database needs the rule of any of
+/// them, of which `first` is tried first.
 ///
 /// # Errors
 ///
 /// The catalogs do not answer.
-pub fn proves(s: &mut Session, role: &str, password: &str) -> SqlResult<bool> {
-    let row = dispatch::in_transaction(s, |s| s.lookup(CacheId::Authname, &[Datum::text(role)]))?;
-    let now = s.env().now();
-    let (mut secret, mut is_good) = (None, false);
-    if let Some(row) = row {
-        secret =
-            row.get(pg_authid::ROLPASSWORD).map(|v| v.as_str().map(str::to_owned)).transpose()?;
-        let until = row.get(pg_authid::ROLVALIDUNTIL).map(|v| v.as_i64()).transpose()?;
-        is_good = row.bool(pg_authid::ROLCANLOGIN)? && until.is_none_or(|until| until >= now);
-    }
-    is_good &= secret.is_some();
-    let secret = secret.as_deref().unwrap_or(NOBODY);
-    Ok(password::verify_password(role, secret, password) && is_good)
+pub fn proves(
+    s: &mut Session,
+    site: &dyn Site,
+    asker: &Asker,
+    given: &Given,
+    first: &str,
+) -> SqlResult<Result<Proof, SqlError>> {
+    let (startup, client) = asker.clone().starts();
+    start::proves(s, site, &startup, &client, (given, first), asker.door)
+}
+
+/// Fails if the database of a session does not take statements by a door now.
+///
+/// # Errors
+///
+/// That one, or the catalogs do not answer.
+pub fn goes_on(s: &mut Session, door: Door) -> SqlResult<()> {
+    let look = |s: &mut Session| {
+        let (role, database) = (s.session_user, s.database);
+        if is_superuser(s, role)? { Ok(()) } else { limits::is_open(s, door, database) }
+    };
+    if dispatch::is_started(s) { look(s) } else { dispatch::in_transaction(s, look) }
 }
 
 /// A column of what a statement gives.
@@ -185,6 +173,8 @@ impl Statement {
         }
         let mut made = Statement { columns, ..Statement::default() };
         made.takes(page);
+        // The names of the types were read after the answer.
+        dispatch::rests(s);
         Ok(made)
     }
 
@@ -233,6 +223,13 @@ impl Statement {
     }
 }
 
+/// How long a statement that goes on may wait for somebody to read its next rows, in microseconds, if its session has a limit
+/// for it: that of who is idle in a transaction, or what is left to its transaction.
+#[must_use]
+pub fn idle_limit(s: &mut Session) -> Option<i64> {
+    dispatch::reader_limit(s)
+}
+
 /// Leaves the statement that goes on, without its other rows.
 ///
 /// # Errors
@@ -257,6 +254,7 @@ fn send(s: &mut Session, sent: Sent<'_>, messages: &[Message], page: &mut Page) 
     }
     channel::of(s)?.flush(s)?;
     page.read(&sent())?;
+    dispatch::rests(s);
     Ok(flow)
 }
 

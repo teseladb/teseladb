@@ -353,6 +353,10 @@ impl Merges {
         if self.off || self.backoff.get(&d.group).is_some_and(|b| now < b.until) {
             return;
         }
+        // The balancer would cut it again there.
+        if replicas.is_zone_edge(&d.end) {
+            return;
+        }
         let Some(right) = replicas.starting_at(&d.end).filter(|_| !d.end.is_empty()) else {
             return;
         };
@@ -702,6 +706,10 @@ mod tests {
             m.intent(&core, &r, &ranges.descs[0], cold, &mut out);
             assert!(out.is_empty());
             m.set_off(false);
+            // Nor where a zone begins.
+            let (split, _, zoned, _, of) = opened(|g| g.zone_edges = [vec![2]].into());
+            m.intent(&split, &zoned, &of.descs[0], cold, &mut out);
+            assert!(out.is_empty());
             m.intent(&core, &r, &ranges.descs[0], cold, &mut out);
             assert_eq!(
                 out,

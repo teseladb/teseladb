@@ -3,7 +3,7 @@
 //! ask it what its cores see, and stop, kill or restart it.
 //!
 //! A node process writes one line to standard output once its ports are open (`member peer=…
-//! clients=… admin=… http=… rel=… cores=…`), or `error <kind> <message>` if it could not start, and then
+//! admin=… http=… rel=… cores=…`), or `error <kind> <message>` if it could not start, and then
 //! answers the requests of its standard input one line each ([`serve`]): `ready`, `sql-ready`, `id`, `view`,
 //! `status`, `range`, `ranges`, `put`, `get`, `token`,
 //! `rel-woken`. It stops when its standard input ends (its
@@ -49,14 +49,14 @@ pub use parent::{NodeProc, StartError, log_path, spawn_self, spawn_self_with_env
 
 /// First argument of a test binary that runs as a node process.
 pub const NODE_PROCESS: &str = "--node-process";
-/// The ports a restarted node process listens on again: `peer;clients;admin;http`.
+/// The ports a restarted node process listens on again: `peer;admin;http;rel`.
 pub const PORTS: &str = "--ports";
 
 /// The line a node process writes once its ports are open.
 const MEMBER: &str = "member";
 /// The line a node process writes when it could not start.
 const ERROR: &str = "error";
-/// The request that waits until the node's SQL gates are open ([`Node::wait_sql_ready`]).
+/// The request that waits until the node's port of SQL takes sessions ([`Node::wait_sql_ready`]).
 const SQL_READY: &str = "sql-ready";
 /// An empty list or a missing value in a line.
 const NONE: &str = "-";
@@ -76,7 +76,7 @@ const LOG_TAIL: usize = 40;
 // ----- the node process -----
 
 /// What a node process takes after [`NODE_PROCESS`]: `<recipe> [--join a,b] [--dir path]
-/// [--param p]... [--ports peer;clients;admin;http;rel]`. With `--dir` its disks are the files there,
+/// [--param p]... [--ports peer;admin;http;rel]`. With `--dir` its disks are the files there,
 /// on the engine; without it, memory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeArgs {
@@ -97,8 +97,6 @@ pub struct NodeArgs {
 pub struct Ports {
     /// Inter-node address.
     pub peer: SocketAddr,
-    /// Clients' addresses.
-    pub clients: Vec<SocketAddr>,
     /// Administration port.
     pub admin: Option<SocketAddr>,
     /// HTTP port's addresses.
@@ -164,9 +162,6 @@ impl NodeArgs {
         let mut cfg = NodeConfig { admin_listen: cfg.admin_listen.or(Some(loopback)), ..cfg };
         if let Some(p) = &self.ports {
             cfg.listen_peer = p.peer;
-            if let Some(c) = cfg.client.as_mut() {
-                c.addrs.clone_from(&p.clients);
-            }
             if p.admin.is_some() {
                 cfg.admin_listen = p.admin;
             }
@@ -184,9 +179,8 @@ impl NodeArgs {
 impl Ports {
     fn to_arg(&self) -> String {
         format!(
-            "{};{};{};{};{}",
+            "{};{};{};{}",
             self.peer,
-            addrs_text(&self.clients),
             self.admin.map_or_else(|| NONE.to_owned(), |a| a.to_string()),
             addrs_text(&self.http),
             addrs_text(&self.rel)
@@ -195,13 +189,12 @@ impl Ports {
 
     fn parse(s: &str) -> Result<Ports, String> {
         let parts: Vec<&str> = s.split(';').collect();
-        let [peer, clients, admin, http, rel] = parts.as_slice() else {
-            return Err(format!("{PORTS}: peer;clients;admin;http;rel, not {s}"));
+        let [peer, admin, http, rel] = parts.as_slice() else {
+            return Err(format!("{PORTS}: peer;admin;http;rel, not {s}"));
         };
         let bad = |e: String| format!("{PORTS} {s}: {e}");
         Ok(Ports {
             peer: peer.parse().map_err(|e| bad(format!("{e}")))?,
-            clients: parse_addrs(clients).map_err(bad)?,
             admin: parse_addrs(admin).map_err(bad)?.first().copied(),
             http: parse_addrs(http).map_err(bad)?,
             rel: parse_addrs(rel).map_err(bad)?,
@@ -333,9 +326,8 @@ pub fn serve(
 fn member_line(node: &Node) -> String {
     let admin = node.admin_addr().map_or_else(|| NONE.to_owned(), |a| a.to_string());
     format!(
-        "{MEMBER} peer={} clients={} admin={admin} http={} rel={} cores={}",
+        "{MEMBER} peer={} admin={admin} http={} rel={} cores={}",
         node.peer_addr(),
-        addrs_text(node.client_addrs()),
         addrs_text(&node.http_addrs()),
         addrs_text(&node.rel_addrs()),
         node.cores()
@@ -388,6 +380,7 @@ fn answer(node: &Node, line: &str) -> String {
             },
             None => "err other the key goes in hexadecimal".to_owned(),
         },
+        ["rel-waits-for"] => format!("ok {}", node.rel_waits_for().unwrap_or_default()),
         ["rel-woken"] => format!("ok {}", node.rel_woken()),
         ["token", secs] => match secs.parse() {
             Ok(s) => match node.create_enroll_token(Duration::from_secs(s)) {

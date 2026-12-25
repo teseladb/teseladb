@@ -11,14 +11,14 @@ use std::time::Duration;
 
 use teseladb_rel_catalog::bootstrap::{Initial, initial};
 use teseladb_rel_core::server_file::ServerPrograms;
-use teseladb_rel_core::{Env, FnTable, Oid, Session, Severity, SqlError, SqlResult};
+use teseladb_rel_core::{Env, FnTable, Session, Severity, SqlError, SqlResult, states};
 use teseladb_rel_nodes::explain::{Explaining, MemoryUse};
 use teseladb_rel_session::channel::{self, Channel, Moment, Port, Stop};
 use teseladb_rel_session::dispatch::{self, Flow};
-use teseladb_rel_session::node::{Answer, Ask, Peers};
-use teseladb_rel_session::notify;
+use teseladb_rel_session::node::{Answer, Ask, Peers, activity};
 use teseladb_rel_session::start::{Client, Login, Progress};
 use teseladb_rel_session::wiring::{self, Core, Place};
+use teseladb_rel_session::{crew, notify};
 use teseladb_rel_txn::deadlock::{SessionView, Wait};
 use teseladb_rel_txn::port::Cluster;
 use teseladb_rel_txn::service::Txns;
@@ -27,14 +27,21 @@ use teseladb_sqlwire::rel::cancel::{BackendId, CancelKey, LONG_KEY};
 use teseladb_sqlwire::rel::frame::{Frames, Message};
 use teseladb_sqlwire::rel::start::{Start, Startup, Step};
 
+use super::crew::{Boxes, Job};
 use super::files;
 use super::peers::{Bell, Crew, House, Rope, Told, lock};
-use super::remote::{Line, Remote, Still, Watch};
+use super::remote::{Line, Still, Watch};
 
 /// Where the keys of the ranges in memory begin.
 const ROOT: &[u8] = b"\x01";
 /// The seconds from 1970 to 2000.
 const EPOCH: u64 = 946_684_800;
+
+/// The moment of the clock of the ranges, as the sessions count it.
+pub fn moment(line: &Line) -> i64 {
+    (line.wall().saturating_sub(EPOCH * 1_000) * 1_000).cast_signed()
+}
+
 /// The stack of a thread, and what a session is told that it has of it.
 pub const STACK: usize = 80 << 20;
 const DEPTH: usize = 64 << 20;
@@ -56,6 +63,7 @@ pub struct Desk {
     functions: Rc<FnTable>,
     crew: Crew,
     line: Line,
+    boxes: Boxes,
     told: Told,
     renewed: Cell<u64>,
     /// Whether it is looking after them now: what it asks for waits too.
@@ -63,8 +71,23 @@ pub struct Desk {
 }
 
 impl Desk {
+    /// The services of a thread that serves clients. The first one makes the catalogs.
+    pub fn of_clients(line: Line, crew: Crew, number: u64, boxes: Boxes) -> Rc<Desk> {
+        let initial = initial().expect("the catalogs");
+        let desk = Desk::new(line, crew, number, boxes, &initial);
+        if number == 0 {
+            desk.found(&initial);
+        }
+        desk
+    }
+
+    /// Those of one that works for the statements of others.
+    pub fn of_worker(line: Line, crew: Crew, number: u64, boxes: Boxes) -> Rc<Desk> {
+        Desk::new(line, crew, number, boxes, &initial().expect("the catalogs"))
+    }
+
     /// The services of the core of a number.
-    pub fn new(line: Line, crew: Crew, number: u64, initial: &Initial) -> Rc<Desk> {
+    fn new(line: Line, crew: Crew, number: u64, boxes: Boxes, initial: &Initial) -> Rc<Desk> {
         let here = 0u8;
         STACK_START.set(std::ptr::from_ref(&here).addr());
         let place = Place {
@@ -86,6 +109,7 @@ impl Desk {
             functions: Rc::new(functions),
             crew,
             line,
+            boxes,
             told,
             renewed,
             looking: Cell::new(false),
@@ -105,7 +129,7 @@ impl Desk {
     }
 
     /// Makes the catalogs.
-    pub fn found(self: &Rc<Self>, initial: &Initial) {
+    fn found(self: &Rc<Self>, initial: &Initial) {
         let port = Rc::new(self.wire(None, 1, Arc::default()));
         let cluster = Rc::new(self.line.seat(Rc::new(Still)));
         self.core.found(initial, cluster, port).expect("the catalogs");
@@ -132,7 +156,8 @@ impl Desk {
         let port = Rc::new(self.wire(None, 1, Arc::default()));
         let (mut s, _) = self.core.session(Rc::new(self.line.seat(Rc::new(Still))), port);
         let leases = self.core.leases();
-        let mut done: SqlResult<()> = told.iter().try_for_each(|d: &Oid| leases.told(&mut s, *d));
+        let mut done: SqlResult<()> =
+            told.iter().try_for_each(|(d, version)| leases.told(&mut s, *d, *version));
         if renews {
             done = done.and_then(|()| leases.renew(&mut s));
         }
@@ -148,24 +173,70 @@ impl Desk {
         stream.set_read_timeout(Some(PAUSE)).expect("a socket that waits a little");
         let bell = Arc::new(Bell::default());
         let rope = Rope(bell.clone());
-        let backend = lock(&self.crew.sessions).enter(PROTOCOL_3_0, [7; LONG_KEY], rope).backend.0;
+        let started = moment(&self.line);
+        let mut sessions = lock(&self.crew.sessions);
+        let backend = sessions.enter(PROTOCOL_3_0, [7; LONG_KEY], rope).backend.0;
+        sessions.note(backend, |a| a.started = started);
+        drop(sessions);
         let wire = Rc::new(self.wire(Some(stream), backend, bell));
-        if let Some(startup) = wire.started() {
-            let remote = Rc::new(self.line.seat(wire.clone()));
-            let number = remote.session();
-            remote.job(move |c| c.view(number, |v| v.pid = backend));
-            self.converse(&wire, remote, startup);
+        match wire.started() {
+            Some(startup) => self.converse(&wire, startup),
+            None => lock(&self.crew.sessions).leave(backend),
         }
-        lock(&self.crew.sessions).leave(backend);
     }
 
-    fn converse(self: &Rc<Self>, wire: &Rc<Wire>, remote: Rc<Remote>, startup: Startup) {
+    /// The next thing the thread is given, `None` if nothing more will come. Meanwhile it looks after its leases: whoever
+    /// changes the schema waits for them.
+    pub fn next_of<T>(self: &Rc<Self>, given: &Receiver<T>) -> Option<T> {
+        loop {
+            match given.recv_timeout(PAUSE) {
+                Ok(next) => return Some(next),
+                Err(RecvTimeoutError::Timeout) => self.look_after(),
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+
+    /// Does the work of a session that works for the statement of another one.
+    pub fn work(self: &Rc<Self>, job: Job) {
+        let wire = Rc::new(self.wire(None, job.backend, job.bell));
+        let (mut session, _) = self.session(&wire);
+        let done = crew::work(&mut session, Rc::new(self.boxes.clone()), job.own, &job.terms);
+        if let Err(e) = done
+            && e.code != states::QUERY_CANCELED
+        {
+            eprintln!("a worker: {e:?}");
+        }
+        self.end(&wire, &mut session);
+    }
+
+    /// The session of a wire.
+    fn session(self: &Rc<Self>, wire: &Rc<Wire>) -> (Session, Rc<Txns>) {
+        let remote = Rc::new(self.line.seat(wire.clone()));
+        let (number, backend) = (remote.session(), wire.backend);
+        remote.job(move |c| c.view(number, |v| v.pid = backend));
         let (session, txns) = self.core.session(remote, wire.clone());
         let mut session = session.with_functions(self.functions.clone());
-        let s = &mut session;
-        s.slot::<Explaining>().memory = memory_use;
-        let channel = channel::of(s).expect("the client");
+        session.slot::<Explaining>().memory = memory_use;
+        let channel = channel::of(&mut session).expect("the client");
         wire.channel.replace(Rc::downgrade(&channel));
+        (session, txns)
+    }
+
+    fn end(&self, wire: &Wire, s: &mut Session) {
+        // Nothing stops what it undoes.
+        wire.channel.replace(Weak::new());
+        if let Err(e) = dispatch::end(s) {
+            eprintln!("{e:?}");
+        }
+        lock(&self.crew.sessions).leave(wire.backend);
+    }
+
+    fn converse(self: &Rc<Self>, wire: &Rc<Wire>, startup: Startup) {
+        let (mut session, txns) = self.session(wire);
+        let s = &mut session;
+        crew::attach(s, Rc::new(self.boxes.clone()));
+        let channel = channel::of(s).expect("the client");
         let key = CancelKey::new(BackendId(wire.backend), startup.protocol, [7; LONG_KEY]);
         let address = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let client = Client { address, ..Client::default() };
@@ -179,11 +250,7 @@ impl Desk {
             // The client may be gone.
             let _ = channel.error(s, &e).and_then(|()| channel.flush(s));
         }
-        // Nothing stops what it undoes.
-        wire.channel.replace(Weak::new());
-        if let Err(e) = dispatch::end(s) {
-            eprintln!("{e:?}");
-        }
+        self.end(wire, s);
     }
 }
 
@@ -249,9 +316,10 @@ impl Wire {
     }
 
     fn put(&self, bytes: &[u8]) {
-        // A client that is gone is found out when it is read.
-        if let Some(stream) = self.stream.borrow_mut().as_mut() {
-            let _ = stream.write_all(bytes);
+        let mut stream = self.stream.borrow_mut();
+        if stream.as_mut().is_some_and(|stream| stream.write_all(bytes).is_err()) {
+            // Its statement stops when it looks.
+            *lock(&self.bell.stop) = Stop::ClientGone;
         }
     }
 
@@ -304,8 +372,11 @@ impl Wire {
                 // Whoever undid it leaves it told: the next statement fails.
                 let _ = txns.beat(s);
             }
-            if idle.as_ref().is_some_and(|(at, _)| self.now() >= *at) {
-                return idle.map_or(Ok(()), |(_, e)| Err(e));
+            if let Some((_, e)) = idle.take_if(|(at, _)| self.now() >= *at) {
+                if matches!(dispatch::waited(s, &e), Flow::End) {
+                    return Ok(());
+                }
+                idle = self.idle(s);
             }
         }
     }
@@ -332,6 +403,9 @@ impl Watch for Wire {
     }
     fn waiting(&self, wait: Option<Wait>) {
         lock(&self.desk.crew.sessions).waiting(self.backend, wait, self.desk.line.wall());
+    }
+    fn running(&self, pids: &[i32]) -> Vec<(i32, String)> {
+        activity::statements(&self.desk.crew, pids)
     }
     fn told(&self) -> Vec<SessionView> {
         match lock(&self.desk.crew.sessions).answer(&Ask::Waits, 0) {
@@ -364,7 +438,7 @@ impl Port for Wire {
     }
     fn now(&self) -> i64 {
         // The clock of the ranges, so that nothing that a session promises in time runs out before it is its time.
-        (self.desk.line.wall().saturating_sub(EPOCH * 1_000) * 1_000).cast_signed()
+        moment(&self.desk.line)
     }
     fn random(&self) -> u64 {
         let mut x = self.random.get();
@@ -413,29 +487,9 @@ impl Port for Wire {
 }
 
 /// A thread that serves the connections it is given, one after another.
-pub fn work(
-    line: Line,
-    crew: Crew,
-    number: u64,
-    streams: &Receiver<TcpStream>,
-    busy: &AtomicBool,
-    ready: impl FnOnce(),
-) {
-    let initial = initial().expect("the catalogs");
-    let desk = Desk::new(line, crew, number, &initial);
-    if number == 0 {
-        desk.found(&initial);
-    }
-    drop(initial);
-    ready();
-    loop {
-        match streams.recv_timeout(PAUSE) {
-            Ok(stream) => {
-                desk.serve(stream);
-                busy.store(false, Ordering::Release);
-            }
-            Err(RecvTimeoutError::Timeout) => desk.look_after(),
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
+pub fn serve(desk: &Rc<Desk>, streams: &Receiver<TcpStream>, busy: &AtomicBool) {
+    while let Some(stream) = desk.next_of(streams) {
+        desk.serve(stream);
+        busy.store(false, Ordering::Release);
     }
 }

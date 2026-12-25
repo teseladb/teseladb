@@ -218,7 +218,7 @@ pub fn estimate_rel_size(
     }
     let visible = f64::from(row.need(pg_class::RELALLVISIBLE)?.as_i32()?);
     let store = s.store();
-    let mut pages = (store.placement(s, rel)?.bytes as f64 / PAGE).ceil();
+    let mut pages = (store.about(s, rel)?.bytes as f64 / PAGE).ceil();
     // A table that was never analysed is probably about to grow.
     if pages < 10.0 && reltuples < 0.0 && !row.bool(pg_class::RELHASSUBCLASS)? {
         pages = 10.0;
@@ -230,7 +230,8 @@ pub fn estimate_rel_size(
         reltuples / relpages
     } else {
         let width = relation_data_width(s, rel.oid, &rel.desc, widths)? + ROW_HEADER + ITEM;
-        crate::selfuncs::clamp_row_est(f64::from((PAGE as i32 - PAGE_HEADER) / width))
+        let full = super::plancat::option_number(rel, "fillfactor")?.unwrap_or(100);
+        crate::selfuncs::clamp_row_est(f64::from((PAGE as i32 - PAGE_HEADER) * full / 100 / width))
     };
     Ok((pages, (density * pages).round_ties_even(), (visible / pages).min(1.0)))
 }

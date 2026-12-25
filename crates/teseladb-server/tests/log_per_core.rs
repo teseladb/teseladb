@@ -5,20 +5,25 @@
 #![cfg(target_os = "linux")]
 
 mod common;
+#[path = "common/ranges.rs"]
+mod ranges;
+#[path = "common/rel_client.rs"]
+mod rel_client;
 
 use std::fs;
 use std::path::PathBuf;
 
-use common::{Client, READY, batch, config, docs, ok, until};
-use teseladb_bson::{Document, Value};
+use common::{READY, config, local};
+use rel_client::Client;
 use teseladb_io::device_log::format;
 use teseladb_io::engine::disk::DiskPlace;
 use teseladb_server::log_place::PER_CORE_DIR;
 use teseladb_server::node::{Node, NodeConfig, NodeError, lock_dir};
 
-const DB: &str = "logs";
 const CORES: u16 = 4;
-const DOCS: i32 = 400;
+/// Where the table is cut: a range for each core.
+const CUTS: [&str; 3] = ["(100)", "(200)", "(300)"];
+const ROWS: usize = 400;
 
 /// A data directory removed when the test ends.
 struct Dir(PathBuf);
@@ -43,6 +48,7 @@ fn try_start(dir: &Dir, per_core: bool) -> Result<Node, NodeError> {
         data_dir: Some(dir.0.clone()),
         cores: Some(CORES),
         log_per_core: Some(per_core),
+        admin_listen: Some(local()),
         ..config(Vec::new())
     };
     let lock = lock_dir(&dir.0).expect("locks the directory");
@@ -60,30 +66,26 @@ fn holds(dir: &std::path::Path) -> bool {
     fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
 }
 
-fn count(c: &mut Client, coll: &str) -> Option<Value> {
-    let r = c.run(DB, Document::new().with("count", coll));
-    ok(&r).then(|| r.get("n").cloned()).flatten()
+/// Makes the table, with a range on each core: every one writes.
+fn table(node: &Node, c: &mut Client) {
+    c.run("create table c (id int primary key, v int)");
+    let at = node.admin_addr().unwrap().to_string();
+    ranges::cut(&at, "c", &CUTS);
+    ranges::spread(&at, "c", CORES);
+}
+
+fn count(c: &mut Client) -> usize {
+    c.one("select count(*) from c").parse().unwrap()
 }
 
 #[test]
 fn a_node_with_a_log_for_each_core_keeps_what_it_wrote_over_a_restart() {
     let dir = Dir::new("restart");
     let node = start(&dir, true);
-    let mut c = Client::new(&node);
-    // A collection over the partitions of the node's cores (D-186): every core writes.
-    let r = c.run(DB, Document::new().with("create", "c"));
-    assert!(ok(&r), "{r:?}");
-    for at in (0..DOCS).step_by(100) {
-        let insert = Document::new().with("insert", "c").with("documents", docs(at..at + 100));
-        let r = c.run(DB, insert);
-        assert!(ok(&r), "{r:?}");
-    }
-    // The count reaches what was written: right after an insert across partitions, and while the
-    // partitions of a new collection go to their cores, it may still be short of it (two
-    // defects of the counts read from the views, whatever the log, 007 FR-039).
-    until("the count of what was written", || {
-        (count(&mut c, "c") == Some(Value::Int32(DOCS))).then_some(())
-    });
+    let mut c = Client::of(&node);
+    table(&node, &mut c);
+    c.run(&format!("insert into c select i, i from generate_series(0, {}) i", ROWS - 1));
+    assert_eq!(count(&mut c), ROWS);
     drop(c);
     node.stop();
 
@@ -95,13 +97,9 @@ fn a_node_with_a_log_for_each_core_keeps_what_it_wrote_over_a_restart() {
     assert!(!holds(&dir.0.join(format::DIR)), "the node's one log holds files");
 
     let node = start(&dir, true);
-    let mut c = Client::new(&node);
-    // The ranges elect their leaders again after the start.
-    until("a count after the restart", || count(&mut c, "c"));
-    assert_eq!(count(&mut c, "c"), Some(Value::Int32(DOCS)), "the documents written before");
-    let r = c.run(DB, Document::new().with("find", "c").with("limit", 5));
-    assert!(ok(&r), "{r:?}");
-    assert_eq!(batch(&r, "firstBatch").len(), 5);
+    let mut c = Client::of(&node);
+    assert_eq!(count(&mut c), ROWS, "the rows written before");
+    assert_eq!(c.rows("select id, v from c where id % 80 = 0").len(), 5);
     drop(c);
     node.stop();
 
@@ -114,9 +112,9 @@ fn a_node_with_a_log_for_each_core_keeps_what_it_wrote_over_a_restart() {
 fn a_data_directory_with_the_node_s_one_log_does_not_start_with_a_log_for_each_core() {
     let dir = Dir::new("one-log");
     let node = start(&dir, false);
-    let mut c = Client::new(&node);
-    let r = c.run(DB, Document::new().with("insert", "c").with("documents", docs(0..10)));
-    assert!(ok(&r), "{r:?}");
+    let mut c = Client::of(&node);
+    c.run("create table c (id int primary key)");
+    c.run("insert into c select generate_series(1, 10)");
     drop(c);
     node.stop();
     assert!(holds(&dir.0.join(format::DIR)));
@@ -124,9 +122,8 @@ fn a_data_directory_with_the_node_s_one_log_does_not_start_with_a_log_for_each_c
     assert!(refused.contains("needs a new data directory"), "started, or failed with: {refused}");
     // As it was, it starts and has what it wrote.
     let node = start(&dir, false);
-    let mut c = Client::new(&node);
-    until("a count after the restart", || count(&mut c, "c"));
-    assert_eq!(count(&mut c, "c"), Some(Value::Int32(10)));
+    let mut c = Client::of(&node);
+    assert_eq!(count(&mut c), 10);
     drop(c);
     node.stop();
 }

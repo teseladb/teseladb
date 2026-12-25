@@ -15,6 +15,7 @@ use teseladb_rel_store::index::derived::Derived;
 use crate::deadlock::{SessionView, Wait};
 use crate::locks::Object;
 use crate::locks::node::{Blocked, NodeAsk, Owner};
+use crate::size::{Sizes, Writes};
 use crate::snapshot::Exported;
 use crate::xid::snapshot::PgSnapshot;
 
@@ -54,10 +55,24 @@ pub type Then = Box<dyn FnOnce(Result<Reply, RangeError>) -> Vec<Ask> + Send>;
 pub struct Held {
     /// The node that leads each of its ranges, in the order of the keys.
     pub leaders: Vec<u64>,
+    /// The node of the session; 0 when it is not known.
+    pub here: u64,
     /// About how many keys.
     pub keys: u64,
     /// Their bytes in the disks, of one copy.
     pub bytes: u64,
+    /// Whether some part of it could not be read, and is not counted.
+    pub is_cut: bool,
+}
+
+impl Held {
+    /// Adds what the next range holds.
+    pub fn add(&mut self, leader: Option<u64>, part: &Held) {
+        self.leaders.extend(leader);
+        self.keys += part.keys;
+        self.bytes += part.bytes;
+        self.is_cut |= part.is_cut;
+    }
 }
 
 pub use teseladb_rel_store::kv::KvPart as Part;
@@ -188,14 +203,34 @@ pub trait Cluster {
     fn derived(&self) -> Option<Rc<Derived>> {
         None
     }
-    /// Removes an interval that nobody reads any more, with its history and outside any transaction.
+    /// Removes what an interval that nobody reads any more has, outside any transaction and with a version of its own for
+    /// each key: a read at a mark of before still finds it while the ranges keep their history.
     fn clear(&self, span: (&[u8], &[u8])) -> SqlResult<()>;
     /// What an interval holds and where, for who knows this of the transactions: what it has written counts, and what
     /// others have not committed does not.
     fn held(&self, span: (&[u8], &[u8]), view: &TxnView) -> SqlResult<Held>;
+    /// The sizes that the sessions of the core share for their plans; `None` where they share none, and each plan measures.
+    fn sizes(&self) -> Option<Rc<Sizes>> {
+        None
+    }
+    /// What tells later whether an interval of one part of a table was written; `None` when nothing does.
+    fn writes(&self, _: (&[u8], &[u8])) -> SqlResult<Option<Writes>> {
+        Ok(None)
+    }
+    /// The nodes that lead the ranges of an interval and the one of the session, as [`Cluster::held`] gives them, by the
+    /// routes of the node.
+    fn leaders(&self, _: (&[u8], &[u8])) -> SqlResult<(Vec<u64>, u64)> {
+        Ok((Vec::new(), 0))
+    }
     /// Cuts an interval in the parts that each range has, in order, with how many pieces of about a block each one has.
     fn pieces(&self, (start, end): (&[u8], &[u8])) -> SqlResult<Vec<Part>> {
-        Ok(vec![Part { start: start.to_vec(), end: end.to_vec(), leader: None, pieces: 1 }])
+        Ok(vec![Part {
+            start: start.to_vec(),
+            end: end.to_vec(),
+            leader: None,
+            here: false,
+            pieces: 1,
+        }])
     }
     /// Where some pieces of a part are, by their places in it, which go up. One that is no longer there is left out.
     fn piece_spans(&self, part: &Part, _places: &[u64]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -246,6 +281,10 @@ pub trait Cluster {
     fn waiting(&self, wait: Option<Wait>);
     /// The sessions of all the nodes.
     fn sessions(&self) -> SqlResult<Vec<SessionView>>;
+    /// What some sessions run, by their numbers, for the log of the node. By default it is not known.
+    fn running(&self, _pids: &[i32]) -> Vec<(i32, String)> {
+        Vec::new()
+    }
     /// Sleeps at most some milliseconds; fails if the statement was cancelled or its time is over.
     fn sleep_ms(&self, ms: u64) -> SqlResult<()>;
     /// Sleeps as [`Cluster::sleep_ms`] does between two looks at whether what the session waits for came, and less if the

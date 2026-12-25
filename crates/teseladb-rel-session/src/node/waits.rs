@@ -2,8 +2,8 @@
 //! `statement_timeout`, with `lock_timeout` or when the others wait for the one that waits.
 
 use teseladb_rel_core::{Session, SqlResult};
-use teseladb_rel_txn::deadlock::SessionView;
 use teseladb_rel_txn::service::Txns;
+use teseladb_rel_txn::stall::Whom;
 
 use crate::channel;
 use crate::txn::Beats;
@@ -19,7 +19,7 @@ const POLL: u64 = 10_000;
 /// The statement was cancelled, its time is over, or the others wait for it.
 pub(super) fn while_so(
     s: &mut Session,
-    by: &dyn Fn(&SessionView) -> bool,
+    by: Whom<'_>,
     still: &mut dyn FnMut(&mut Session) -> SqlResult<bool>,
 ) -> SqlResult<()> {
     let channel = channel::of(s).ok().filter(|c| !c.is_limited());

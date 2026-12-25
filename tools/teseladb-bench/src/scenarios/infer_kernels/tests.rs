@@ -203,3 +203,11 @@ fn the_split_runs_every_task_on_the_calling_thread() {
     pool.run(&mut [&mut ta, &mut tb, &mut tc]);
     assert_eq!(done, [true; 3]);
 }
+
+#[test]
+fn the_binary_of_a_measure_names_its_version_profile_and_commit() {
+    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+    assert_eq!(binary_of("0.2.3", Some("abc123")), format!("0.2.3 {profile} abc123"));
+    assert_eq!(binary_of("0.2.3", Some("")), format!("0.2.3 {profile}"));
+    assert_eq!(binary_of("0.2.3", None), format!("0.2.3 {profile}"));
+}

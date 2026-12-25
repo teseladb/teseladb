@@ -78,9 +78,14 @@ impl Level {
     }
 }
 
+/// Makes the notifications of a database for the session of a backend.
+pub type Make = Rc<dyn Fn(Oid, i32) -> Rc<dyn Bus>>;
+
 #[derive(Default)]
 struct State {
     bus: Option<Rc<dyn Bus>>,
+    /// What makes them, for a session that is made before it is in a database.
+    make: Option<Make>,
     listening: BTreeSet<Rc<str>>,
     /// Whether the session ever listened: until it does, there is nothing to stop.
     ever: bool,
@@ -108,9 +113,20 @@ pub fn attach(s: &mut Session, bus: Rc<dyn Bus>) {
     s.slot::<State>().bus = Some(bus);
 }
 
+/// Gives a session what makes the notifications of its database, the first time it uses them.
+pub(crate) fn attach_later(s: &mut Session, make: Make) {
+    s.slot::<State>().make = Some(make);
+}
+
 fn bus(s: &mut Session) -> SqlResult<Rc<dyn Bus>> {
-    let bus = s.slot::<State>().bus.clone();
-    bus.ok_or_else(|| SqlError::internal("the session has no notifications"))
+    if let Some(bus) = &s.slot::<State>().bus {
+        return Ok(bus.clone());
+    }
+    let make = s.slot::<State>().make.clone().filter(|_| s.database.is_valid());
+    let make = make.ok_or_else(|| SqlError::internal("the session has no notifications"))?;
+    let bus = make(s.database, pid(s));
+    attach(s, bus.clone());
+    Ok(bus)
 }
 
 fn trace(s: &mut Session, what: impl FnOnce() -> String) {

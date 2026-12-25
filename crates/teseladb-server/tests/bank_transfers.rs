@@ -1,84 +1,44 @@
-//! Transfers between the accounts of a collection created with `create`, whose documents are
-//! spread over partitions in ranges of their own (003 FR-012, D-186), in transactions with read
-//! concern `snapshot` and write concern `majority`, while another client adds up the balances by
-//! MQL and by SQL and reads every document (008 FR-003, FR-022; 005 FR-031). Every read sees
-//! the transfers whole, the balances add up to what they started with, each account comes once
-//! and every stored document is BSON. Finding F004 of the 026 tester (08-12-2026): from the
-//! first second the sums came out as 4,987, 5,046 or 5,006, and after a while the reads failed
-//! with «stored document with a broken frame»; the same load on a collection born on its first
-//! insert, or without transactions, showed nothing.
+//! Transfers between the accounts of a table cut in ranges of their own (003 FR-012), in transactions, while another client
+//! adds up the balances and reads every row (008 FR-003, FR-022; 005 FR-031). Every read sees the transfers whole, the
+//! balances add up to what they started with and each account comes once. Finding F004 of the 026 tester (08-12-2026): from
+//! the first second the sums came out as 4,987, 5,046 or 5,006; the same load over one range, or without transactions, showed
+//! nothing.
 #![cfg(target_os = "linux")]
 
 mod common;
+#[path = "common/ranges.rs"]
+mod ranges;
+#[path = "common/rel_client.rs"]
+mod rel_client;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{Client, READY, batch, config, ok, wait_sql_ready_with};
-use teseladb_bson::{Document, Value};
+use common::{READY, config, local};
+use rel_client::Client;
 use teseladb_io::engine::disk::DiskPlace;
-use teseladb_server::node::Node;
+use teseladb_server::node::{Node, NodeConfig};
 
-const DB: &str = "f004";
-const BANK: &str = "bank";
-const ACCOUNTS: i32 = 5;
-const BALANCE: i64 = 1000;
+const ACCOUNTS: u64 = 5;
+const BALANCE: u64 = 1000;
+/// A range for each account.
+const CUTS: [&str; 4] = ["(1)", "(2)", "(3)", "(4)"];
+const CORES: u16 = 2;
 /// How long the clients run.
 const RUN: Duration = Duration::from_secs(45);
 /// The symptoms kept to show when the test fails.
 const SHOWN: usize = 20;
 
-fn account(i: i32) -> String {
-    format!("a{i}")
-}
-
-fn lsid(n: u8) -> Document {
-    Document::new().with("id", Value::Binary { subtype: 4, bytes: vec![n; 16] })
-}
-
-/// `$inc` of `bal` by `by` on account `i`, as a statement of transaction `txn`.
-fn inc(i: i32, by: i64, txn: i64, first: bool) -> Document {
-    let q = Document::new().with("_id", account(i));
-    let u = Document::new().with("$inc", Document::new().with("bal", by));
-    let cmd = Document::new()
-        .with("update", BANK)
-        .with("updates", vec![Document::new().with("q", q).with("u", u).into()])
-        .with("lsid", lsid(1))
-        .with("txnNumber", Value::Int64(txn))
-        .with("autocommit", false);
-    match first {
-        true => cmd
-            .with("startTransaction", true)
-            .with("readConcern", Document::new().with("level", "snapshot")),
-        false => cmd,
-    }
-}
-
-/// `commitTransaction` or `abortTransaction` of transaction `txn`.
-fn end(what: &str, txn: i64) -> Document {
-    Document::new()
-        .with(what, 1)
-        .with("lsid", lsid(1))
-        .with("txnNumber", Value::Int64(txn))
-        .with("autocommit", false)
-        .with("writeConcern", Document::new().with("w", "majority"))
-}
-
-/// One transfer of `amount` from account `from` to account `to` in transaction `txn`: whether it
-/// committed. A conflict aborts it.
-fn transfer(c: &mut Client, (from, to): (i32, i32), amount: i64, txn: i64) -> bool {
-    let r = c.run(DB, inc(from, -amount, txn, true));
-    let r = match ok(&r) {
-        true => c.run(DB, inc(to, amount, txn, false)),
-        false => r,
-    };
-    if ok(&r) {
-        let r = c.run("admin", end("commitTransaction", txn));
-        return ok(&r);
-    }
-    let _ = c.run("admin", end("abortTransaction", txn));
-    false
+/// One transfer of `amount` between two accounts: whether it committed. A conflict undoes it.
+fn transfer(c: &mut Client, (from, to): (u64, u64), amount: u64) -> bool {
+    c.run("begin isolation level repeatable read");
+    let went =
+        [(from, format!("- {amount}")), (to, format!("+ {amount}"))].iter().all(|(id, by)| {
+            c.attempt(&format!("update bank set bal = bal {by} where id = {id}")).is_ok()
+        });
+    let end = if went { "commit" } else { "rollback" };
+    c.attempt(end).is_ok() && went
 }
 
 /// A small generator of the transfers, the same in every run.
@@ -92,136 +52,83 @@ impl Steps {
     }
 }
 
-fn number(v: Option<&Value>) -> Option<i64> {
-    match v {
-        Some(Value::Int32(n)) => Some(i64::from(*n)),
-        Some(Value::Int64(n)) => Some(*n),
-        Some(Value::Double(x)) => Some(*x as i64),
-        _ => None,
-    }
-}
-
-/// What one round of reads found wrong, if anything: the sum and count of the balances by
-/// `$group`, by SQL and by a `find` of every document.
+/// What one round of reads found wrong, if anything: the sum and count of the balances by group, on their own, by the
+/// index of the balances and by a read of every row.
 fn read_round(c: &mut Client) -> Vec<String> {
     let mut wrong = Vec::new();
-    let want = i64::from(ACCOUNTS) * BALANCE;
-    let sum = Document::new().with("$sum", "$bal");
-    let group =
-        Document::new().with("_id", "$w").with("s", sum).with("n", Document::new().with("$sum", 1));
-    let cmd = Document::new()
-        .with("aggregate", BANK)
-        .with("pipeline", vec![Document::new().with("$group", group).into()])
-        .with("cursor", Document::new());
-    let r = c.run(DB, cmd);
-    match ok(&r) {
-        false => wrong.push(format!("$group failed: {r:?}")),
-        true => {
-            let groups = batch(&r, "firstBatch");
-            let g = match groups.first() {
-                Some(Value::Document(g)) => (number(g.get("s")), number(g.get("n"))),
-                _ => (None, None),
-            };
-            if groups.len() != 1 || g != (Some(want), Some(i64::from(ACCOUNTS))) {
-                wrong.push(format!("$group gave {groups:?}"));
-            }
+    let want = (ACCOUNTS * BALANCE).to_string();
+    let whole = vec![vec![want.clone(), ACCOUNTS.to_string()]];
+    for text in [
+        "select sum(bal), count(*) from bank group by w",
+        "select sum(bal), count(*) from bank",
+        "select sum(bal), count(*) from bank where bal > -1000000",
+    ] {
+        let r = c.attempt(text);
+        if r != Ok(whole.clone()) {
+            wrong.push(format!("{text}: {r:?}"));
         }
     }
-    let sql = "SELECT w, sum(bal) AS s, count(*) AS n FROM bank GROUP BY w";
-    let r = c.run(DB, Document::new().with("sql", sql));
-    match ok(&r) {
-        false => wrong.push(format!("SQL failed: {r:?}")),
-        true => {
-            let rows = batch(&r, "firstBatch");
-            let s = match rows.first() {
-                Some(Value::Document(row)) => number(row.get("s")),
-                _ => None,
-            };
-            if rows.len() != 1 || s != Some(want) {
-                wrong.push(format!("SQL gave {rows:?}"));
-            }
-        }
-    }
-    let r = c.run(DB, Document::new().with("find", BANK).with("filter", Document::new()));
-    match ok(&r) {
-        false => wrong.push(format!("find failed: {r:?}")),
-        true => {
-            let docs = batch(&r, "firstBatch");
-            let mut ids: Vec<String> = docs
-                .iter()
-                .filter_map(|d| match d {
-                    Value::Document(d) => match d.get("_id") {
-                        Some(Value::String(s)) => Some(s.clone()),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .collect();
-            let total: i64 = docs
-                .iter()
-                .filter_map(|d| match d {
-                    Value::Document(d) => number(d.get("bal")),
-                    _ => None,
-                })
-                .sum();
-            ids.sort_unstable();
-            let all: Vec<String> = (0..ACCOUNTS).map(account).collect();
-            if ids != all || total != want {
-                wrong.push(format!("find gave {ids:?} adding up to {total}"));
-            }
-        }
+    let r = c.attempt("select id, bal from bank order by id");
+    let read = r.as_ref().is_ok_and(|rows| {
+        let ids = rows.iter().map(|row| row[0].clone());
+        let total: i64 = rows.iter().map(|row| row[1].parse::<i64>().unwrap()).sum();
+        ids.eq((0..ACCOUNTS).map(|i| i.to_string())) && total.to_string() == want
+    });
+    if !read {
+        wrong.push(format!("the rows: {r:?}"));
     }
     wrong
 }
 
 #[test]
-fn transfers_in_transactions_add_up_on_every_read_of_a_created_collection() {
-    let node = Node::start(config(Vec::new()), DiskPlace::Memory, None).unwrap();
+fn transfers_in_transactions_add_up_on_every_read_of_a_table_in_ranges() {
+    let cfg = NodeConfig { cores: Some(CORES), admin_listen: Some(local()), ..config(Vec::new()) };
+    let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
-    let mut c = Client::new(&node);
-    wait_sql_ready_with(&mut c);
-    assert!(ok(&c.run(DB, Document::new().with("create", BANK))));
-    let accounts: Vec<Value> = (0..ACCOUNTS)
-        .map(|i| Document::new().with("_id", account(i)).with("w", 0).with("bal", BALANCE).into())
-        .collect();
-    let r = c.run(DB, Document::new().with("insert", BANK).with("documents", accounts));
-    assert!(ok(&r), "{r:?}");
+    let mut c = Client::of(&node);
+    c.run("create table bank (id int primary key, w int, bal int)");
+    c.run("create index on bank (bal)");
+    c.run(&format!(
+        "insert into bank select i, 0, {BALANCE} from generate_series(0, {}) i",
+        ACCOUNTS - 1
+    ));
+    let at = node.admin_addr().unwrap().to_string();
+    ranges::cut(&at, "bank", &CUTS);
+    ranges::spread(&at, "bank", CORES);
     let stop = Arc::new(AtomicBool::new(false));
     let committed = Arc::new(AtomicU64::new(0));
-    let writer = {
+    // Two of them, which also write the same accounts at once.
+    let writers = [7, 11].map(|seed| {
         let (stop, committed) = (stop.clone(), committed.clone());
-        let mut w = Client::new(&node);
+        let mut w = Client::of(&node);
         std::thread::spawn(move || {
-            let mut steps = Steps(7);
-            let mut txn = 0i64;
+            let mut steps = Steps(seed);
             while !stop.load(Ordering::Relaxed) {
-                txn += 1;
-                let from = i32::try_from(steps.next(5)).unwrap_or(0);
-                let to = (from + 1 + i32::try_from(steps.next(4)).unwrap_or(0)) % ACCOUNTS;
-                let amount = i64::try_from(steps.next(50)).unwrap_or(0) + 1;
-                if transfer(&mut w, (from, to), amount, txn) {
+                let from = steps.next(ACCOUNTS);
+                let to = (from + 1 + steps.next(ACCOUNTS - 1)) % ACCOUNTS;
+                if transfer(&mut w, (from, to), steps.next(50) + 1) {
                     committed.fetch_add(1, Ordering::Relaxed);
                 }
             }
         })
-    };
-    let (mut rounds, mut symptoms, mut shown) = (0u64, 0u64, Vec::new());
+    });
+    let (mut rounds, mut symptoms, mut shown) = (0u64, 0, Vec::new());
     let began = Instant::now();
     while began.elapsed() < RUN {
         let wrong = read_round(&mut c);
         rounds += 1;
-        symptoms += wrong.len() as u64;
-        for w in wrong {
-            if shown.len() < SHOWN {
-                shown.push(format!("{:.1} s: {w}", began.elapsed().as_secs_f64()));
-            }
-        }
+        symptoms += wrong.len();
+        let left = SHOWN - shown.len();
+        shown.extend(
+            wrong.iter().take(left).map(|w| format!("{:.1} s: {w}", began.elapsed().as_secs_f64())),
+        );
     }
     stop.store(true, Ordering::Relaxed);
-    writer.join().expect("the writer");
+    writers.into_iter().for_each(|w| w.join().expect("a writer"));
     let transfers = committed.load(Ordering::Relaxed);
     // Once the clients stop, the accounts still add up.
     let last = read_round(&mut c);
+    drop(c);
     node.stop();
     assert!(
         symptoms == 0 && last.is_empty(),

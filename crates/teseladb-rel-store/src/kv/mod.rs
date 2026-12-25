@@ -195,6 +195,9 @@ pub struct WriteBatch {
     pub ops: Vec<Op>,
     /// What to do when another transaction holds one of the keys.
     pub wait: WaitPolicy,
+    /// Whether it commits by itself and at once, whatever becomes of the transaction. If that one already holds one of the
+    /// keys, the batch goes with it.
+    pub apart: bool,
 }
 
 impl WriteBatch {
@@ -256,6 +259,8 @@ pub enum LockOutcome {
 pub struct SpanStats {
     /// The node that leads each of its ranges, in the order of the keys.
     pub leaders: Vec<u64>,
+    /// The node of the session; 0 when it is not known.
+    pub here: u64,
     /// About how many keys.
     pub keys: u64,
     /// Their bytes in the disks, of one copy.
@@ -271,6 +276,8 @@ pub struct KvPart {
     pub end: Vec<u8>,
     /// The node that leads it, as far as this one knows.
     pub leader: Option<u64>,
+    /// Whether that node is the one of the session.
+    pub here: bool,
     /// How many pieces of about a block it has, one at least.
     pub pieces: u64,
 }
@@ -352,12 +359,18 @@ pub trait Kv {
         mode: RowLock,
         wait: WaitPolicy,
     ) -> SqlResult<Vec<LockOutcome>>;
+    /// Lets go of the last lock taken of a key, before the transaction ends: there was nothing to hold.
+    fn unlock(&mut self, _key: &[u8], _: ReadAt) -> SqlResult<()> {
+        Ok(())
+    }
     /// Waits for another transaction to finish; `false` when it has not and the caller does not wait.
     fn wait_for(&mut self, at: ReadAt, txn: u64, wait: WaitPolicy) -> SqlResult<bool>;
     /// Adds to the counter of a key, outside any transaction, and gives what it had: the caller has the numbers from there
     /// on for itself, also if its transaction is undone.
     fn reserve(&mut self, key: &[u8], count: u64) -> SqlResult<u64>;
-    /// Removes a span with its history, outside any transaction. Nobody reads it any more.
+    /// Removes what a span has, outside any transaction, once nobody reads it any more. The ranges remove each key with a
+    /// version of its own, so a read at a mark of before still finds it while they keep their history; the store in
+    /// memory of the tests keeps none.
     fn clear(&mut self, span: Span) -> SqlResult<()>;
     /// Some keys of a span chosen at random with their values, `most` or all if there are fewer, in the order of the keys.
     /// Ranges with many blocks give those of some of them; the same seed chooses the same ones.
@@ -374,6 +387,11 @@ pub trait Kv {
     }
     /// Where a span is and how much it holds.
     fn stats(&mut self, span: &Span) -> SqlResult<SpanStats>;
+    /// The same for a plan, which needs its pages and not each row: it may be of a while ago, when nothing written since
+    /// changes the plan.
+    fn about(&mut self, span: &Span) -> SqlResult<SpanStats> {
+        self.stats(span)
+    }
     /// The parts of a span that each range has, in order; none when it is not known.
     fn parts(&mut self, _: &Span) -> SqlResult<Vec<KvPart>> {
         Ok(Vec::new())

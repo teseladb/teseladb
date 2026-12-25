@@ -1,40 +1,31 @@
-//! TLS on the clients' port (013 T013, FR-007): `requireTLS` serves only TLS and closes plain
-//! connections, `allowTLS` and `preferTLS` take both, `disabled` takes only plain; client
-//! certificates required, optional or not asked for, and the peer's certificate kept for
-//! X.509 authentication.
+//! TLS on the port of SQL (013 T013, FR-007): `requireTLS` serves only TLS and refuses the sessions in
+//! clear, `allowTLS` and `preferTLS` take both, `disabled` takes only those in clear; client certificates required, optional
+//! or not asked for.
 #![cfg(target_os = "linux")]
 
-#[path = "common/port_engine.rs"]
-mod port_engine;
+mod common;
+mod started;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
 use std::time::Duration;
 
-use teseladb_bson::Document;
+use common::{READY, config, open_port};
+use started::rel_client::{Client, SqlPort, state};
+use started::{sealed, tls_to};
 use teseladb_crypto::ec::NamedCurve;
-use teseladb_server::client_listener::{ClientConfig, ClientListener, NodeState};
+use teseladb_io::engine::disk::DiskPlace;
+use teseladb_names::rel::PRODUCT_LOWER;
+use teseladb_server::node::{Node, NodeConfig};
+use teseladb_server::rel::RelPortConfig;
 use teseladb_server::tls_port::{TlsMode, TlsPort};
-use teseladb_tls::{CertifiedKey, ClientAuth, Connection, ENTROPY_LEN, Error, ServerConfig, Trust};
-use teseladb_wire::dispatch::{ClusterTime, NodeInfo, Topology};
-use teseladb_wire::msg::{HEADER_LEN, OpMsg};
+use teseladb_sqlwire::messages::Initial;
+use teseladb_tls::{CertifiedKey, ClientAuth, ServerConfig, Trust};
 use teseladb_x509::ext::GeneralName;
 use teseladb_x509::generate::{self, CertificateParams};
 use teseladb_x509::{Certificate, Name, PrivateKey, oid};
 
-struct Fixed;
-
-impl NodeState for Fixed {
-    fn info(&self) -> NodeInfo {
-        NodeInfo {
-            topology: Topology { process_id: [3; 12], counter: 0 },
-            cluster_time: ClusterTime { time: 5, increment: 1 },
-            now_ms: 1,
-            keys: None,
-            replica_set: None,
-        }
-    }
-}
+const HOST: &str = "localhost";
 
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
@@ -74,109 +65,72 @@ fn pki() -> Pki {
     Pki { ca: ca.clone(), server: leaf(2, "server"), client: leaf(3, "alice") }
 }
 
-fn listener(mode: TlsMode, auth: ClientAuth, pki: &Pki) -> ClientListener {
+/// A node whose port of SQL has `mode` and asks for the certificate of its clients as `auth` says.
+fn node(mode: TlsMode, auth: ClientAuth, pki: &Pki) -> Node {
     let mut sc = ServerConfig::new(pki.server.clone());
     sc.client_auth = auth;
     sc.trust = Trust::anchors(vec![pki.ca.clone()]);
-    let cfg = ClientConfig {
-        addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
-        tls: TlsPort::new(mode, Some(sc)),
-        ..ClientConfig::new(Vec::new())
-    };
-    port_engine::spawn_port(&cfg, Arc::new(Fixed)).unwrap()
+    let rel = RelPortConfig { tls: Some(TlsPort::new(mode, Some(sc))), ..open_port() };
+    let cfg = NodeConfig { rel: Some(rel), ..config(Vec::new()) };
+    let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    node
 }
 
-fn ping() -> Vec<u8> {
-    let cmd = Document::new().with("ping", 1).with("$db", "admin");
-    OpMsg::encode(1, 0, 0, &cmd.to_bytes().unwrap())
+/// What a session in clear is told, or that it came in.
+fn plain(at: SocketAddr) -> Option<String> {
+    let socket = TcpStream::connect(at).unwrap();
+    socket.set_read_timeout(Some(READY)).unwrap();
+    state(&Client::enter_over(Box::new(socket), PRODUCT_LOWER).1)
 }
 
-fn is_reply(bytes: &[u8]) -> bool {
-    bytes.len() > HEADER_LEN
-        && i32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize == bytes.len()
-}
-
-/// Sends a plain `ping`; whether a reply came back before the server closed.
-fn plain_ping(l: &ClientListener) -> bool {
-    let mut s = TcpStream::connect(l.addrs()[0]).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    s.write_all(&ping()).unwrap();
-    let mut buf = vec![0u8; 4096];
-    match s.read(&mut buf) {
-        Ok(n) => is_reply(&buf[..n]),
-        Err(_) => false,
-    }
-}
-
-/// A `ping` over TLS: the reply, or the error that stopped the handshake.
-fn tls_ping(
-    l: &ClientListener,
-    pki: &Pki,
-    identity: Option<CertifiedKey>,
-) -> Result<Vec<u8>, Error> {
-    let mut cc = teseladb_tls::ClientConfig::new(Trust::anchors(vec![pki.ca.clone()]));
-    cc.identity = identity;
-    let mut c =
-        Connection::client(Arc::new(cc), Some("localhost"), now() * 1000, &[7; ENTROPY_LEN], None)?;
-    let mut s = TcpStream::connect(l.addrs()[0]).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut buf = vec![0u8; 65536];
-    let mut sent = false;
-    let mut reply = Vec::new();
-    loop {
-        let out = c.take_output();
-        if !out.is_empty() {
-            let _ = s.write_all(&out);
-        }
-        if !c.is_handshaking() && !sent {
-            c.write(&ping())?;
-            sent = true;
-            continue;
-        }
-        reply.extend_from_slice(&c.read());
-        if is_reply(&reply) {
-            return Ok(reply);
-        }
-        let n = s.read(&mut buf).map_err(|_| Error::Closed)?;
-        if n == 0 {
-            return Err(Error::Closed);
-        }
-        c.feed(&buf[..n])?;
-    }
+/// Whether a session under TLS that shows `identity` reads its answer.
+fn encrypted(at: SocketAddr, pki: &Pki, identity: Option<CertifiedKey>) -> bool {
+    let connect = || sealed(tls_to(at, &pki.ca, HOST, identity.clone()).unwrap());
+    Client::over(connect).one("select ssl from pg_stat_ssl where pid = pg_backend_pid()") == "t"
 }
 
 #[test]
 fn modes_decide_what_connects() {
     let pki = pki();
-    let require = listener(TlsMode::RequireTls, ClientAuth::None, &pki);
-    assert!(tls_ping(&require, &pki, None).is_ok());
-    assert!(!plain_ping(&require));
+    let require = node(TlsMode::RequireTls, ClientAuth::None, &pki);
+    assert!(encrypted(require.sql_port(), &pki, None));
+    assert_eq!(plain(require.sql_port()).as_deref(), Some("28000"));
+    require.stop();
     for mode in [TlsMode::AllowTls, TlsMode::PreferTls] {
-        let both = listener(mode, ClientAuth::None, &pki);
-        assert!(tls_ping(&both, &pki, None).is_ok(), "{mode:?}");
-        assert!(plain_ping(&both), "{mode:?}");
+        let both = node(mode, ClientAuth::None, &pki);
+        assert!(encrypted(both.sql_port(), &pki, None), "{mode:?}");
+        assert_eq!(plain(both.sql_port()), None, "{mode:?}");
         both.stop();
     }
-    let disabled = listener(TlsMode::Disabled, ClientAuth::None, &pki);
-    assert!(plain_ping(&disabled));
-    assert!(tls_ping(&disabled, &pki, None).is_err());
-    require.stop();
+    let disabled = node(TlsMode::Disabled, ClientAuth::None, &pki);
+    Client::of(&disabled).run("select 1");
+    // Asked for TLS, it answers that it has none.
+    let mut s = TcpStream::connect(disabled.sql_port()).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut asks = Vec::new();
+    Initial::SslRequest.write(&mut asks);
+    s.write_all(&asks).unwrap();
+    let mut answer = [0];
+    s.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer, b"N");
     disabled.stop();
 }
 
 #[test]
 fn client_certificates_on_the_port() {
     let pki = pki();
-    let required = listener(TlsMode::RequireTls, ClientAuth::Required, &pki);
-    assert!(tls_ping(&required, &pki, Some(pki.client.clone())).is_ok());
-    assert_eq!(
-        tls_ping(&required, &pki, None).err(),
-        Some(Error::Peer(teseladb_tls::Alert::CertificateRequired))
-    );
-    let optional = listener(TlsMode::RequireTls, ClientAuth::Optional, &pki);
-    assert!(tls_ping(&optional, &pki, None).is_ok());
-    assert!(tls_ping(&optional, &pki, Some(pki.client.clone())).is_ok());
+    let required = node(TlsMode::RequireTls, ClientAuth::Required, &pki);
+    let at = required.sql_port();
+    assert!(encrypted(at, &pki, Some(pki.client.clone())));
+    // With TLS 1.3 the refusal comes once the client has ended its part.
+    let refused = tls_to(at, &pki.ca, HOST, None).and_then(|mut stream| stream.recv());
+    let why = refused.expect_err("came in without a certificate");
+    assert!(why.contains("CertificateRequired"), "{why}");
     required.stop();
+    let optional = node(TlsMode::RequireTls, ClientAuth::Optional, &pki);
+    assert!(encrypted(optional.sql_port(), &pki, None));
+    assert!(encrypted(optional.sql_port(), &pki, Some(pki.client.clone())));
     optional.stop();
 }
 

@@ -1,0 +1,102 @@
+> create role ana login noinherit;
+[CREATE ROLE]
+> create role team;
+[CREATE ROLE]
+> create role boss createrole;
+[CREATE ROLE]
+> create table notes (a int, who text default current_user);
+[CREATE TABLE]
+> grant team to ana;
+[GRANT ROLE]
+> grant select on notes to team;
+[GRANT]
+> grant insert (a) on notes to ana;
+[GRANT]
+> set session authorization ana;
+[SET]
+> select session_user, current_user;
+session_user|current_user
+ana|ana
+[SELECT 1]
+> insert into notes (a) values (1);
+[INSERT 0 1]
+> insert into notes values (1, 'x');
+ERROR: permission denied for table notes
+> select a, who from notes;
+ERROR: permission denied for table notes
+> set role team;
+[SET]
+> select session_user, current_user;
+session_user|current_user
+ana|team
+[SELECT 1]
+> select a, who from notes;
+a|who
+1|ana
+[SELECT 1]
+> insert into notes (a) values (2);
+ERROR: permission denied for table notes
+> set role boss;
+ERROR: permission denied to set role "boss"
+> create role other;
+ERROR: permission denied to create role (Only roles with the CREATEROLE attribute may create roles.)
+> reset role;
+[RESET]
+> select has_table_privilege('notes', 'select'), pg_has_role('team', 'member'), pg_has_role('team', 'usage');
+has_table_privilege|pg_has_role|pg_has_role
+f|t|f
+[SELECT 1]
+> begin;
+[BEGIN]
+> set local role team;
+[SET]
+> select current_user;
+current_user
+team
+[SELECT 1]
+> commit;
+[COMMIT]
+> select current_user;
+current_user
+ana
+[SELECT 1]
+> begin;
+[BEGIN]
+> set role team;
+[SET]
+> rollback;
+[ROLLBACK]
+> select current_user;
+current_user
+ana
+[SELECT 1]
+> set session authorization boss;
+[SET]
+> reset session authorization;
+[RESET]
+> set role boss;
+[SET]
+> create role other;
+[CREATE ROLE]
+> grant other to ana;
+[GRANT ROLE]
+> grant team to other;
+ERROR: permission denied to grant role "team" (Only roles with the ADMIN option on role "team" may grant this role.)
+> drop role other;
+[DROP ROLE]
+> alter role ana superuser;
+ERROR: permission denied to alter role (Only roles with the SUPERUSER attribute may change the SUPERUSER attribute.)
+> reset role;
+[RESET]
+> drop role team;
+ERROR: role "team" cannot be dropped because some objects depend on it (privileges for table notes)
+> alter role ana set statement_timeout = '7s';
+[ALTER ROLE]
+> select rolname, setconfig from pg_db_role_setting join pg_roles on setrole = pg_roles.oid where rolname = 'ana';
+rolname|setconfig
+ana|{statement_timeout=7s}
+[SELECT 1]
+> drop table notes;
+[DROP TABLE]
+> drop role ana, team, boss;
+[DROP ROLE]

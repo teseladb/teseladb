@@ -280,6 +280,28 @@ impl StatementEnv {
     }
 }
 
+/// What an operator that keeps rows took, for whoever asks once it ended.
+#[derive(Debug, Default)]
+pub struct Took {
+    /// The rows that came, in a sort.
+    pub rows: Cell<u64>,
+    /// The most bytes it held.
+    pub peak: Cell<usize>,
+    /// The runs of a sort, or the partitions of a build side, that went to disk.
+    pub runs: Cell<usize>,
+    /// The bytes of the runs of a sort.
+    pub written: Cell<u64>,
+    /// Among how many partitions the rows of a build side were.
+    pub parts: Cell<usize>,
+}
+
+impl Took {
+    /// It holds these bytes now.
+    pub fn held(&self, bytes: usize) {
+        self.peak.set(self.peak.get().max(bytes));
+    }
+}
+
 /// An operator of the execution.
 pub trait Operator: fmt::Debug {
     /// Advances the operator by at most `budget`, with the batches in `input` and the environment `env`.

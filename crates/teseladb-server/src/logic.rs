@@ -8,10 +8,8 @@
 //! when it does not lead. Group 0's leader creates the data range (`CreateRange`) and, every
 //! [`BALANCE_EVERY`], runs the balancer, whose replica changes the range's leader carries out.
 //!
-//! The core's disk operations, the log's, the rollback files', the LSM's and the snapshot
-//! transfers', go to one disk thread whose results come back in submission order: a queue
-//! remembers whose each one is. The entries of a range this replica drops in a rollback go to
-//! the rollback files ([`RollbackWriter`]).
+//! The core's disk operations, the log's, the LSM's and the snapshot transfers', go to one disk thread whose results come back in submission order: a queue
+//! remembers whose each one is.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -24,7 +22,7 @@ use teseladb_io::handshake::JoinRequest;
 use teseladb_io::peer::{JoinAccepted, PeerMsg};
 use teseladb_io::service::ServiceClass;
 use teseladb_io::{IoClass, answered_apart};
-use teseladb_meta::balancer::{BALANCE_EVERY, Decision, View, plan};
+use teseladb_meta::balancer::{BALANCE_EVERY, View, order, plan};
 use teseladb_meta::bootstrap::{
     create_data_range, create_sql_range, data_range, needs_data_range, needs_sql_range,
 };
@@ -36,32 +34,26 @@ use teseladb_multiraft::{Done, MultiRaftCore, OpError, OpId, PeerFrame, route_st
 use teseladb_raft::{ConfChange, ConfChangeKind, Role};
 use teseladb_raftlog::{IoDone, IoOp};
 use teseladb_range::host::RangeError;
-use teseladb_range::rollback::rollback_files;
 use teseladb_stages::Stage;
 use teseladb_types::{Bytes, GroupId, Nanos, NodeId};
-use teseladb_wire::commands::Shared;
-use teseladb_wire::commands::session::{KillScope, kill_local};
 
 use crate::authz_lease::{AuthGate, AuthLeaseDriver};
 use crate::catalog_ops::{CatalogAnswer, CatalogOps, CatalogReq, CatalogSender};
-use crate::clustertime_keys::KeyDriver;
 use crate::coresm::{CoreOutput, CoreSm, Group0Holder};
-use crate::data::{DataCore, DataReq, DataSender, Fold, IoOwner, RemoteTarget};
+use crate::data::{DataCore, DataReq, DataSender, IoOwner, RemoteTarget};
 use crate::data_wire::RemoteReq;
-use crate::forward::{Fetch, FetchReply, GATE_BEHIND, GATE_HELD, Request};
+use crate::forward::{Fetch, FetchReply, Request};
 use crate::frames::{from_wire, to_wire};
 use crate::liveness::{LivenessDriver, NodeRoles, SharedLoads, core_load};
 use crate::node::FOUNDER;
+use crate::node_queries::{AnswersSender, NodeQueries};
 use crate::ranges::Ranges;
 use crate::relocations::RelocateMsg;
-use crate::rollback::RollbackWriter;
-use crate::rollback::reference_layout;
 use crate::routes::SharedRoutes;
-use crate::sessions_ops::{AnswersSender, KillSender, NodeQueries, SessionOps};
 use teseladb_meta::drain::DrainError;
 use teseladb_meta::liveness::NODE_HEARTBEAT;
 
-use crate::client_listener::NodePresence;
+use crate::node_presence::NodePresence;
 use teseladb_meta::security::{Expect, Principal, SecurityOp};
 
 /// Time between two proposals of the `root` user while the cluster has none (013).
@@ -74,8 +66,6 @@ const SETTLE_CHECK: Nanos = Nanos::from_millis(100);
 enum IoSlot {
     /// The log's.
     Log,
-    /// The rollback files'.
-    Rollback,
     /// The data range's (its LSM or its transfers).
     Data(IoOwner),
     /// The data range's background work: the LSM's flushes and compactions and the core
@@ -84,11 +74,11 @@ enum IoSlot {
 }
 
 impl IoSlot {
-    /// The class of the executor's queue its operations go to (012 FR-023): the log's and the
-    /// rollback's, which a write waits for, apart from the data's.
+    /// The class of the executor's queue its operations go to (012 FR-023): the log's,
+    /// which a write waits for, apart from the data's.
     fn class(&self) -> IoClass {
         match self {
-            IoSlot::Log | IoSlot::Rollback => IoClass::Log,
+            IoSlot::Log => IoClass::Log,
             IoSlot::Data(_) => IoClass::Data,
             IoSlot::Background(_) => IoClass::Background,
         }
@@ -97,9 +87,6 @@ impl IoSlot {
 
 /// Group 0 voters at most; the other nodes stay learners.
 pub const GROUP0_MAX_VOTERS: usize = 5;
-/// The states a node's `topologyVersion` counter tells apart (active, draining, removed); the
-/// presentation's changes count in multiples of it.
-const TOPOLOGY_STATES: i64 = 3;
 
 /// Passes over the reads at the end of a turn: a pass can answer reads that register more; what
 /// is left goes at the next turn.
@@ -163,10 +150,6 @@ pub enum NodeMsg {
     Drain(NodeId, bool, Sender<Option<Result<Group0Command, DrainError>>>),
     /// A request of the node's handle for a data range (on the range's core).
     Data(DataReq, DataSender),
-    /// A [`NodeMsg::Data`] of a SQL statement that already runs, a read of one of its fragments: the core serves it
-    /// whatever its queue wait (012 FR-029), as the statement was admitted and spent CPU already; refusing its reads
-    /// for the queue it fills itself failed the whole statement once their retries reached its deadline.
-    AdmittedData(DataReq, DataSender),
     /// A request for a range of this core that node `.0` forwarded as its request `.1`, put in
     /// the core's own mailbox when its frame was read, so the frames of Raft and of heartbeats read
     /// with it go first and it takes its service class like the node's own (012 FR-030).
@@ -189,14 +172,6 @@ pub enum NodeMsg {
     Peers(BTreeMap<NodeId, String>),
     /// A catalog request of the node's handle (core 0, 006 FR-027).
     Catalog(CatalogReq, CatalogSender),
-    /// Sessions to kill on the other nodes (core 0, 006 FR-016).
-    KillSessions(KillScope, KillSender),
-    /// Whether every other node not removed applies write gates `want`; one that cannot be
-    /// reached does not count (core 0, 007 FR-029).
-    GateEverywhere(teseladb_wire::commands::write_block::WriteGate, KillSender),
-    /// The operations in progress on every other node, each node's answer (core 0, 010
-    /// FR-016).
-    CurrentOps(AnswersSender),
     /// A request of the HTTP port for node `.0`, which opened its cursor or session (core 0,
     /// 019 FR-008): its answer, or none when the node cannot be reached.
     ForwardHttp(NodeId, Vec<u8>, AnswersSender),
@@ -210,11 +185,6 @@ pub enum NodeMsg {
     HttpAnswer(NodeId, u64, Vec<u8>),
     /// A core change between two cores of the node (007 FR-011).
     Relocate(RelocateMsg),
-    /// `compact` (DV-017): the core compacts its LSM and answers the bytes of files it freed.
-    Compact(Sender<u64>),
-    /// `compact` with `dryRun` (DV-017): the core answers the bytes of the files its LSM no longer
-    /// uses that stay on disk, without compacting.
-    CompactEstimate(Sender<u64>),
     /// A frame another core of the node received for a range this core runs (007 FR-011: the
     /// range moved between cores), with the node that sent it.
     Stray(NodeId, PeerFrame),
@@ -230,8 +200,8 @@ pub enum NodeMsg {
     FetchAnswer((NodeId, u64), Bytes),
     /// A client worker served reads of this range of this core on its own thread (005 FR-028).
     OutsideReads(GroupId),
-    /// A frame of the native SQL for node `.0` (025 FR-046): the core writes it on its connection.
-    SqlOut(NodeId, PeerMsg),
+    /// A frame for node `.0` from a thread that is not a core's: the core writes it on its connection.
+    ToPeer(NodeId, PeerMsg),
 }
 
 /// What answers an HTTP request another node forwards to this node's port: the node that sent
@@ -299,17 +269,12 @@ pub struct NodeLogic {
     joins: BTreeMap<OpId, (JoinStep, JoinReply)>,
     promoting: Option<OpId>,
     outbound: Vec<(NodeId, PeerMsg)>,
-    /// The peers this core held silent at its last tick ([`MultiRaftCore::silent_peers`]): one that turns silent counts
-    /// as lost for the native SQL (025 FR-025).
-    sql_silent: BTreeSet<NodeId>,
     /// Node heartbeats and clock reports (core 0).
     liveness: LivenessDriver,
     /// The authorization lease and fence (core 0, 013).
     authz: AuthLeaseDriver,
     /// The `root` user to create while the cluster has none, and when to try next (core 0, 013).
     root_user: Option<(Vec<u8>, Nanos)>,
-    /// The `$clusterTime` signing keys (core 0 of a node with authentication, 013).
-    clustertime_keys: Option<KeyDriver>,
     now: Nanos,
     /// Wall clock at the last tick (Unix ms).
     wall_ms: u64,
@@ -319,8 +284,6 @@ pub struct NodeLogic {
     /// Who issued each disk operation in flight, in order; a sync of a log batch keeps its
     /// operation, since it may end after later operations (012 FR-014).
     io: VecDeque<(IoSlot, Option<IoOp>)>,
-    /// Rollback files being written.
-    rollback: RollbackWriter,
     /// The node's cores (empty until [`NodeMsg::Cores`]).
     cores: Vec<CoreSender<NodeMsg>>,
     /// This start's `boot_epoch` (core 0), recorded in Group 0 with `NodeBoot`.
@@ -366,15 +329,10 @@ pub struct NodeLogic {
     /// The Group 0 index at which the cluster's flags of the archive and the SQL (025) were last published: they
     /// depend on Group 0's state alone, so a tick at the same index computes none of them (FR-084).
     flags_at: Option<u64>,
-    /// The tenants' states last published for the client workers (007 FR-034), and the index of
-    /// Group 0 they were read at: they are read again only after Group 0 applies something.
-    sent_tenants: Option<(u64, crate::routes::TenantStates)>,
     create_op: Option<OpId>,
     balance_op: Option<OpId>,
     /// The balancer's orders Group 0 refused in a row, for the node's log (007 FR-010).
     balance_refusals: crate::balancer_refusals::Refusals,
-    /// Group 0's automatic reassignment of the designated primary in flight (018 FR-007).
-    reassign_op: Option<OpId>,
     balance_at: Nanos,
     /// The nodes the balancer last saw, with their state and whether they started: a change runs
     /// it before its next round.
@@ -389,12 +347,8 @@ pub struct NodeLogic {
     sent_ranges: Option<Ranges>,
     /// The index Group 0 had applied, and each `Meta2` range's, when `sent_ranges` was built.
     ranges_stamp: Option<RangesStamp>,
-    /// The catalog last published in the routes (H-017).
-    published_catalog: Option<Arc<teseladb_meta::catalog::Catalog>>,
     /// The Group 0 index at which the settings were last looked at, and the settings published.
     published_settings: (u64, Option<Arc<crate::routes::Settings>>),
-    /// The Group 0 index of the indexes it published for the threads, and the copy (009 FR-021).
-    published_indexes: (u64, Option<Arc<teseladb_meta::indexes::Indexes>>),
     /// The routing table the client workers read (core 0 writes it).
     routes: Option<SharedRoutes>,
     /// The nodes' inter-node addresses: given to the other cores by core 0, which has them in
@@ -402,14 +356,10 @@ pub struct NodeLogic {
     peers: BTreeMap<NodeId, String>,
     /// Catalog requests in flight (core 0).
     catalog: CatalogOps,
-    /// Kills of sessions sent to the other nodes (core 0).
-    kills: SessionOps,
-    /// Questions to the other nodes about the write gates they apply (core 0, 007 FR-029).
-    gates: SessionOps,
     /// Questions to the other nodes about their operations in progress (core 0, 010 FR-016).
     op_lists: NodeQueries,
-    /// The node's cursors and sessions, where the other nodes' kills land (core 0).
-    sessions: Option<Arc<Shared>>,
+    /// The audit of the node, whose filter follows that of the cluster.
+    audit: Option<crate::audit_log::AuditLog>,
     /// This core's index and where it publishes its load for core 0's heartbeat (007 FR-010).
     loads: Option<(usize, Arc<SharedLoads>)>,
     /// Where it publishes the roles the node logs (H-039).
@@ -452,16 +402,13 @@ impl NodeLogic {
             joins: BTreeMap::new(),
             promoting: None,
             outbound: Vec::new(),
-            sql_silent: BTreeSet::new(),
             liveness: LivenessDriver::default(),
             authz: AuthLeaseDriver::default(),
             root_user: None,
-            clustertime_keys: None,
             now: Nanos::ZERO,
             wall_ms: 0,
             data: None,
             io: VecDeque::new(),
-            rollback: RollbackWriter::default(),
             cores: Vec::new(),
             boot_epoch: None,
             boot_op: None,
@@ -485,11 +432,9 @@ impl NodeLogic {
             builtin_op: None,
             sent_tags: None,
             flags_at: None,
-            sent_tenants: None,
             create_op: None,
             balance_op: None,
             balance_refusals: crate::balancer_refusals::Refusals::default(),
-            reassign_op: None,
             balance_at: Nanos::ZERO,
             balanced_nodes: Vec::new(),
             settle_check_at: None,
@@ -499,16 +444,12 @@ impl NodeLogic {
             group0_ops: BTreeSet::new(),
             sent_ranges: None,
             ranges_stamp: None,
-            published_catalog: None,
             published_settings: (0, None),
-            published_indexes: (0, None),
             routes: None,
             peers: BTreeMap::new(),
             catalog: CatalogOps::default(),
-            kills: SessionOps::default(),
-            gates: SessionOps::default(),
             op_lists: NodeQueries::default(),
-            sessions: None,
+            audit: None,
             loads: None,
             roles: None,
             held_data: false,
@@ -534,8 +475,8 @@ impl NodeLogic {
         NodeLogic { rel_forwards: Some(forwards), ..self }
     }
 
-    /// The node's `topologyVersion` counter, and whether it drained (it holds nothing and was
-    /// asked to drain, or it is removed): then its clients' port closes (007 FR-015).
+    /// Whether the node drained (it holds nothing and was asked to drain, or it is removed): then its clients' port
+    /// closes (007 FR-015).
     fn publish_presence(&self) {
         let (Some(presence), Some((me, _)), Some(sm)) = (&self.presence, &self.me, self.group0())
         else {
@@ -549,20 +490,7 @@ impl NodeLogic {
             NodeState::Draining => teseladb_meta::drain::progress(sm, &voters, *me).replicas == 0,
             NodeState::Removed => true,
         };
-        // Each change of the presentation raises its term or its `setVersion`, and each change of
-        // a member's hold its version, all of which only grow: the counter grows with them and wakes the waiting `hello`s (018 FR-015).
-        let shown = crate::config_db::presentation(sm);
-        let version = shown.as_ref().map_or(0, |p| p.term.saturating_add(p.set_version));
-        // A member that enters or leaves maintenance mode changes its `hello` too.
-        let held: i64 = crate::config_db::holds(sm).iter().map(|(_, h)| h.version).sum();
-        let version = version.saturating_add(held);
-        let counter = teseladb_meta::drain::topology_counter(state)
-            .saturating_add(version.saturating_mul(TOPOLOGY_STATES));
-        if shown.is_some() {
-            presence.set_replica(crate::config_db::replica_member(sm, *me));
-            presence.set_replica_port(crate::config_db::replica_port_member(sm, *me));
-        }
-        presence.set(counter, closed);
+        presence.set(closed);
     }
 
     /// Core `core` publishes its load in `loads` at every tick; core 0 sends the node's.
@@ -620,30 +548,9 @@ impl NodeLogic {
         }
     }
 
-    /// The node's cursors and sessions, for the kills other nodes send (core 0).
-    pub fn with_sessions(self, sessions: Arc<Shared>) -> NodeLogic {
-        NodeLogic { sessions: Some(sessions), ..self }
-    }
-
-    /// Sends the sessions of `scope` to every other node of the cluster (an operation, to its
-    /// node); `reply` learns when all answered.
-    fn kill_sessions(&mut self, scope: KillScope, reply: KillSender) {
-        let me = self.me.as_ref().map_or(NodeId(0), |(id, _)| *id);
-        // An operation goes to its node alone.
-        let only = match &scope {
-            KillScope::Op { node, .. } => Some(NodeId(*node)),
-            KillScope::All | KillScope::Sessions(_) => None,
-        };
-        let body = Request::KillSessions(scope).encode();
-        // A removed node holds no sessions and may answer nothing: as `currentOp`, the kill goes
-        // to the nodes Group 0 has not removed.
-        let others: Vec<NodeId> =
-            self.live_others(me).into_iter().filter(|n| only.is_none_or(|o| o == *n)).collect();
-        let ops = others
-            .into_iter()
-            .map(|to| self.core.forward(to, Bytes::from_vec(body.clone()), self.now))
-            .collect();
-        self.kills.start(ops, reply);
+    /// The audit of the node (core 0), whose filter follows that of the cluster.
+    pub fn with_audit(self, audit: Option<crate::audit_log::AuditLog>) -> NodeLogic {
+        NodeLogic { audit, ..self }
     }
 
     /// The nodes of Group 0 other than `me` that it has not removed: those a question or a kill
@@ -656,52 +563,6 @@ impl NodeLogic {
                 .map(|n| n.id)
                 .collect()
         })
-    }
-
-    /// Asks every other node for its operations in progress (010 FR-016).
-    fn current_ops(&mut self, reply: AnswersSender) {
-        let me = self.me.as_ref().map_or(NodeId(0), |(id, _)| *id);
-        let body = Request::CurrentOps.encode();
-        let ops = self
-            .live_others(me)
-            .into_iter()
-            .map(|to| self.core.forward(to, Bytes::from_vec(body.clone()), self.now))
-            .collect();
-        self.op_lists.start(ops, reply);
-    }
-
-    /// The node's operations in progress as `currentOp` describes them, in the answer to
-    /// [`Request::CurrentOps`]: a document whose `ops` holds them.
-    fn own_operations(&self) -> Vec<u8> {
-        let (node, host) = self.me.as_ref().map_or((0, String::new()), |(id, a)| {
-            (id.0, String::from_utf8_lossy(&a.native_addr).into_owned())
-        });
-        let ops: Vec<teseladb_bson::Value> = self.sessions.as_ref().map_or_else(Vec::new, |s| {
-            teseladb_wire::commands::admin::node_operations(s, node, &host, crate::clock::wall_ms())
-                .into_iter()
-                .map(teseladb_bson::Value::Document)
-                .collect()
-        });
-        teseladb_bson::Document::new()
-            .with("ops", teseladb_bson::Value::Array(ops))
-            .to_bytes()
-            .unwrap_or_default()
-    }
-
-    /// Asks every other node not removed whether it applies write gates `want` (007 FR-029).
-    fn gate_everywhere(
-        &mut self,
-        want: teseladb_wire::commands::write_block::WriteGate,
-        reply: KillSender,
-    ) {
-        let me = self.me.as_ref().map_or(NodeId(0), |(id, _)| *id);
-        let body = Request::Gate(want).encode();
-        let ops = self
-            .live_others(me)
-            .into_iter()
-            .map(|to| self.core.forward(to, Bytes::from_vec(body.clone()), self.now))
-            .collect();
-        self.gates.start(ops, reply);
     }
 
     /// This core holds data ranges.
@@ -794,42 +655,6 @@ impl NodeLogic {
         self.root_user = Some((doc.clone(), self.now + ROOT_RETRY));
         let (tx, _rx) = teseladb_io::engine::answer::channel();
         self.catalog_change(Group0Command::Security(vec![op]).encode(), tx);
-    }
-
-    /// Core 0 publishes the `$clusterTime` signing keys with `keys` and, while it leads Group 0,
-    /// makes and drops them (013 FR-014).
-    pub fn with_clustertime_keys(self, keys: KeyDriver) -> NodeLogic {
-        NodeLogic { clustertime_keys: Some(keys), ..self }
-    }
-
-    /// Publishes Group 0's signing keys when they changed and, on its leader, proposes the keys
-    /// due and the drops of the old ones; Group 0 takes a key only on the state it was made on,
-    /// so a lost race is made again at the next look.
-    fn clustertime_keys(&mut self) {
-        let Some(mut driver) = self.clustertime_keys.take() else { return };
-        let leads = self.is_leader();
-        let (now, wall_ms) = (self.now, self.wall_ms);
-        let mut proposals = Vec::new();
-        if let Some(sm) = self.group0().filter(|sm| sm.bootstrapped()) {
-            let unopened = driver.publish(&sm.clustertime_keys);
-            if unopened > 0 {
-                // TeselaDB's own line: it has no identifier of the reference server.
-                crate::log::defer(crate::log::Pending {
-                    id: 0,
-                    msg: "$clusterTime signing keys that this node's master key does not open"
-                        .to_owned(),
-                    attr: format!("{{\"keys\":{unopened}}}"),
-                });
-            }
-            if leads {
-                proposals = driver.propose(&sm.clustertime_keys, now, wall_ms);
-            }
-        }
-        for cmd in proposals {
-            // A proposal that fails is made again at the next look.
-            let _ = self.core.propose(GROUP0, &cmd.encode(), now);
-        }
-        self.clustertime_keys = Some(driver);
     }
 
     /// Core 0 publishes the node's authorization lease in `gate` for its client workers (013).
@@ -1161,47 +986,12 @@ impl NodeLogic {
             local_offset_s: crate::local_zone::offset_s(self.zone, sm.cluster_time_ms),
         };
         let settling = ranges.values().any(|d| d.settling);
-        let cmd = plan(&view).into_iter().find_map(|d| match d {
-            Decision::Command(c @ Group0Command::SetReplicas { .. }) => Some(c),
-            Decision::Command(
-                c @ (Group0Command::SetNodeState { .. } | Group0Command::SetLeaderHint { .. }),
-            ) if regular => Some(c),
-            Decision::Command(_) | Decision::Group0Conf(_) => None,
-        });
+        let cmd = order(plan(&view), regular);
         self.settle_check_at = settling.then_some(now + SETTLE_CHECK);
         if let Some(cmd) = cmd {
             self.balance_refusals.sent(&cmd);
             self.balance_op = self.send_group0(cmd);
         }
-    }
-
-    /// Group 0's leader designates another primary of the replica set presentation when the
-    /// designated one's node stops being alive in its heartbeat table (018 FR-007, T019,
-    /// `PrimaryReassign.tla`): `Suspect` already, as a member of the reference server calls an
-    /// election after `electionTimeoutMillis` without hearing from the primary.
-    fn reassign_primary(&mut self) {
-        if !self.is_leader() || self.reassign_op.is_some() {
-            return;
-        }
-        let now = self.now;
-        let Some(sm) = self.core.state_machine(GROUP0).and_then(Group0Holder::group0) else {
-            return;
-        };
-        if crate::config_db::presentation(sm).is_none() {
-            return;
-        }
-        let nodes: Vec<NodeId> =
-            sm.nodes.values().filter(|n| n.state != NodeState::Removed).map(|n| n.id).collect();
-        let Some(table) = self.liveness.table_mut() else { return };
-        let limit = dead_after(sm.settings.get(DEAD_AFTER_SETTING).map(Vec::as_slice), DEAD_AFTER);
-        table.check(&nodes, now, limit);
-        let alive = |n: NodeId| {
-            table.get(n).is_some_and(|e| e.state == teseladb_meta::liveness::LiveState::Alive)
-        };
-        let Some((key, value)) = crate::config_db::reassignment(sm, self.wall_ms, &alive) else {
-            return;
-        };
-        self.reassign_op = self.send_group0(Group0Command::SetSetting { key, value });
     }
 
     /// Whether the balancer looks now: `Some(true)` at its round, `Some(false)` between two rounds
@@ -1259,90 +1049,30 @@ impl NodeLogic {
         }
     }
 
-    /// Publishes the cluster's flags of the cold tier and of the SQL frames for the client workers (core 0, 025 FR-056,
-    /// FR-060, FR-066), once per index Group 0 applied: each reads every node's versions record, so a tick at the same
-    /// index, on a node that receives no SQL, computes none of them (FR-083, FR-084).
+    /// Publishes what the node takes of the cluster that changes only when Group 0 applies something (core 0): the nodes
+    /// that embed for this one (026 FR-083) and how many there are.
     fn sync_cluster_flags(&mut self) {
         let (Some(routes), Some(sm)) = (&self.routes, self.group0()) else { return };
         let applied = sm.applied;
         if self.flags_at == Some(applied) {
             return;
         }
-        routes.publish_archive_ready(teseladb_meta::node_versions::all_archive(sm));
-        routes.publish_piece_holders(crate::node_versions::piece_holders(sm));
-        routes.publish_archive_unshared(teseladb_meta::node_versions::archive_keys_unshared(sm));
-        routes.publish_archive_encrypts(teseladb_meta::node_versions::any_encrypts(sm));
-        let sql_frames = crate::node_versions::sql_frames(sm);
-        routes.publish_sql_frames(sql_frames);
-        routes.publish_spanned_counts(sql_frames);
-        routes.publish_stage_chains(crate::node_versions::stage_chains(sm));
-        // The nodes that embed for this node's leaders and coordinators (026 FR-083).
         crate::embed_remote::publish(crate::node_versions::inference_view(
             sm,
             self.me.as_ref().map(|m| m.0),
         ));
-        // `ClearedIndexes` is of the latest format of the archive's commands.
-        let cleared = teseladb_range::command::Command::ClearedIndexes {
-            start: Vec::new(),
-            end: Vec::new(),
-            from: Vec::new(),
-            to: Vec::new(),
-            low: 0,
-            high: 0,
-        };
-        routes.publish_archive_commands(crate::node_versions::reads_range_command(sm, &cleared));
-        if sm.bootstrapped() {
-            routes.publish_cluster_id(sm.cluster_id);
-        }
+        routes.publish_nodes(sm.nodes.values().filter(|n| n.state != NodeState::Removed).count());
         self.flags_at = Some(applied);
     }
 
-    /// Publishes the nodes' tags for the client workers when Group 0's change (core 0, FR-013),
-    /// and the cluster's write gates (FR-029).
+    /// Publishes the nodes' tags when Group 0's change (core 0, FR-013).
     fn sync_tags(&mut self) {
         let (Some(routes), Some(sm)) = (&self.routes, self.group0()) else { return };
-        let all = crate::backend::parameters_of(&sm.settings);
-        let gate = teseladb_wire::commands::write_block::gate_of(&all);
-        if routes.gate() != gate {
-            routes.publish_gate(gate);
-        }
-        let limit = crate::node_versions::fcv_limit(sm);
-        if routes.fcv_limit() != limit {
-            routes.publish_fcv_limit(limit);
-        }
-        routes.publish_ordered_ids(crate::node_versions::ordered_ids(sm));
-        routes.publish_partitions(crate::node_versions::partitions(sm));
         let tags: crate::routes::NodeTags =
             sm.nodes.iter().map(|(id, n)| (*id, n.tags.clone())).collect();
-        let applied = sm.applied;
-        let stale = self.sent_tenants.as_ref().is_none_or(|(at, _)| *at != applied);
-        let tenants: Option<crate::routes::TenantStates> = stale.then(|| {
-            sm.tenants
-                .list()
-                .into_iter()
-                .filter_map(|(id, _)| sm.tenants.state(id).map(|s| (id, s.clone())))
-                .collect()
-        });
         if self.sent_tags.as_ref() != Some(&tags) {
             routes.publish_tags(tags.clone());
             self.sent_tags = Some(tags);
-        }
-        if let Some(tenants) = tenants {
-            if self.sent_tenants.as_ref().is_none_or(|(_, sent)| *sent != tenants) {
-                routes.publish_tenants(Arc::new(tenants.clone()));
-                // The connections' threads look at the new states now (007 FR-034).
-                if let Some(p) = &self.presence {
-                    p.wake();
-                }
-            }
-            self.sent_tenants = Some((applied, tenants));
-            if let Some(sm) = self.group0() {
-                let names =
-                    sm.tenants.list().into_iter().map(|(id, n)| (id, n.to_owned())).collect();
-                routes.publish_tenant_names(Arc::new(names));
-                let live = sm.nodes.values().filter(|n| n.state != NodeState::Removed).count();
-                routes.publish_nodes(live);
-            }
         }
     }
 
@@ -1367,7 +1097,6 @@ impl NodeLogic {
         }
         if let Some(routes) = &self.routes {
             routes.publish(&ranges.descs);
-            routes.publish_embed(Arc::clone(&ranges.embed));
         }
         if let Some(data) = &mut self.data {
             data.set_ranges(&ranges);
@@ -1477,38 +1206,7 @@ impl NodeLogic {
         }
     }
 
-    /// The peers this core's pings no longer hear (silent past the election timeout, a process that hangs with its
-    /// connections open): each that turns silent counts once as lost for the native SQL, as a link that fails does.
-    /// No message is added: the core already pings the peers of its groups.
-    /// Runs on every tick: while the silent peers stay the same (none, or a peer that stays down) it walks them without
-    /// allocating (025 FR-084).
-    fn sql_silences(&mut self) {
-        if !silences_changed(self.core.silent_peers_iter(self.now), &self.sql_silent) {
-            return;
-        }
-        let silent: BTreeSet<NodeId> = self.core.silent_peers_iter(self.now).collect();
-        for node in silent.difference(&self.sql_silent) {
-            crate::sql::peers::lost(*node);
-        }
-        self.sql_silent = silent;
-    }
-
     /// Moves the data range and sends what it produced.
-    /// What the SQL's statements of this core hold (025 FR-034): the block cache gives it up while they hold it and
-    /// takes it back once they free it, and the metrics show it. A core whose shard ran no statement does nothing.
-    fn sql_memory(&mut self) {
-        let Some((used, _)) = crate::sql::memory::shard_memory() else {
-            return;
-        };
-        let shard = teseladb_io::engine::wait::this_shard().unwrap_or(0);
-        crate::sql::metrics::shard_memory(shard, used);
-        if let Some(bytes) = crate::sql::memory::ceded_changed()
-            && let Some(data) = &self.data
-        {
-            data.lsm().borrow_mut().cede_cache(bytes);
-        }
-    }
-
     fn data_step(&mut self) {
         let began = Instant::now();
         if let Some(data) = &mut self.data {
@@ -1516,15 +1214,13 @@ impl NodeLogic {
         }
         self.tell_retired();
         self.pump();
-        self.send_folds_due();
         self.forward_group0();
         self.forward_relocations();
         self.forward_fetch_answers();
         let applied = self.group0().map_or(0, |sm| sm.applied);
         // Before any change of the catalog is answered, the workers can read it (H-017), and its
         // indexes, which they pin without a message (009 FR-021).
-        self.publish_catalog();
-        self.publish_indexes();
+        self.publish_settings();
         // A change that waits for the fence does not wait for the core's tick (013 FR-012): the
         // node acknowledges its index and the leader's round goes now, with what was published
         // just above. An index build makes three such changes, and at a tick of 10 ms each
@@ -1541,91 +1237,31 @@ impl NodeLogic {
         took(Stage::CoreDataStep, began);
     }
 
-    /// Sends to this core's own mailbox the next parts of the aggregations' scans it goes on with
-    /// (`DataReq::FoldsNext`), in the background class: they run when the document operations
-    /// left the core nothing to do, as the coordinator's requests of each part did. Without a
-    /// mailbox (before the node gives the cores theirs), or with a full one, the part runs now.
-    fn send_folds_due(&mut self) {
-        let Some(data) = &mut self.data else { return };
-        let due = data.take_folds_due();
-        if due.is_empty() {
-            return;
-        }
-        let own = self.cores.get(usize::from(self.core.core_index())).cloned();
-        for id in due {
-            let (tx, _) = teseladb_io::engine::answer::channel();
-            let msg = CoreInput::App(NodeMsg::Data(DataReq::FoldsNext(id), tx));
-            let back = match &own {
-                Some(mailbox) => match mailbox.send(msg) {
-                    Ok(()) => None,
-                    Err(SendError::Full(back) | SendError::Closed(back)) => Some(back),
-                },
-                None => Some(msg),
-            };
-            if let Some(CoreInput::App(NodeMsg::Data(req, reply))) = back {
-                let at = (self.now, self.wall_ms);
-                if let Some(data) = &mut self.data {
-                    data.request(&mut self.core, req, reply, at);
-                }
-            }
-        }
-    }
-
-    /// Publishes this node's copies of the catalog and of the cluster settings for the workers
-    /// when they changed (H-017).
-    fn publish_catalog(&mut self) {
+    /// Publishes this node's copy of the cluster settings when they changed (H-017).
+    fn publish_settings(&mut self) {
         let (Some(routes), Some(sm)) = (self.routes.clone(), self.group0()) else { return };
         if !sm.bootstrapped() {
             return;
         }
-        let same = self.published_catalog.as_ref().is_some_and(|c| Arc::ptr_eq(c, &sm.catalog));
-        let catalog = (!same).then(|| Arc::clone(&sm.catalog));
         // The settings are compared only when Group 0 applied something since the last look.
         let applied = sm.applied;
         let settings = (self.published_settings.0 != applied
             && self.published_settings.1.as_deref() != Some(&sm.settings))
         .then(|| Arc::new(sm.settings.clone()));
-        if let Some(catalog) = catalog {
-            routes.publish_catalog(Arc::clone(&catalog));
-            self.published_catalog = Some(catalog);
-        }
         self.published_settings.0 = applied;
         if let Some(settings) = settings {
             routes.publish_settings(Arc::clone(&settings));
+            if let Some(audit) = &self.audit {
+                audit.follow(&settings, self.wall_ms);
+            }
             self.published_settings.1 = Some(settings);
         }
-    }
-
-    /// Publishes this node's copy of the indexes at every Group 0 index it applies, for the
-    /// threads to read and pin without a message (009 FR-021); the copy is made again only when
-    /// they changed. The node acknowledges to the fence no index above it.
-    fn publish_indexes(&mut self) {
-        let Some(sm) = self.group0().filter(|sm| sm.bootstrapped()) else { return };
-        let applied = sm.applied;
-        if self.published_indexes.0 == applied {
-            return;
-        }
-        let indexes = match &self.published_indexes.1 {
-            Some(i) if **i == sm.indexes => Arc::clone(i),
-            Some(_) | None => Arc::new(sm.indexes.clone()),
-        };
-        self.authz.pins().publish(applied, Arc::clone(&indexes));
-        self.published_indexes = (applied, Some(indexes));
     }
 
     /// A catalog request of the handle: read the local copy, or change it through Group 0's
     /// leader.
     fn catalog_request(&mut self, req: CatalogReq, reply: CatalogSender) {
         match req {
-            CatalogReq::Read => {
-                let a = match self.group0() {
-                    Some(sm) if sm.bootstrapped() => {
-                        CatalogAnswer::Catalog(Arc::clone(&sm.catalog))
-                    }
-                    Some(_) | None => CatalogAnswer::Unavailable,
-                };
-                let _ = reply.send(a);
-            }
             CatalogReq::Backup => {
                 let a = match self.group0() {
                     Some(sm) if sm.bootstrapped() => {
@@ -1635,64 +1271,9 @@ impl NodeLogic {
                 };
                 let _ = reply.send(a);
             }
-            CatalogReq::Tenants => {
-                let a = match self.group0() {
-                    Some(sm) if sm.bootstrapped() => CatalogAnswer::Tenants(
-                        sm.tenants
-                            .list()
-                            .into_iter()
-                            .map(|(id, n)| {
-                                let state = sm.tenants.state(id).cloned().unwrap_or_default();
-                                (id, n.to_owned(), state)
-                            })
-                            .collect(),
-                        teseladb_meta::node_versions::all_run(
-                            sm,
-                            teseladb_meta::group0::SNAPSHOT_VERSION_WITHOUT_ARCHIVE,
-                        ),
-                    ),
-                    Some(_) | None => CatalogAnswer::Unavailable,
-                };
-                let _ = reply.send(a);
-            }
             CatalogReq::Settings => {
                 let a = match self.group0() {
                     Some(sm) if sm.bootstrapped() => CatalogAnswer::Settings(sm.settings.clone()),
-                    Some(_) | None => CatalogAnswer::Unavailable,
-                };
-                let _ = reply.send(a);
-            }
-            CatalogReq::Indexes(collection) => {
-                let a = match self.group0() {
-                    // The read is pinned here, before any acknowledgement can pass its index
-                    // (009 FR-006).
-                    Some(sm) if sm.bootstrapped() => CatalogAnswer::Indexes(
-                        sm.indexes.of(collection).cloned().collect(),
-                        self.authz.pins().pin_for(sm.applied, collection),
-                    ),
-                    Some(_) | None => CatalogAnswer::Unavailable,
-                };
-                let _ = reply.send(a);
-            }
-            CatalogReq::SearchIndexes(collection) => {
-                let a = match self.group0() {
-                    Some(sm) if sm.bootstrapped() => CatalogAnswer::SearchIndexes(
-                        sm.indexes.search_of(collection).cloned().collect(),
-                    ),
-                    Some(_) | None => CatalogAnswer::Unavailable,
-                };
-                let _ = reply.send(a);
-            }
-            CatalogReq::EmbedCatalog(tenant) => {
-                use crate::embed_catalog::{chunker_version, inference_threads, of};
-                let a = match self.group0() {
-                    Some(sm) if sm.bootstrapped() => CatalogAnswer::EmbedCatalog(Box::new(of(
-                        &sm.embedding_models,
-                        &sm.embedding_providers.of(tenant).collect::<Vec<_>>(),
-                        tenant,
-                        chunker_version(),
-                        inference_threads(&sm.embedding_models),
-                    ))),
                     Some(_) | None => CatalogAnswer::Unavailable,
                 };
                 let _ = reply.send(a);
@@ -1713,50 +1294,6 @@ impl NodeLogic {
                 self.announce_inference();
                 let _ = reply.send(CatalogAnswer::Done(None));
             }
-            CatalogReq::Principal { kind, db, name } => {
-                let a = match self.group0() {
-                    Some(sm) if sm.bootstrapped() => CatalogAnswer::Principals(
-                        sm.security.get(kind, &db, &name).map(<[u8]>::to_vec).into_iter().collect(),
-                    ),
-                    Some(_) | None => CatalogAnswer::Unavailable,
-                };
-                let _ = reply.send(a);
-            }
-            CatalogReq::PrincipalById { kind, id } => {
-                let a = match self.group0() {
-                    Some(sm) if sm.bootstrapped() => CatalogAnswer::Principals(
-                        sm.security.get_by_id(kind, &id).map(<[u8]>::to_vec).into_iter().collect(),
-                    ),
-                    Some(_) | None => CatalogAnswer::Unavailable,
-                };
-                let _ = reply.send(a);
-            }
-            CatalogReq::Principals { kind, db } => {
-                let a = match self.group0() {
-                    Some(sm) if sm.bootstrapped() => CatalogAnswer::Principals(
-                        sm.security
-                            .list(kind, db.as_deref())
-                            .into_iter()
-                            .map(<[u8]>::to_vec)
-                            .collect(),
-                    ),
-                    Some(_) | None => CatalogAnswer::Unavailable,
-                };
-                let _ = reply.send(a);
-            }
-            CatalogReq::Config(coll) => {
-                let a = match self.group0() {
-                    Some(sm) if sm.bootstrapped() => {
-                        let copies = crate::meta2_ops::copies(&self.core);
-                        let docs = crate::config_db::documents_with(sm, &copies, &coll);
-                        CatalogAnswer::Documents(
-                            docs.iter().filter_map(|d| d.to_bytes().ok()).collect(),
-                        )
-                    }
-                    Some(_) | None => CatalogAnswer::Unavailable,
-                };
-                let _ = reply.send(a);
-            }
             // The same rule for every other entry a format brought or changed (025 FR-056): the
             // tenant limits with the archive or SQL switch, a restore with the newer sections.
             CatalogReq::Security(cmd) if self.unread_entry(&cmd) => {
@@ -1770,77 +1307,11 @@ impl NodeLogic {
                     self.catalog.fence_last();
                 }
             }
-            // An entry that a node of an earlier version does not read is not proposed while
-            // that node runs (007 FR-027): it would stop applying Group 0 at the entry, and stop
-            // authorizing commands with it. Who asked goes on without the change.
-            CatalogReq::Write(cmd)
-                if self
-                    .group0()
-                    .is_some_and(|sm| !teseladb_meta::node_versions::all_read(sm, &cmd)) =>
-            {
-                let refused = teseladb_meta::group0::Group0Error::NotEveryNodeRunsIt;
-                let _ = reply.send(CatalogAnswer::Refused(refused));
-            }
-            // A change of which collection a name gives, or of a collection's options, answers once
-            // every node applied it, as a change of the indexes (009 FR-006): the drivers send the
-            // next command to any node, and one whose copy was behind wrote without the new
-            // validator (the PHP driver's `findOneAndUpdate-errorResponse`), listed no collection
-            // just made and wrote into one just dropped (007 FR-001).
-            CatalogReq::Write(cmd) => {
-                let fence = cmd.waits_for_every_node();
-                self.catalog_change(CatalogOps::payload(cmd), reply);
-                if fence {
-                    self.catalog.fence_last();
-                }
-            }
-            // A change every node proposes with the same request (025 FR-019): applied once, under the same rule
-            // for the nodes of an earlier version.
-            CatalogReq::WriteOnce { cmd, .. }
-                if self
-                    .group0()
-                    .is_some_and(|sm| !teseladb_meta::node_versions::all_read(sm, &cmd)) =>
-            {
-                let refused = teseladb_meta::group0::Group0Error::NotEveryNodeRunsIt;
-                let _ = reply.send(CatalogAnswer::Refused(refused));
-            }
-            CatalogReq::WriteOnce { req, cmd } => {
-                let once =
-                    Group0Command::Idempotent { req, cmd: Box::new(Group0Command::Catalog(cmd)) };
-                self.catalog_change(once.encode(), reply);
-            }
-            // Every change of the indexes waits for the barrier (009 FR-006): no node may still
-            // run a write that read the indexes before it.
-            CatalogReq::Index(cmd) => {
-                self.catalog_change(Group0Command::Indexes(cmd).encode(), reply);
-                self.catalog.fence_last();
-            }
             CatalogReq::SetSettings(changes) => {
                 self.catalog_change(Group0Command::SetSettings(changes).encode(), reply);
             }
             CatalogReq::SetSetting { key, value } => {
                 self.catalog_change(Group0Command::SetSetting { key, value }.encode(), reply);
-            }
-            CatalogReq::Ddl(from) => {
-                let zero = teseladb_hlc::Hlc { physical: 0, logical: 0 };
-                let a = match self.group0() {
-                    Some(sm) if sm.bootstrapped() => CatalogAnswer::Ddl(
-                        sm.ddl.after(from),
-                        sm.ddl.floor,
-                        sm.ddl.applied_mark.unwrap_or(zero),
-                    ),
-                    Some(_) | None => CatalogAnswer::Unavailable,
-                };
-                let _ = reply.send(a);
-            }
-            // Kinds 34 and 35, which a node of 0.2.2 does not decode (025 FR-056).
-            CatalogReq::SetNodeVoting { node, voting } => {
-                let cmd = Group0Command::SetNodeVoting { node, voting };
-                if self.unread_entry(&cmd) {
-                    let refused = teseladb_meta::group0::Group0Error::NotEveryNodeRunsIt;
-                    let _ = reply.send(CatalogAnswer::Refused(refused));
-                    return;
-                }
-                self.catalog_change(cmd.encode(), reply);
             }
             // The cluster's archive keys, wrapped (025 FR-066), as `ArchiveKeys::to_bytes`.
             CatalogReq::ArchiveKeys => {
@@ -1857,13 +1328,6 @@ impl NodeLogic {
                 let _ = reply.send(CatalogAnswer::Refused(refused));
             }
             CatalogReq::ArchiveKey(cmd) => self.catalog_change(cmd.encode(), reply),
-            CatalogReq::Tick => {
-                // `cluster_time_ms` 0 leaves the cluster time as it is.
-                self.catalog_change(
-                    Group0Command::ClusterTick { cluster_time_ms: 0 }.encode(),
-                    reply,
-                );
-            }
         }
     }
 
@@ -2232,12 +1696,6 @@ impl NodeLogic {
                             self.core.answer_forward(f.from, f.req, Bytes::from_vec(answer));
                         }
                     }
-                    (Ok(Request::KillSessions(scope)), _) => {
-                        if let Some(sessions) = &self.sessions {
-                            kill_local(sessions, &scope);
-                        }
-                        self.core.answer_forward(f.from, f.req, Bytes::new());
-                    }
                     (Ok(Request::Checksum(r)), Some(data)) => {
                         data.on_checksum_report(&r);
                         self.core.answer_forward(f.from, f.req, Bytes::new());
@@ -2279,15 +1737,6 @@ impl NodeLogic {
                             self.core.answer_forward(f.from, f.req, Bytes::new());
                         }
                     }
-                    (Ok(Request::CurrentOps), _) => {
-                        let answer = self.own_operations();
-                        self.core.answer_forward(f.from, f.req, Bytes::from_vec(answer));
-                    }
-                    (Ok(Request::Gate(want)), _) => {
-                        let held = self.routes.as_ref().is_some_and(|r| r.gate() == want);
-                        let answer = vec![if held { GATE_HELD } else { GATE_BEHIND }];
-                        self.core.answer_forward(f.from, f.req, Bytes::from_vec(answer));
-                    }
                     (
                         Ok(
                             Request::Fetch(_)
@@ -2306,21 +1755,11 @@ impl NodeLogic {
         }
     }
 
-    /// Writes what the ranges of this core dropped in a rollback to their rollback files; Group 0
-    /// has none (its entries are no data).
+    /// Lets the log drop the entries that a change of leader undid: no commit answers before its entries have their
+    /// majority, so none of them was confirmed to anyone.
     fn roll_back(&mut self) {
-        let rolled = self.core.take_rolled_back();
-        if rolled.is_empty() {
-            return;
-        }
-        let ranges: Vec<_> = rolled
-            .into_iter()
-            .filter(|(g, _)| self.core.state_machine(*g).and_then(CoreSm::range).is_some())
-            .collect();
-        let internal = rollback_files(&ranges, self.wall_ms);
-        let empty = BTreeMap::new();
-        let uuids = self.data.as_ref().map_or(&empty, DataCore::collections);
-        self.rollback.add(reference_layout(internal, uuids));
+        drop(self.core.take_rolled_back());
+        self.core.rollback_durable();
     }
 
     /// An operation of the core ended.
@@ -2355,13 +1794,8 @@ impl NodeLogic {
             || mine(&mut self.builtin_op)
             || mine(&mut self.create_op)
             || mine(&mut self.balance_op)
-            || mine(&mut self.reassign_op)
             || self.group0_ops.remove(&op)
         {
-            return;
-        }
-        if self.kills.owns(op) {
-            self.kills.on_done(op, matches!(result, Ok(Done::Forwarded(_))));
             return;
         }
         if self.op_lists.owns(op) {
@@ -2370,13 +1804,6 @@ impl NodeLogic {
                 _ => None,
             };
             self.op_lists.on_done(op, answer);
-            return;
-        }
-        // A node that answers 0 is behind; one that does not answer is down, and one that answers
-        // nothing speaks a protocol without the question: neither counts.
-        if self.gates.owns(op) {
-            let behind = matches!(&result, Ok(Done::Forwarded(b)) if b[..] == [GATE_BEHIND]);
-            self.gates.on_done(op, !behind);
             return;
         }
         if let Some((step, reply)) = self.joins.remove(&op) {
@@ -2409,19 +1836,6 @@ fn changes_principals(cmd: &Group0Command) -> bool {
         Group0Command::Security(ops) => !ops.is_empty(),
         _ => false,
     }
-}
-
-/// Whether the peers silent now (`now`, each once) are not exactly `known`, the ones silent at the last tick; read
-/// without allocating, as every tick asks (025 FR-084).
-fn silences_changed(now: impl Iterator<Item = NodeId>, known: &BTreeSet<NodeId>) -> bool {
-    let mut count = 0_usize;
-    for node in now {
-        if !known.contains(&node) {
-            return true;
-        }
-        count += 1;
-    }
-    count != known.len()
 }
 
 /// Whether Group 0's leader takes `cmd` forwarded by node `from`: a node's own `SetNodeAddrs`,
@@ -2469,21 +1883,12 @@ const LONG_SCAN_DOCS: u32 = 101;
 fn remote_class(req: &RemoteReq) -> ServiceClass {
     let long = |limit: u32| limit > LONG_SCAN_DOCS;
     match req {
-        RemoteReq::Scan { limit, .. } | RemoteReq::FollowerScan { limit, .. } if long(*limit) => {
-            ServiceClass::Background
-        }
+        RemoteReq::Scan { limit, .. } if long(*limit) => ServiceClass::Background,
         RemoteReq::ReadWith { scan: Some((_, limit)), .. } if long(*limit) => {
             ServiceClass::Background
         }
         RemoteReq::ScanRows(scan) if long(scan.limit) => ServiceClass::Background,
-        // A filtered part is a scan; an aggregation's part reads a whole range's part, behind
-        // the document operations.
-        RemoteReq::Pushed {
-            work: crate::pushed::Work::Filter(_) | crate::pushed::Work::FilterAt(..),
-            limit,
-            ..
-        } if !long(*limit) => ServiceClass::Foreground,
-        RemoteReq::BackupFetch { .. } | RemoteReq::Pushed { .. } => ServiceClass::Background,
+        RemoteReq::BackupFetch { .. } => ServiceClass::Background,
         _ => ServiceClass::Foreground,
     }
 }
@@ -2492,20 +1897,6 @@ fn remote_class(req: &RemoteReq) -> ServiceClass {
 fn data_class(req: &DataReq) -> ServiceClass {
     match req {
         DataReq::Remote(_, req) | DataReq::At(_, _, req) => remote_class(req),
-        // The span of the document keys of an index scan (a fold with a cap, 010 FR-034) is
-        // the work of the batches of keys that scan would send, which run with the document
-        // operations: in the background's queue the aggregation waited for the slowest of
-        // its cores (002 run n2: 5.9 ms an aggregation, the parts' wait with a p90 of 1 ms).
-        DataReq::Folds(_, _, Fold(_, Some(_))) | DataReq::FoldsAt(_, _, Fold(_, Some(_)), _) => {
-            ServiceClass::Foreground
-        }
-        // The same span, with its entries read by the core first.
-        DataReq::FoldsByIndex(..) => ServiceClass::Foreground,
-        // An aggregation's part reads a whole range's part: behind the document operations.
-        DataReq::Partial(..)
-        | DataReq::Folds(..)
-        | DataReq::FoldsAt(..)
-        | DataReq::FoldsNext(_) => ServiceClass::Background,
         _ => ServiceClass::Foreground,
     }
 }
@@ -2535,7 +1926,6 @@ impl CoreLogic for NodeLogic {
         }
         self.bootstrap();
         self.create_root();
-        self.clustertime_keys();
         self.update_addrs();
         self.announce_voting();
         self.announce_boot();
@@ -2547,13 +1937,9 @@ impl CoreLogic for NodeLogic {
         self.sync_cluster_flags();
         self.create_range();
         self.balance();
-        self.reassign_primary();
         self.promote();
         self.meta2_step();
-        self.rollback.tick(now);
         self.data_step();
-        self.sql_memory();
-        self.sql_silences();
         self.sync_desc();
         self.sync_peers();
         self.sync_learners();
@@ -2568,17 +1954,9 @@ impl CoreLogic for NodeLogic {
 
     fn poll_io(&mut self, now: Nanos) -> Option<(IoOp, IoClass)> {
         self.now = now;
-        // The log drops the entries of a rollback only once their files are durable (005
-        // FR-010): until then the core issues no disk operation.
-        if self.rollback.idle() {
-            self.core.rollback_durable();
-        }
+        self.roll_back();
         if let Some(op) = self.core.poll_io(now) {
             self.io.push_back((IoSlot::Log, Some(op.without_data())));
-            return Some((op, IoClass::Log));
-        }
-        if let Some(op) = self.rollback.poll_io() {
-            self.io.push_back((IoSlot::Rollback, Some(op.without_data())));
             return Some((op, IoClass::Log));
         }
         let data = self.data.as_mut()?;
@@ -2604,7 +1982,6 @@ impl CoreLogic for NodeLogic {
                 self.core.on_io_done(done, now);
                 took(Stage::CoreLogDone, began);
             }
-            IoSlot::Rollback => self.rollback.on_io_done(&done, now),
             IoSlot::Data(owner) | IoSlot::Background(owner) => {
                 let data = self.data.as_mut().expect("the owner of a data operation");
                 data.on_io_done(&mut self.core, owner, done, now);
@@ -2624,8 +2001,7 @@ impl CoreLogic for NodeLogic {
     }
 
     fn io_settled(&self) -> bool {
-        // The log waits for the rollback files (005 FR-010), so both go to disk before a stop.
-        self.core.writes_settled() && self.rollback.idle()
+        self.core.writes_settled()
     }
 
     fn wake(&mut self, now: Nanos, wall_ms: u64) {
@@ -2660,9 +2036,7 @@ impl CoreLogic for NodeLogic {
 
     fn on_peer(&mut self, from: NodeId, msg: PeerMsg, now: Nanos) {
         self.now = now;
-        // The native SQL's frames go to their statement's endpoints, on whichever shard they run (025 FR-046).
         let msg = match msg {
-            PeerMsg::Sql(frame) => return crate::sql_exchange::deliver(from, frame),
             // Embedding on another node (026 FR-083): the requests go to the inference threads, the answers to the
             // request that waits for them.
             PeerMsg::Infer(frame) => return crate::embed_remote::deliver(from, frame),
@@ -2695,7 +2069,7 @@ impl CoreLogic for NodeLogic {
 
     fn service_class(&self, msg: &NodeMsg) -> ServiceClass {
         match msg {
-            NodeMsg::Data(req, _) | NodeMsg::AdmittedData(req, _) => data_class(req),
+            NodeMsg::Data(req, _) => data_class(req),
             NodeMsg::Forwarded(_, _, req) | NodeMsg::Relayed(_, _, req, _) => remote_class(req),
             _ => ServiceClass::Foreground,
         }
@@ -2703,18 +2077,10 @@ impl CoreLogic for NodeLogic {
 
     fn refuse_overloaded(&mut self, msg: NodeMsg) -> Option<NodeMsg> {
         // 012 FR-029: the clients' requests are refused while the core's queue wait stays high;
-        // the node's own status, cut and size questions still run, and so do the reads of a SQL
-        // statement already running (`AdmittedData`).
+        // the node's own status, cut and size questions still run.
         match msg {
             NodeMsg::Data(
-                DataReq::Put { .. }
-                | DataReq::Get { .. }
-                | DataReq::Remote(..)
-                | DataReq::At(..)
-                | DataReq::Partial(..)
-                | DataReq::Folds(..)
-                | DataReq::FoldsAt(..)
-                | DataReq::FoldsByIndex(..),
+                DataReq::Put { .. } | DataReq::Get { .. } | DataReq::Remote(..) | DataReq::At(..),
                 reply,
             ) => {
                 let _ = reply.send(Err(RangeError::Overloaded));
@@ -2748,7 +2114,7 @@ impl CoreLogic for NodeLogic {
                 });
                 let _ = reply.send(cmd);
             }
-            NodeMsg::Data(req, reply) | NodeMsg::AdmittedData(req, reply) => match &mut self.data {
+            NodeMsg::Data(req, reply) => match &mut self.data {
                 Some(data) => {
                     let began = Instant::now();
                     data.request(&mut self.core, req, reply, (now, self.wall_ms));
@@ -2775,36 +2141,30 @@ impl CoreLogic for NodeLogic {
                 None => self.relay_answer(via, from, DataCore::overloaded_answer()),
             },
             NodeMsg::Cores(cores) => {
-                crate::sql_exchange::set_cores(&cores);
+                crate::embed_remote::set_cores(&cores);
                 self.cores = cores;
                 self.sent_ranges = None;
                 self.sync_desc();
                 self.sync_peers();
             }
             NodeMsg::Peers(peers) => self.peers = peers,
-            NodeMsg::SqlOut(to, msg) => self.outbound.push((to, msg)),
+            NodeMsg::ToPeer(to, msg) => self.outbound.push((to, msg)),
             NodeMsg::PermanentLearners(nodes) => self.core.set_permanent_learners(&nodes),
             NodeMsg::Catalog(req, reply) => self.catalog_request(req, reply),
-            NodeMsg::KillSessions(scope, reply) => self.kill_sessions(scope, reply),
-            NodeMsg::Compact(reply) => match &mut self.data {
-                Some(data) => data.compact(reply),
-                None => {
-                    let _ = reply.send(0);
-                }
-            },
-            NodeMsg::CompactEstimate(reply) => {
-                let _ = reply.send(self.data.as_ref().map_or(0, DataCore::unused_file_bytes));
-            }
-            NodeMsg::GateEverywhere(want, reply) => self.gate_everywhere(want, reply),
-            NodeMsg::CurrentOps(reply) => self.current_ops(reply),
             NodeMsg::ForwardHttp(to, body, reply) => {
                 let b = Bytes::from_vec(crate::forward::Request::Http(body).encode());
                 let op = self.core.forward(to, b, self.now);
                 self.op_lists.start(vec![op], reply);
             }
             NodeMsg::OtherNodes(reply) => {
-                let me = self.me.as_ref().map_or(NodeId(0), |(id, _)| *id);
-                let _ = reply.send(self.live_others(me));
+                // Until its copy of Group 0 has the node itself, those that came before it can be missing too, and nothing
+                // is answered.
+                let me = self.me.as_ref().map(|(id, _)| *id);
+                if let Some(me) =
+                    me.filter(|me| self.group0().is_some_and(|g| g.nodes.contains_key(me)))
+                {
+                    let _ = reply.send(self.live_others(me));
+                }
             }
             NodeMsg::AskRel(to, body, reply) => {
                 let b = Bytes::from_vec(crate::forward::Request::Rel(body).encode());
@@ -2896,9 +2256,6 @@ impl CoreLogic for NodeLogic {
         // stopped.
         crate::link_log::tell(self.core.node_id(), self.core.core_index(), node, why);
         self.core.report_unreachable(node);
-        // The SQL frames queued on the link went with it: the statements that exchange frames with it answer the loss
-        // (025 FR-025, FR-055).
-        crate::sql::peers::lost(node);
     }
 }
 
@@ -2946,11 +2303,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use teseladb_io::engine::answer::{Receiver, channel};
 
-    use teseladb_auth::fence::AUTH_LEASE_MS;
     use teseladb_meta::group0::{GROUP0, Group0Error};
-    use teseladb_meta::indexes::{IndexCommand, IndexState};
-    use teseladb_meta::liveness::NODE_HEARTBEAT;
-    use teseladb_meta::security::{Expect, Principal, SecurityOp};
+    use teseladb_meta::security::Principal;
     use teseladb_multiraft::{CoreConfig, GroupDesc};
     use teseladb_raftlog::{CoreStore, Disk, MemDisk, StorageConfig};
 
@@ -3196,26 +2550,6 @@ mod tests {
         });
     }
 
-    /// 025 FR-084: a tick whose silent peers are those of the tick before (none, or a node that stays down) changes
-    /// nothing and allocates nothing; one that gains or loses a silent peer does.
-    #[test]
-    fn the_silent_peers_change_only_when_one_turns_silent_or_is_heard_again() {
-        let known: BTreeSet<NodeId> = [NodeId(2), NodeId(4)].into_iter().collect();
-        let none = BTreeSet::new();
-        assert!(!silences_changed(std::iter::empty(), &none), "nobody silent, as before");
-        assert!(
-            !silences_changed([NodeId(2), NodeId(4)].into_iter(), &known),
-            "the same peers stay down"
-        );
-        assert!(
-            silences_changed([NodeId(2), NodeId(3), NodeId(4)].into_iter(), &known),
-            "one more"
-        );
-        assert!(silences_changed([NodeId(2)].into_iter(), &known), "one heard again");
-        assert!(silences_changed([NodeId(2), NodeId(5)].into_iter(), &known), "one for another");
-        assert!(silences_changed([NodeId(9)].into_iter(), &none), "the first one");
-    }
-
     #[test]
     fn every_node_records_its_tags_in_group_0() {
         let mut c = Cluster::new();
@@ -3327,23 +2661,6 @@ mod tests {
         c.logic(2).inference = carries.clone();
         c.run_until(|c| announced(c, 2, &carries));
         c.run_until(|c| in_catalog(c) == Some(ModelState::Ready));
-        // 026 T102 (FR-017, FR-030): the search index commands of node 2 check against this catalog, with the pin
-        // of the model at node 2's chunker version.
-        c.run_until(|c| c.logic(2).group0().and_then(|sm| sm.embedding_models.get(&key)).is_some());
-        let (tx, rx) = channel();
-        let now = c.now;
-        c.logic(2).on_message(NodeMsg::Catalog(CatalogReq::EmbedCatalog(0), tx), now);
-        let Ok(crate::catalog_ops::CatalogAnswer::EmbedCatalog(seen)) = rx.try_recv() else {
-            panic!("node 2 answers with its copy")
-        };
-        assert_eq!(seen.models.len(), 1);
-        assert_eq!((seen.models[0].name.as_str(), seen.models[0].state), (name, ModelState::Ready));
-        let pins: Vec<_> = crate::embed_catalog::chunker_version()
-            .map(|v| teseladb_meta::indexes::SearchModelPin::of(&entry, v))
-            .into_iter()
-            .collect();
-        assert_eq!(seen.pins, pins);
-        assert!(!seen.provider_configured && !seen.inference_threads);
         let own = Group0Command::SetNodeInference {
             node: NodeId(2),
             inference: Box::new(carries.clone()),
@@ -3406,72 +2723,14 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn an_entry_an_earlier_node_does_not_read_is_not_proposed_while_that_node_runs() {
-        use crate::node_versions::{key, ours};
-        use teseladb_meta::catalog::CatalogCommand;
-        use teseladb_meta::group0::{SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_FIELD_NAMES};
-        use teseladb_meta::node_versions::{FORMAT, all_run};
-        let mut c = Cluster::new();
-        c.found();
-        c.run_until(|c| c.logic(1).view().bootstrapped);
-        c.join_node(1, 2);
-        c.run_until(|c| c.logic(2).view().bootstrapped);
-        let record = |c: &mut Cluster, value: Vec<u8>| {
-            let set = Group0Command::SetSetting { key: key(NodeId(2)), value };
-            let now = c.now;
-            c.logic(1).core.propose(GROUP0, &set.encode(), now).unwrap();
-        };
-        let every_node_reads =
-            |c: &mut Cluster| c.logic(1).group0().is_some_and(|sm| all_run(sm, SNAPSHOT_VERSION));
-        let names = || {
-            CatalogReq::Write(CatalogCommand::AddFieldNames {
-                collection: 9,
-                dictionary: 1,
-                names: vec![b"a".to_vec()],
-            })
-        };
-        // Node 2 runs the version before the dictionaries of field names, which does not decode
-        // their entry: it would stop applying Group 0 at it.
-        let earlier = teseladb_bson::Document::new()
-            .with(FORMAT, i64::from(SNAPSHOT_VERSION_WITHOUT_FIELD_NAMES))
-            .to_bytes()
-            .unwrap();
-        record(&mut c, earlier);
-        c.run_until(|c| !every_node_reads(c));
-        let (tx, rx) = channel();
-        let now = c.now;
-        c.logic(1).on_message(NodeMsg::Catalog(names(), tx), now);
-        // Refused at once, before any round of Group 0: nothing went to its log.
-        assert_eq!(
-            rx.try_recv().ok(),
-            Some(CatalogAnswer::Refused(Group0Error::NotEveryNodeRunsIt))
-        );
-        // Once node 2 runs this version the entry is proposed, and Group 0 answers it.
-        record(&mut c, ours());
-        c.run_until(every_node_reads);
-        let (tx, rx) = channel();
-        let now = c.now;
-        c.logic(1).on_message(NodeMsg::Catalog(names(), tx), now);
-        assert_eq!(rx.try_recv().ok(), None, "the answer waits for Group 0");
-        let mut answered = None;
-        c.run_until(|_| {
-            answered = rx.try_recv().ok();
-            answered.is_some()
-        });
-        assert_ne!(answered, Some(CatalogAnswer::Refused(Group0Error::NotEveryNodeRunsIt)));
-    }
-
     /// 025 FR-056: with a node of 0.2.2 (Group 0's format 22) in the cluster, the entries of
-    /// kinds it does not know (`SetNodeVoting`, `ArchiveKey`) and the tenant limits whose
-    /// switches it refuses are refused before they reach Group 0's log, where they would stop
+    /// a kind it does not know (`ArchiveKey`) are refused before they reach Group 0's log, where they would stop
     /// that node; once it runs this binary they go.
     #[test]
     fn the_entries_a_released_node_does_not_decode_wait_for_it_to_run_this_binary() {
         use crate::node_versions::{key, ours};
         use teseladb_meta::group0::{SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_ARCHIVE};
         use teseladb_meta::node_versions::{FORMAT, all_run};
-        use teseladb_meta::tenants::TenantLimits;
         let mut c = Cluster::new();
         c.found();
         c.run_until(|c| c.logic(1).view().bootstrapped);
@@ -3485,17 +2744,12 @@ mod tests {
         let every_node_reads =
             |c: &mut Cluster| c.logic(1).group0().is_some_and(|sm| all_run(sm, SNAPSHOT_VERSION));
         let requests = || {
-            let limits = TenantLimits { archive_enabled: true, ..TenantLimits::default() };
-            vec![
-                CatalogReq::SetNodeVoting { node: NodeId(2), voting: true },
-                CatalogReq::ArchiveKey(Group0Command::ArchiveKey {
-                    key_id: 1,
-                    node: NodeId(1),
-                    wrapped: vec![1; 40],
-                    shared: Some(Vec::new()),
-                }),
-                CatalogReq::Security(Group0Command::SetTenantLimits { tenant: 2, limits }),
-            ]
+            vec![CatalogReq::ArchiveKey(Group0Command::ArchiveKey {
+                key_id: 1,
+                node: NodeId(1),
+                wrapped: vec![1; 40],
+                shared: Some(Vec::new()),
+            })]
         };
         let released = teseladb_bson::Document::new()
             .with(FORMAT, i64::from(SNAPSHOT_VERSION_WITHOUT_ARCHIVE))
@@ -3529,47 +2783,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_catalog_is_published_for_the_workers_before_a_change_of_it_is_answered() {
-        use crate::catalog_ops::CatalogAnswer;
-        // The workers read the catalog from the node's slot instead of asking core 0 for it on
-        // every command (H-017 of the native tests: a round trip between threads each time). A
-        // change is answered only once the slot holds it, so a client that creates a database and
-        // uses it at once never reads the catalog before it.
-        let mut c = Cluster::new();
-        c.found();
-        c.run_until(|c| c.logic(1).view().bootstrapped);
-        let routes = SharedRoutes::default();
-        c.logic(1).routes = Some(routes.clone());
-        c.run_until(|_| routes.catalog().is_some());
-        let own = Arc::clone(&c.logic(1).group0().unwrap().catalog);
-        assert!(Arc::ptr_eq(&routes.catalog().unwrap(), &own));
-        // The record of a database answers once the authorization fence passes it (007 FR-001),
-        // which runs on core 0 of a node that knows itself, as every real node does; the nodes of
-        // this harness do not.
-        if c.logic(1).me.is_none() {
-            c.logic(1).me = Some((NodeId(1), NodeAddrs::default()));
-        }
-        let (tx, rx) = channel();
-        let create = CatalogReq::Write(teseladb_meta::catalog::CatalogCommand::CreateDatabase {
-            db: "probe".into(),
-        });
-        let now = c.now;
-        c.logic(1).on_message(NodeMsg::Catalog(create, tx), now);
-        let mut answered = None;
-        c.run_until(|_| {
-            answered = rx.try_recv().ok();
-            if answered.is_some() {
-                // At the moment the answer leaves, the slot already has the database.
-                assert!(routes.catalog().unwrap().dbs.contains_key("probe"));
-            }
-            answered.is_some()
-        });
-        assert!(matches!(answered, Some(CatalogAnswer::Done(_))), "{answered:?}");
-    }
-
-    /// 025 FR-083, FR-084: the cluster's flags of the archive and of the SQL frames read every node's versions record,
-    /// so core 0 computes them once per index Group 0 applies, not on every tick: a tick at the same index leaves what
+    /// 025 FR-083, FR-084: what the node takes of the cluster reads every node's record, so core 0 computes it once per index Group 0 applies, not on every tick: a tick at the same index leaves what
     /// the workers read as it is, and the next change of Group 0 publishes them again.
     #[test]
     fn the_cluster_flags_are_published_once_per_change_of_group0_not_on_every_tick() {
@@ -3598,7 +2812,7 @@ mod tests {
         assert!(matches!(answered, Some(CatalogAnswer::Done(_))), "{answered:?}");
         let routes = SharedRoutes::default();
         c.logic(1).routes = Some(routes.clone());
-        c.run_until(|_| routes.sql_frames());
+        c.run_until(|c| c.logic(1).flags_at.is_some());
         let applied = |c: &mut Cluster| c.logic(1).group0().map(|sm| sm.applied);
         // A sync at the index the flags were published at leaves the flag a worker reads as it was put. The syncs are
         // called here, between two steps: a step whose Group 0 applies nothing is not certain while the node's own
@@ -3606,13 +2820,13 @@ mod tests {
         c.logic(1).sync_cluster_flags();
         let at = applied(&mut c);
         assert_eq!(c.logic(1).flags_at, at);
-        routes.publish_sql_frames(false);
+        routes.publish_nodes(7);
         c.logic(1).sync_cluster_flags();
-        assert!(!routes.sql_frames(), "a sync at the same index published the flags again");
+        assert_eq!(routes.nodes(), 7, "a sync at the same index published the flags again");
         let set = CatalogReq::SetSetting { key: b"probe".to_vec(), value: b"1".to_vec() };
         let answered = record(&mut c, set);
         assert!(matches!(answered, Some(CatalogAnswer::Done(_))), "{answered:?}");
-        c.run_until(|_| routes.sql_frames());
+        c.run_until(|_| routes.nodes() == 1);
     }
 
     /// 025 FR-080, FR-084: core 0 lists the permanent learners from Group 0 once per index it applies, not on every
@@ -3696,18 +2910,7 @@ mod tests {
         };
         c.add(5, Some(lone), false);
         let now = c.now;
-        let user = teseladb_meta::security::Principal::User;
-        let unbootstrapped = [
-            CatalogReq::Read,
-            CatalogReq::Settings,
-            CatalogReq::Indexes(1),
-            CatalogReq::SearchIndexes(1),
-            CatalogReq::EmbedCatalog(0),
-            CatalogReq::Principal { kind: user, db: "admin".into(), name: "u".into() },
-            CatalogReq::Principals { kind: user, db: None },
-            CatalogReq::Config("shards".into()),
-            CatalogReq::Ddl(teseladb_hlc::Hlc { physical: 0, logical: 0 }),
-        ];
+        let unbootstrapped = [CatalogReq::Settings, CatalogReq::Backup, CatalogReq::EmbedModels];
         for req in unbootstrapped {
             let (tx, rx) = channel();
             c.logic(5).on_message(NodeMsg::Catalog(req, tx), now);
@@ -3721,7 +2924,7 @@ mod tests {
         c.logic(5).take_outbound(&mut out);
 
         // On a cluster, a change asked on another node is forwarded to the leader, which answers
-        // once it applied it; sessions killed on a node without any are answered all the same.
+        // once it applied it.
         let mut c = Cluster::new();
         c.found();
         c.run_until(|c| c.logic(1).view().bootstrapped);
@@ -3736,279 +2939,18 @@ mod tests {
             done.is_some()
         });
         assert!(matches!(done, Some(CatalogAnswer::Done(None))), "{done:?}");
-        // A change stream's empty entry moves node 2's last mark, which its catalog changes give
-        // (014 FR-014).
-        let zero = teseladb_hlc::Hlc { physical: 0, logical: 0 };
-        let mark_of = |c: &mut Cluster| {
-            let (tx, rx) = channel();
-            c.logic(2).on_message(NodeMsg::Catalog(CatalogReq::Ddl(zero), tx), now);
-            match rx.try_recv() {
-                Ok(CatalogAnswer::Ddl(_, floor, mark)) => (floor, mark),
-                other => panic!("{other:?}"),
-            }
-        };
-        let (floor, before) = mark_of(&mut c);
-        assert_eq!(floor, zero);
-        let (tx, rx) = channel();
-        c.logic(2).on_message(NodeMsg::Catalog(CatalogReq::Tick, tx), now);
-        let mut ticked = None;
-        c.run_until(|_| {
-            ticked = rx.try_recv().ok();
-            ticked.is_some()
-        });
-        assert!(matches!(ticked, Some(CatalogAnswer::Done(None))), "{ticked:?}");
-        assert!(mark_of(&mut c).1 > before);
-        let (tx, rx) = channel();
-        c.logic(1).on_message(NodeMsg::KillSessions(KillScope::All, tx), now);
-        c.run_until(|_| rx.try_recv().is_ok());
-        // An operation's kill goes to its node alone, which answers.
-        let (tx, rx) = channel();
-        c.logic(1).on_message(NodeMsg::KillSessions(KillScope::Op { node: 2, op: 7 }, tx), now);
-        c.run_until(|_| rx.try_recv().is_ok());
-        // `currentOp` asks every other node for its operations: node 2 answers with its own.
-        let shared = Arc::new(Shared::default());
-        teseladb_wire::commands::hot::of(&shared).ops.begin(teseladb_wire::ops::Op {
-            conn: 4,
-            client: None,
-            metadata: None,
-            app_name: None,
-            op: "query",
-            ns: "d.c".to_owned(),
-            command: teseladb_bson::Document::new().with("find", "c"),
-            started_ms: 0,
-            deadline_ms: None,
-            killed: false,
-            interrupt: None,
-            user: None,
-            tenant: 0,
-            privileges: None,
-            roles: None,
-            desc: None,
-            progress: None,
-            metrics: None,
-        });
-        c.logic(2).sessions = Some(shared);
-        c.logic(2).me = Some((NodeId(2), addrs(2)));
-        let (tx, rx) = channel();
-        c.logic(1).on_message(NodeMsg::CurrentOps(tx), now);
-        let mut answers = None;
-        c.run_until(|_| {
-            answers = rx.try_recv().ok();
-            answers.is_some()
-        });
-        let answers = answers.flatten().expect("every node answered");
-        let ops: Vec<teseladb_bson::Value> = answers
-            .iter()
-            .flat_map(|a| {
-                let doc = teseladb_bson::Document::from(
-                    teseladb_bson::RawDoc::from_bytes(a).expect("a document"),
-                );
-                match doc.get("ops") {
-                    Some(teseladb_bson::Value::Array(ops)) => ops.clone(),
-                    other => panic!("{other:?}"),
-                }
-            })
-            .collect();
-        let [teseladb_bson::Value::Document(op)] = &ops[..] else { panic!("{ops:?}") };
-        assert_eq!(op.get("opid"), Some(&teseladb_bson::Value::from("node2:1")));
-        assert_eq!(op.get("op"), Some(&teseladb_bson::Value::from("query")));
-        // Users and roles: a user created through Group 0 is read and listed on every node. Every
-        // change of them waits for the authorization fence, which core 0 of every real node
-        // runs knowing itself; the nodes of this harness do not.
-        for id in [1, 2] {
-            if c.logic(id).me.is_none() {
-                c.logic(id).me = Some((NodeId(id), NodeAddrs::default()));
-            }
-        }
-        let user_doc = |name: &str| {
-            teseladb_bson::Document::new()
-                .with("_id", format!("admin.{name}"))
-                .with("user", name)
-                .with("db", "admin")
-                .to_bytes()
-                .unwrap()
-        };
-        let user = SecurityOp::put(Principal::User, Expect::Absent, user_doc("ana")).unwrap();
-        let (tx, rx) = channel();
-        let create = CatalogReq::Security(Group0Command::Security(vec![user.clone()]));
-        c.logic(1).on_message(NodeMsg::Catalog(create, tx), now);
-        c.run_until(|_| rx.try_recv().is_ok());
-        let one = || CatalogReq::Principal {
-            kind: Principal::User,
-            db: "admin".to_owned(),
-            name: "ana".to_owned(),
-        };
-        let all = || CatalogReq::Principals { kind: Principal::User, db: None };
-        c.run_until(|c| {
-            let (tx, rx) = channel();
-            let now = c.now;
-            c.logic(2).on_message(NodeMsg::Catalog(all(), tx), now);
-            matches!(rx.try_recv(), Ok(CatalogAnswer::Principals(d)) if d.len() == 1)
-        });
-        let (tx, rx) = channel();
-        c.logic(2).on_message(NodeMsg::Catalog(one(), tx), now);
-        assert_eq!(rx.try_recv().unwrap(), CatalogAnswer::Principals(vec![user_doc("ana")]));
-        // Removing a user takes privileges away: its answer waits for the authorization fence,
-        // proposed on the leader or forwarded to it (013 FR-012), as making one does.
-        let start = c.now;
-        for (node, name) in [(1, "bea"), (2, "ana")] {
-            if name == "bea" {
-                let add = SecurityOp::put(Principal::User, Expect::Absent, user_doc(name)).unwrap();
-                let (tx, rx) = channel();
-                let req = CatalogReq::Security(Group0Command::Security(vec![add]));
-                c.logic(1).on_message(NodeMsg::Catalog(req, tx), now);
-                c.run_until(|_| rx.try_recv().is_ok());
-            }
-            let drop = SecurityOp::remove(Principal::User, user_doc(name)).unwrap();
-            let (tx, rx) = channel();
-            let req = CatalogReq::Security(Group0Command::Security(vec![drop]));
-            let now = c.now;
-            c.logic(node).on_message(NodeMsg::Catalog(req, tx), now);
-            let mut answer = None;
-            c.run_until(|_| {
-                answer = rx.try_recv().ok();
-                answer.is_some()
-            });
-            assert!(matches!(answer, Some(CatalogAnswer::Done(None))), "{answer:?}");
-        }
-        // Both nodes acknowledge at their next request: no lease has to run out.
-        assert!(c.now < start + Nanos::from_millis(2 * AUTH_LEASE_MS), "{:?}", c.now);
-        // A change of the indexes waits for the fence too, and a node holds the fence back while
-        // an operation that read the indexes of the same collection before the change still runs
-        // (009 FR-006). The collection and its index first.
-        let collection = {
-            let (tx, rx) = channel();
-            let ns = teseladb_meta::catalog::Namespace { db: "db".into(), coll: "c".into() };
-            let create = teseladb_meta::catalog::CatalogCommand::Create {
-                ns,
-                uuid: [3; 16],
-                options: vec![],
-                if_absent: false,
-            };
-            let now = c.now;
-            c.logic(1).on_message(NodeMsg::Catalog(CatalogReq::Write(create), tx), now);
-            let mut answer = None;
-            c.run_until(|_| {
-                answer = rx.try_recv().ok();
-                answer.is_some()
-            });
-            match answer {
-                Some(CatalogAnswer::Done(Some(entry))) => entry.id,
-                other => panic!("the collection: {other:?}"),
-            }
-        };
-        let index_id = {
-            let (tx, rx) = channel();
-            let create = IndexCommand::Create {
-                collection,
-                name: "x_1".into(),
-                spec: vec![1, 2, 3],
-                buckets: 0,
-            };
-            let now = c.now;
-            c.logic(1).on_message(NodeMsg::Catalog(CatalogReq::Index(create), tx), now);
-            c.run_until(|_| rx.try_recv().is_ok());
-            c.logic(1).group0().map(|sm| sm.indexes.indexes.keys().copied().max().unwrap()).unwrap()
-        };
-        c.run_until(|c| {
-            c.logic(2).group0().is_some_and(|sm| sm.indexes.indexes.contains_key(&index_id))
-        });
-        let now = c.now;
-        let (tx, rx) = channel();
-        c.logic(2).on_message(NodeMsg::Catalog(CatalogReq::Indexes(collection), tx), now);
-        let Ok(CatalogAnswer::Indexes(_, pin)) = rx.try_recv() else { panic!("an answer") };
-        // The search indexes are read from the same copy, without a pin (011).
-        let (search_tx, search_rx) = channel();
-        c.logic(2).on_message(NodeMsg::Catalog(CatalogReq::SearchIndexes(1), search_tx), now);
-        let search = search_rx.try_recv();
-        assert!(
-            matches!(&search, Ok(CatalogAnswer::SearchIndexes(v)) if v.is_empty()),
-            "{search:?}"
-        );
-        let (tx, rx) = channel();
-        let index = IndexCommand::SetState { id: index_id, state: IndexState::Ready };
-        let now = c.now;
-        c.logic(1).on_message(NodeMsg::Catalog(CatalogReq::Index(index), tx), now);
-        let held = c.now;
-        while c.now < held + NODE_HEARTBEAT + NODE_HEARTBEAT + NODE_HEARTBEAT {
-            c.step();
-            assert!(rx.try_recv().is_err(), "answered while a read before it runs");
-        }
-        c.logic(2).authz.pins().release(pin);
-        let mut answer = None;
-        c.run_until(|_| {
-            answer = rx.try_recv().ok();
-            answer.is_some()
-        });
-        assert!(matches!(answer, Some(CatalogAnswer::Done(_))), "{answer:?}");
-        // A read pinned on the published copy, without a message (009 FR-021), holds a later
-        // change of its collection back the same way.
-        let (entries, pin) =
-            c.logic(2).authz.pins().pin_published(collection).expect("node 2 published its copy");
-        assert!(entries.iter().any(|e| e.id == index_id));
-        let (tx, rx) = channel();
-        let index = IndexCommand::SetState { id: index_id, state: IndexState::Building };
-        let now = c.now;
-        c.logic(1).on_message(NodeMsg::Catalog(CatalogReq::Index(index), tx), now);
-        let held = c.now;
-        while c.now < held + NODE_HEARTBEAT + NODE_HEARTBEAT + NODE_HEARTBEAT {
-            c.step();
-            assert!(rx.try_recv().is_err(), "answered while a published read before it runs");
-        }
-        c.logic(2).authz.pins().release(pin);
-        let mut answer = None;
-        c.run_until(|_| {
-            answer = rx.try_recv().ok();
-            answer.is_some()
-        });
-        assert!(matches!(answer, Some(CatalogAnswer::Done(_))), "{answer:?}");
-        // A read taken after its collection's last change holds back nothing, and a change that
-        // touches no collection's indexes (an index Group 0 does not know) does not wait for it.
-        let (tx, rx) = channel();
-        let now = c.now;
-        c.logic(2).on_message(NodeMsg::Catalog(CatalogReq::Indexes(collection), tx), now);
-        let Ok(CatalogAnswer::Indexes(_, pin)) = rx.try_recv() else { panic!("an answer") };
-        let (tx, rx) = channel();
-        let other = IndexCommand::SetState { id: 999, state: IndexState::Ready };
-        c.logic(1).on_message(NodeMsg::Catalog(CatalogReq::Index(other), tx), now);
-        let mut answer = None;
-        c.run_until(|_| {
-            answer = rx.try_recv().ok();
-            answer.is_some()
-        });
-        assert!(
-            matches!(answer, Some(CatalogAnswer::Refused(_))),
-            "answered with the read held: {answer:?}"
-        );
-        c.logic(2).authz.pins().release(pin);
-        // A catalog change or a kill forwarded to a node that does not lead Group 0 (and has no
-        // sessions) is answered at once.
+        // A change forwarded to a node that does not lead Group 0 is answered at once.
         let l = c.logic(2);
         let change = Request::Catalog(Group0Command::ClusterTick { cluster_time_ms: 1 }.encode());
-        for (req, body) in
-            [(7, change.encode()), (8, Request::KillSessions(KillScope::All).encode())]
-        {
-            l.on_peer(
-                NodeId(1),
-                PeerMsg::Forward { req, deadline_ms: 100, hlc: None, body: Bytes::from_vec(body) },
-                now,
-            );
-            let mut out = Vec::new();
-            l.take_outbound(&mut out);
-            assert!(
-                out.iter().any(|(to, m)| *to == NodeId(1)
-                    && matches!(m, PeerMsg::ForwardResp { req: r, .. } if *r == req)),
-                "{out:?}"
-            );
-        }
-        // Without a cluster, users and roles cannot be read.
-        let mut c = Cluster::new();
-        c.add(5, None, false);
-        for req in [one(), all()] {
-            let (tx, rx) = channel();
-            c.logic(5).on_message(NodeMsg::Catalog(req, tx), now);
-            assert_eq!(rx.try_recv().unwrap(), CatalogAnswer::Unavailable);
-        }
+        let body = Bytes::from_vec(change.encode());
+        l.on_peer(NodeId(1), PeerMsg::Forward { req: 7, deadline_ms: 100, hlc: None, body }, now);
+        let mut out = Vec::new();
+        l.take_outbound(&mut out);
+        assert!(
+            out.iter().any(|(to, m)| *to == NodeId(1)
+                && matches!(m, PeerMsg::ForwardResp { req: 7, .. })),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -4084,18 +3026,8 @@ mod tests {
             concern: ReadConcern::Local,
             backward: false,
         };
-        let follower = RemoteReq::FollowerScan {
-            start: vec![1],
-            end: vec![2],
-            limit: 10_000,
-            max_stale_ms: None,
-            nodes: Vec::new(),
-            backward: false,
-            at: None,
-        };
         assert_eq!(remote_class(&scan(LONG_SCAN_DOCS)), ServiceClass::Foreground);
         assert_eq!(remote_class(&scan(LONG_SCAN_DOCS + 1)), ServiceClass::Background);
-        assert_eq!(remote_class(&follower), ServiceClass::Background);
         let backup = RemoteReq::BackupFetch {
             at: teseladb_hlc::Hlc { physical: 0, logical: 0 },
             interval: (vec![6], vec![7]),
@@ -4116,30 +3048,6 @@ mod tests {
         let (tx, _rx) = channel();
         let msg = NodeMsg::Data(DataReq::Get { key: vec![1] }, tx);
         assert_eq!(l.service_class(&msg), ServiceClass::Foreground);
-        // An aggregation's parts of a range go behind the document operations; the span of an
-        // index scan's document keys, which has a cap of documents, runs with them, and what it
-        // leaves for later goes behind as any part (010 FR-034).
-        // A program as it travels: no `$match`, one group, the classic engine and its limit.
-        let group = teseladb_bson::Document::new().with("_id", teseladb_bson::Value::Null);
-        let written = teseladb_bson::Document::new()
-            .with("m", teseladb_bson::Value::Array(Vec::new()))
-            .with("g", group)
-            .with("s", false)
-            .with("l", 1_i64 << 20)
-            .to_bytes()
-            .expect("small");
-        let program = teseladb_exec::pipeline::Program::decode(&written).expect("a program");
-        let program = std::sync::Arc::new(program);
-        let folds = |most: Option<usize>| {
-            let (tx, _rx) = channel();
-            let fold = Fold(program.clone(), most);
-            NodeMsg::Data(DataReq::Folds(teseladb_types::GroupId(1), scan(256), fold), tx)
-        };
-        assert_eq!(l.service_class(&folds(None)), ServiceClass::Background);
-        assert_eq!(l.service_class(&folds(Some(300))), ServiceClass::Foreground);
-        let (tx, _rx) = channel();
-        let next = NodeMsg::Data(DataReq::FoldsNext(7), tx);
-        assert_eq!(l.service_class(&next), ServiceClass::Background);
     }
 
     #[test]
@@ -4426,71 +3334,9 @@ mod tests {
         });
         let all = before + 1;
         c.run_until(|c| c.logic(3).sent_ranges.as_ref().is_some_and(|r| r.descs.len() == all));
-        // The split is in the history `config.changelog` shows.
-        let (tx, rx) = channel();
-        let now = c.now;
-        c.logic(1).on_message(NodeMsg::Catalog(CatalogReq::Config("changelog".into()), tx), now);
-        let Ok(crate::catalog_ops::CatalogAnswer::Documents(docs)) = rx.try_recv() else {
-            panic!()
-        };
-        // The replica change of the start in Group 0, then the split in the Meta2 range.
-        let what = |b: &Vec<u8>| {
-            let d = teseladb_bson::Document::from(teseladb_bson::RawDoc::from_bytes(b).unwrap());
-            d.get("what").cloned()
-        };
-        let whats: Vec<_> = docs.iter().map(what).collect();
-        assert_eq!(whats.last(), Some(&Some(teseladb_bson::Value::from("split"))), "{whats:?}");
-        assert_eq!(whats.len(), 2, "{whats:?}");
         // The data still reads, through the range's leader.
         let get = DataReq::Get { key: vec![1, 1] };
         c.run_until(|c| matches!(c.data(1, get.clone()), Ok(DataReply::Get(Some(_)))));
-    }
-
-    #[test]
-    fn a_scan_with_a_read_preference_runs_on_its_candidates_in_turn() {
-        use crate::data::DataReply;
-        use crate::data_wire::{RemoteReply, RemoteReq};
-        use teseladb_meta::bootstrap::DATA_RANGE;
-        use teseladb_range::ack::{W, WriteConcern};
-        let mut c = three_with_data();
-        let wc = WriteConcern { w: W::Majority, j: true };
-        for k in 0..4u8 {
-            let put = DataReq::Put { key: vec![1, k], value: vec![k], wc };
-            assert!(matches!(c.data(1, put), Ok(DataReply::Put(_))));
-        }
-        // Past the lag and a mark the log carries: the followers read the writes.
-        for _ in 0..1_000 {
-            c.step();
-        }
-        let l = (1..=3).find(|id| range_status(&mut c, *id).role == Some(Role::Leader)).unwrap();
-        let f = (1..=3).find(|id| *id != l).unwrap();
-        let scan = |nodes: Vec<(u64, bool)>, max_stale_ms| {
-            let nodes = nodes.into_iter().map(|(n, leads)| (NodeId(n), leads)).collect();
-            let r = RemoteReq::FollowerScan {
-                start: vec![1],
-                end: vec![2],
-                limit: 10,
-                max_stale_ms,
-                nodes,
-                backward: false,
-                at: None,
-            };
-            DataReq::Remote(DATA_RANGE, r)
-        };
-        let rows = |r: Result<DataReply, RangeError>| match r {
-            Ok(DataReply::Remote(RemoteReply::Rows(rows))) => rows.len(),
-            other => panic!("{other:?}"),
-        };
-        // On the follower that asks, and forwarded from the leader to it.
-        assert_eq!(rows(c.data(f, scan(vec![(f, false)], None))), 4);
-        assert_eq!(rows(c.data(l, scan(vec![(f, false)], None))), 4);
-        // Its mark is older than a millisecond: the next candidate, the leader, scans.
-        assert_eq!(rows(c.data(f, scan(vec![(f, false), (l, true)], Some(1)))), 4);
-        assert_eq!(rows(c.data(l, scan(vec![(f, false), (l, true)], Some(1)))), 4);
-        // No candidate left: the last refusal goes back.
-        let refused = c.data(f, scan(vec![(f, false)], Some(1)));
-        assert!(matches!(refused, Err(RangeError::NotLeader { .. })), "{refused:?}");
-        assert!(matches!(c.data(f, scan(vec![], None)), Err(RangeError::NotLeader { .. })));
     }
 
     #[test]
@@ -4842,14 +3688,6 @@ mod tests {
         let (tx, _rx) = channel();
         let status = NodeMsg::Data(DataReq::Status(teseladb_types::GroupId(1)), tx);
         assert!(l.refuse_overloaded(status).is_some());
-        // A read of a SQL statement already running is served whatever the queue wait: refusing
-        // it for the queue the statement fills itself failed the statement with 262.
-        let (tx, rx) = channel();
-        let read = NodeMsg::AdmittedData(DataReq::Get { key: vec![1] }, tx);
-        let read = l.refuse_overloaded(read).expect("an admitted read goes on");
-        assert!(rx.try_recv().is_err(), "nothing refused it");
-        l.on_message(read, now);
-        assert_ne!(rx.try_recv().unwrap(), Err(RangeError::Overloaded));
         l.on_message(NodeMsg::Peers(BTreeMap::from([(NodeId(1), addr(1))])), now);
         assert_eq!(l.peer_addr(NodeId(1)), Some(addr(1)));
     }
@@ -4864,47 +3702,6 @@ mod tests {
         let all = [NodeId(1), NodeId(2), NodeId(3)];
         c.run_until(|c| (1..=3).all(|i| c.logic(i).view().voters == all));
         c
-    }
-
-    /// A kill of the sessions goes to the nodes Group 0 has not removed, as `currentOp` does: a
-    /// removed node that no longer answers does not hold the kill until its forward times out.
-    #[test]
-    fn a_kill_of_the_sessions_skips_the_removed_nodes() {
-        let mut c = three_voters();
-        c.logic(1).send_group0(Group0Command::SetNodeState {
-            node: NodeId(3),
-            state: NodeState::Removed,
-        });
-        let removed = |c: &mut Cluster| {
-            c.logic(1)
-                .group0()
-                .and_then(|sm| sm.nodes.get(&NodeId(3)))
-                .is_some_and(|n| n.state == NodeState::Removed)
-        };
-        c.run_until(removed);
-        // Node 1 knows every node of Group 0 as a peer, as a node of several cores does, and the
-        // removed node is gone.
-        let peers = c.logic(1).group0().map(|sm| {
-            sm.nodes
-                .values()
-                .map(|n| (n.id, String::from_utf8_lossy(&n.addrs.peer_addr).into_owned()))
-                .collect()
-        });
-        c.logic(1).peers = peers.expect("Group 0");
-        c.cut.insert(NodeId(3));
-        let (tx, rx) = channel();
-        let now = c.now;
-        c.logic(1).on_message(NodeMsg::KillSessions(KillScope::All, tx), now);
-        // Well inside the 5 s a forward to a node that does not answer waits.
-        let mut all = None;
-        for _ in 0..20 {
-            all = rx.try_recv().ok();
-            if all.is_some() {
-                break;
-            }
-            c.step();
-        }
-        assert_eq!(all, Some(true), "every node not removed answered at once");
     }
 
     #[test]
@@ -4999,42 +3796,6 @@ mod tests {
     }
 
     #[test]
-    fn group0s_leader_makes_the_clustertime_keys_and_every_node_opens_them() {
-        use crate::clustertime_keys::{KeyDriver, KeySlot};
-        use teseladb_auth::clustertime::KeySealer;
-        let mut c = Cluster::new();
-        c.found();
-        c.run_until(|c| c.logic(1).view().bootstrapped);
-        c.join_node(1, 2);
-        let slots = [Arc::new(KeySlot::default()), Arc::new(KeySlot::default())];
-        for (id, slot) in [1u64, 2].into_iter().zip(&slots) {
-            let sealer = KeySealer::new(&[4; 32]).unwrap();
-            let driver = KeyDriver::new(sealer, slot.clone(), &[id as u8; 48]);
-            c.logic(id).clustertime_keys = Some(driver);
-        }
-        c.run_until(|_| slots.iter().all(|s| s.ring().keys.len() == 2));
-        // Two keys only, the same on both nodes, sealed in Group 0.
-        for _ in 0..300 {
-            c.step();
-        }
-        let sm_keys = c.logic(2).group0().map(|sm| sm.clustertime_keys.clone()).unwrap();
-        assert_eq!(sm_keys.keys.len(), 2);
-        assert_eq!(*slots[0].ring(), *slots[1].ring());
-        let ring = slots[0].ring();
-        for k in &ring.keys {
-            let sealed = &sm_keys.keys[&k.id].sealed;
-            assert!(!sealed.windows(4).any(|w| k.key.windows(4).any(|x| x == w)));
-        }
-        // A node with another master key opens none and signs with zeros.
-        let stranger = Arc::new(KeySlot::default());
-        let sealer = KeySealer::new(&[9; 32]).unwrap();
-        c.logic(2).clustertime_keys = Some(KeyDriver::new(sealer, stranger.clone(), &[3; 48]));
-        c.step();
-        assert!(stranger.ring().keys.is_empty());
-        assert_eq!(c.logic(1).group0().unwrap().clustertime_keys.keys.len(), 2);
-    }
-
-    #[test]
     fn a_node_not_in_group0_yet_proposes_nothing() {
         let mut c = Cluster::new();
         c.found();
@@ -5055,22 +3816,19 @@ mod tests {
 
     #[test]
     fn a_log_result_takes_the_slot_of_its_operation() {
-        // 012 FR-014, FR-035: a WAL sync answers after later operations, the device log answers
-        // the WAL's operations apart from the disk's, and the rollback's go to the disk thread.
+        // 012 FR-014, FR-035: a WAL sync answers after later operations, and the device log answers
+        // the WAL's operations apart from the disk's.
         use teseladb_raftlog::FileId;
         let (file, data) = (FileId(1), teseladb_types::Bytes::new());
         let write = |offset| IoOp::WriteAt { file, offset, data: data.clone(), batch: 1 };
         let sync = IoOp::Sync { file, batch: 1 };
-        let rollback = IoOp::WriteAt { file: FileId(7), offset: 0, data: data.clone(), batch: 0 };
         let read = IoOp::ReadAt { file: FileId(3), offset: 0, len: 4, token: 9 };
         let mut io = VecDeque::from([
             (IoSlot::Log, Some(write(0))),
             (IoSlot::Log, Some(sync.clone())),
-            (IoSlot::Rollback, Some(rollback.clone())),
             (IoSlot::Log, Some(read)),
             (IoSlot::Data(IoOwner::Lsm), None),
         ]);
-        assert_eq!(take_slot(&mut io, &IoDone::Ok(rollback), IoClass::Log), IoSlot::Rollback);
         assert_eq!(take_slot(&mut io, &IoDone::Ok(sync), IoClass::Log), IoSlot::Log);
         let got = IoDone::Read { token: 9, data: Ok(teseladb_types::Bytes::new()) };
         assert_eq!(take_slot(&mut io, &got, IoClass::Log), IoSlot::Log);

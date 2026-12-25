@@ -73,7 +73,8 @@ fn constraints(
     let mut found = Vec::new();
     if table.row.need(pg_class::RELCHECKS)?.as_i16()? > 0 {
         let filter = [(pg_constraint::CONRELID, relid.into())];
-        let mut rows = p.s.catalog().scan(p.s, pg_constraint::CONSTRAINT_RELATION_ID, &filter)?;
+        let rows = p.s.catalog().known(p.s, pg_constraint::CONSTRAINT_RELATION_ID, &filter)?;
+        let mut rows = rows.to_vec();
         rows.sort_by_cached_key(|row| row.str(pg_constraint::CONNAME).map(str::to_owned).ok());
         for row in rows {
             let is_check = row.char(pg_constraint::CONTYPE)? == pg_constraint::CONSTRAINT_CHECK;

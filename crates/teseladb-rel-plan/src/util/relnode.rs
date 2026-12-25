@@ -25,12 +25,14 @@ pub fn build_simple_rel(
     if p.st[root].base_rel_opt(relid).is_some() {
         return Err(SqlError::internal(format!("rel {relid} already exists")));
     }
-    let rte = p.st[root].rte(relid)?.clone();
+    let rte = p.st[root].rte(relid)?;
+    let (rtekind, table, inh) = (rte.rtekind, rte.relid, rte.inh);
+    let columns = rte.eref.as_ref().map_or(0, |e| e.colnames.len());
     let mut rel = RelOptInfo {
         kind: RelKind::Base,
         relids: Relids::singleton(relid as usize),
         relid,
-        rtekind: rte.rtekind,
+        rtekind,
         consider_startup: p.st[root].tuple_fraction > 0.0,
         pgs_mask: p.st.glob.default_pgs_mask,
         rel_parallel_workers: -1,
@@ -49,21 +51,24 @@ pub fn build_simple_rel(
         rel.lateral_relids = of.lateral_relids.clone();
         rel.lateral_referencers = of.lateral_referencers.clone();
     }
-    match rte.rtekind {
+    match rtekind {
         RTEKind::RteRelation => {
             let above = parent.filter(|up| p.st[*up].rtekind != RTEKind::RteSubquery);
             rel.userid = match above {
                 Some(parent) => p.st[parent].userid,
-                None => permission_info(&p.st[root].parse.rteperminfos, &rte)?.check_as_user,
+                None => {
+                    let r = &p.st[root];
+                    permission_info(&r.parse.rteperminfos, r.rte(relid)?)?.check_as_user
+                }
             };
-            get_relation_info(p, root, rte.relid, rte.inh, &mut rel)?;
+            get_relation_info(p, root, table, inh, &mut rel)?;
         }
         RTEKind::RteResult => rel.max_attr = -1,
         RTEKind::RteJoin | RTEKind::RteGroup => {
-            return Err(SqlError::internal(format!("unrecognized RTE kind: {:?}", rte.rtekind)));
+            return Err(SqlError::internal(format!("unrecognized RTE kind: {rtekind:?}")));
         }
         _ => {
-            rel.max_attr = rte.eref.as_ref().map_or(0, |e| e.colnames.len()) as i16;
+            rel.max_attr = columns as i16;
             rel.attr_needed = vec![Relids::new(); rel.max_attr as usize + 1];
             rel.attr_widths = vec![0; rel.max_attr as usize + 1];
         }

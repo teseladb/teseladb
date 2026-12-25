@@ -25,11 +25,12 @@ use teseladb_http::http1::{Limits, Request, ResponseReader};
 use teseladb_http::http2::{self, PREFACE, flag, kind};
 use teseladb_http::metrics::HttpMetrics;
 use teseladb_http::server::{Response, Settings};
+use teseladb_server::cluster_parameters::Settings as ClusterSettings;
+use teseladb_server::cluster_parameters::http::{HttpOptions, http_options};
 use teseladb_server::http_listener::shard::{Cancel, HttpPort, HttpService, MakeService, Reply};
 use teseladb_server::http_listener::{Caller, HttpPortConfig};
 use teseladb_server::tls_port::{TlsMode, TlsPort};
 use teseladb_tls::{CertifiedKey, ClientConfig, Connection, ENTROPY_LEN, ServerConfig, Trust};
-use teseladb_wire::commands::http_parameters::{HttpOptions, http_options};
 use teseladb_x509::ext::GeneralName;
 use teseladb_x509::generate::{self, CertificateParams};
 use teseladb_x509::{Certificate, Name, PrivateKey, oid};
@@ -45,7 +46,7 @@ struct Knobs {
 impl Knobs {
     fn new() -> Knobs {
         Knobs {
-            options: Arc::new(Mutex::new(http_options(None))),
+            options: Arc::new(Mutex::new(http_options(&ClusterSettings::new()))),
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }

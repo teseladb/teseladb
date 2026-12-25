@@ -85,35 +85,6 @@ pub trait SegmentExchange: Send + Sync + 'static {
 /// A read of segment files from the node's disk, run off the shards.
 pub type StoredRead = Box<dyn FnOnce() -> Vec<Vec<u8>> + Send>;
 
-impl SegmentExchange for teseladb_wire::commands::Shared {
-    fn ship(&self, intervals: &[(Vec<u8>, Vec<u8>)]) -> Vec<Vec<u8>> {
-        teseladb_wire::commands::lock(self).search.ship_over(intervals)
-    }
-
-    fn ship_stored(&self, intervals: &[(Vec<u8>, Vec<u8>)]) -> Option<StoredRead> {
-        let stored = teseladb_wire::commands::lock(self).search.stored_over(intervals)?;
-        Some(Box::new(move || stored.read()))
-    }
-
-    /// The lock of the node's sessions is held only to take hold of the segments over
-    /// `intervals`, which are shared, not copied (F012, F024): their files are made without it,
-    /// so that the commands and the cores that take it meanwhile do not wait for the graphs'
-    /// compaction nor for a copy of the segments.
-    fn ship_off_shard(self: Arc<Self>, intervals: Vec<(Vec<u8>, Vec<u8>)>) -> StoredRead {
-        Box::new(move || {
-            teseladb_wire::commands::search_ops::segments_over(&self, &intervals).files()
-        })
-    }
-
-    fn receive(&self, files: Vec<Vec<u8>>) {
-        let mut tables = teseladb_wire::commands::lock(self);
-        // A damaged file is left out: its index is built from the documents.
-        for f in &files {
-            tables.search.restore(f);
-        }
-    }
-}
-
 /// An export: the replica that asked, its range and the snapshot's index. Two ranges of a core
 /// can have snapshots at the same index, so the range is part of it (007).
 type ExportKey = (NodeId, GroupId, u64);
@@ -1844,30 +1815,6 @@ mod tests {
         assert_eq!(m.data, gives[0]);
         let Some(FetchReply::Chunk(d)) = fetch(&mut src, 8, c.files - 2) else { panic!() };
         assert_eq!(d.data, stored[0]);
-    }
-
-    #[test]
-    fn the_node_search_indexes_give_and_take_segment_files() {
-        use teseladb_wire::commands::search_ops::Shipped;
-        let shared = teseladb_wire::commands::Shared::default();
-        let all = [(Vec::new(), Vec::new())];
-        assert!(SegmentExchange::ship(&shared, &all).is_empty(), "nothing built");
-        let id = [4u8; 12];
-        let segment = teseladb_search::indexer::SegmentFile {
-            start: Vec::new(),
-            end: Vec::new(),
-            bytes: vec![1],
-        };
-        let file = Shipped { collection: 1, version: 1, files: vec![segment], unfinished: false }
-            .encode(&id);
-        SegmentExchange::receive(&shared, vec![b"damaged".to_vec(), file.clone()]);
-        // Received files wait for a query to serve them, and travel with the ranges meanwhile
-        // (026 FR-035); a damaged one was left out.
-        assert_eq!(SegmentExchange::ship(&shared, &all), vec![file.clone()]);
-        assert!(SegmentExchange::ship_stored(&shared, &all).is_none(), "no store");
-        // Made off the shard, they are the same files (F012).
-        let shared = Arc::new(shared);
-        assert_eq!(Arc::clone(&shared).ship_off_shard(all.to_vec())(), vec![file]);
     }
 
     #[test]

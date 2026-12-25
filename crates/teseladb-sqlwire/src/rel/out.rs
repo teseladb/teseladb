@@ -304,12 +304,16 @@ pub fn error(out: &mut Vec<u8>, e: &SqlError, encode: &dyn Fn(&str) -> Vec<u8>) 
             w.byte(code).string(&encode(value));
         }
     }
+    if let Some((file, line)) = f.place.file_and_line() {
+        w.byte(b'F').string(file.as_bytes()).byte(b'L').string(line.to_string().as_bytes());
+    }
     w.byte(0);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teseladb_rel_core::error::Place;
     use teseladb_rel_core::states;
 
     fn written(f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
@@ -333,6 +337,7 @@ mod tests {
 
     #[test]
     fn an_error_has_the_fields_it_was_given_in_order() {
+        let line = line!() + 1;
         let e = SqlError::new(states::DIVISION_BY_ZERO, "division by zero")
             .hint("h")
             .detail("a\0b")
@@ -341,9 +346,13 @@ mod tests {
             .at("select 1/0", 7);
         let out = written(|o| error(o, &e, &|t| t.as_bytes().to_vec()));
         assert_eq!(out[0], b'E');
-        let expected = b"SERROR\0VERROR\0C22012\0Mdivision by zero\0Da\0Hh\0Winner\nouter\0P8\0\0";
-        assert_eq!(&out[5..], expected);
-        let notice = written(|o| error(o, &SqlError::notice("x"), &|t| t.as_bytes().to_vec()));
+        let expected = format!(
+            "SERROR\0VERROR\0C22012\0Mdivision by zero\0Da\0Hh\0Winner\nouter\0P8\0Fout.rs\0L{line}\0\0"
+        );
+        assert_eq!(&out[5..], expected.as_bytes());
+        let mut notice = SqlError::notice("x");
+        notice.fields.place = Place::Unknown;
+        let notice = written(|o| error(o, &notice, &|t| t.as_bytes().to_vec()));
         assert!(notice.starts_with(b"N") && notice.ends_with(b"C00000\0Mx\0\0"));
     }
 }

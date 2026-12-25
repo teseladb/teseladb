@@ -39,7 +39,8 @@ fn table() -> (Db, MemoryKv, Rc<Relation>, Span) {
 fn ranges(whole: &Span, leaders: [Option<u64>; 3]) -> Vec<KvPart> {
     let (a, b) = (cut(whole, 50), cut(whole, 120));
     let ends = [(whole.start.clone(), a.clone()), (a, b.clone()), (b, whole.end.clone())];
-    let part = |((start, end), leader)| KvPart { start, end, leader, pieces: 4 };
+    let part =
+        |((start, end), leader)| KvPart { start, end, leader, here: leader == Some(1), pieces: 4 };
     ends.into_iter().zip(leaders).map(part).collect()
 }
 
@@ -90,6 +91,19 @@ fn the_sessions_of_a_node_share_its_ranges_and_nobody_is_left_out() {
     let mut all = found.concat();
     all.sort_unstable();
     assert_eq!(all, (0..200).collect::<Vec<_>>());
+}
+
+#[test]
+fn the_session_that_asks_reads_what_its_own_node_leads() {
+    let (mut db, kv, rel, whole) = table();
+    let store = db.kit.session.store();
+    kv.set_parts(ranges(&whole, [Some(1), Some(1), Some(2)]));
+    // The first one is in the node of the session that asks, which does not say its number.
+    let said = store.divide(&mut db.kit.session, &rel, &[None, Some(2)]).unwrap().unwrap();
+    let divided = store.divided(&rel, &said).unwrap();
+    let found = read(&mut db, &divided, &rel, 2);
+    assert_eq!(found[0], (0..120).collect::<Vec<_>>());
+    assert_eq!(found[1], (120..200).collect::<Vec<_>>());
 }
 
 #[test]

@@ -3,15 +3,13 @@
 //! its node lost the coordinator's (a link that broke, or a peer that fell silent). Nobody would take what it gives
 //! and nobody would end it.
 //!
-//! The node's fragments (`sql_fragments` of the server) and partitions (`sql_stage`), and the simulator's model of
-//! them, take the decision from here. The faulty variant `sql_fragment_outlives_coordinator` keeps them running; the
-//! simulator's `sql-exchange` workload catches what they still hold with its `sql_resources` checker.
+//! The node's fragments (`sql_fragments` of the server) and partitions (`sql_stage`) take the decision from here.
 
 /// Whether a fragment or a partition ends now because of its coordinator: `coordinator_alive` is whether its node
 /// still has the coordinator's node (not lost since the statement began to exchange with it).
 #[must_use]
 pub fn ends_without_coordinator(coordinator_alive: bool) -> bool {
-    !coordinator_alive && !cfg!(teseladb_bug = "sql_fragment_outlives_coordinator")
+    !coordinator_alive
 }
 
 #[cfg(test)]

@@ -4,12 +4,17 @@
 
 use std::rc::Rc;
 
+use teseladb_hlc::Hlc;
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::hooks::StatementContext;
+use teseladb_rel_txn::stall::Whom;
 
 use super::waits::while_so;
 use super::{Activity, Answer, Ask, Command, PROGRESS, Peers, Progress, Slot, State, peers};
 use crate::channel;
+
+/// Where a session reads from while it does not know: before every mark.
+pub const TAKING: Hlc = Hlc { physical: 0, logical: 0 };
 
 /// `track_activity_query_size` when it is not set.
 const QUERY_SIZE: i64 = 1024;
@@ -104,16 +109,22 @@ pub(crate) fn begin(s: &mut Session) {
     });
 }
 
-/// Tells that the transaction reads at a snapshot. One that begins within a statement has not said it with its state.
+/// Tells that the transaction is going to take its first snapshot. One that begins within a statement has not said with its
+/// state that it reads.
 pub(crate) fn reads(s: &mut Session) {
-    note(s, |a| a.reads = true);
+    note(s, |a| (a.reads, a.reads_from) = (true, Some(TAKING)));
+}
+
+/// Tells the mark of that snapshot.
+pub(crate) fn reads_from(s: &mut Session, mark: Hlc) {
+    note(s, |a| a.reads_from = Some(mark));
 }
 
 /// Tells that the transaction ended.
 pub(crate) fn end(s: &mut Session) {
     note(s, |a| {
         (a.transaction, a.xid, a.xmin, a.reads) = (0, 0, 0, false);
-        a.progress = None;
+        (a.reads_from, a.progress) = (None, None);
     });
 }
 
@@ -193,6 +204,20 @@ pub fn all(peers: &Rc<dyn Peers>) -> SqlResult<Vec<Activity>> {
     Ok(all)
 }
 
+/// What some sessions run, for the log of the node: `pgstat_get_backend_current_activity`.
+pub fn statements(peers: &dyn Peers, sessions: &[i32]) -> Vec<(i32, String)> {
+    // Without an answer the log says that it is not known.
+    let answers = peers.ask(&Ask::Activity(None)).unwrap_or_default();
+    let told = |a| if let Answer::Activity(of_it) = a { of_it } else { Vec::new() };
+    let all: Vec<Activity> = answers.into_iter().flat_map(told).collect();
+    let text = |number: &i32| match all.iter().find(|a| a.backend == *number) {
+        None => "<backend information not available>".to_owned(),
+        Some(a) if a.query.is_empty() => "<command string not enabled>".to_owned(),
+        Some(a) => a.query.clone(),
+    };
+    sessions.iter().map(|number| (*number, text(number))).collect()
+}
+
 /// Waits until the transactions there are now in a database that meet a condition end, or stop meeting it: as
 /// `WaitForOlderSnapshots` does with the snapshots of the others.
 ///
@@ -219,5 +244,5 @@ pub(crate) fn wait_for_those(
         waits.retain(|w| now.iter().any(|a| (a.backend, a.transactions) == *w && meets(a)));
         Ok(!waits.is_empty())
     };
-    while_so(s, &|v| first.contains(&v.virtual_xid), &mut still)
+    while_so(s, Whom::Those(&|v| first.contains(&v.virtual_xid)), &mut still)
 }

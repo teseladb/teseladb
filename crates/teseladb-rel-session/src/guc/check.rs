@@ -20,7 +20,7 @@ use super::state::{self, Extra};
 use super::table::{Choice, Kind, Source, Variable};
 use super::{value, zone};
 use crate::encoding::Encoding;
-use crate::txn;
+use crate::{limits, txn};
 
 type Checked = SqlResult<(Option<Rc<str>>, Extra)>;
 
@@ -142,6 +142,10 @@ pub(super) fn check(s: &mut Session, v: &Variable, given: Rc<str>, source: Sourc
             same(given)
         }
         "log_min_messages" => same(Rc::from(log_levels(v, &given)?)),
+        "log_connections" => {
+            connections(v, &given)?;
+            same(given)
+        }
         "max_stack_depth" => {
             let most = s.deepest_stack().unwrap_or(usize::MAX);
             if given.parse::<usize>().is_ok_and(|kilobytes| kilobytes > most) {
@@ -152,6 +156,10 @@ pub(super) fn check(s: &mut Session, v: &Variable, given: Rc<str>, source: Sourc
             }
             same(given)
         }
+        limits::NETWORKS => match limits::check_networks(&given) {
+            Ok(()) => same(given),
+            Err(why) => Err(value::wrong(v, &given).detail(why)),
+        },
         "createrole_self_grant" => words(v, given, &["set", "inherit"]),
         "restrict_nonsystem_relation_kind" => words(v, given, &["view", "foreign-table"]),
         "default_text_search_config" => search_config(s, v, given, source),
@@ -385,6 +393,33 @@ fn search_config(s: &mut Session, v: &Variable, given: Rc<str>, source: Source) 
 }
 
 /// The levels of the log of each kind of process, in their order. A node has one kind for its sessions.
+/// What `log_connections` names: the parts of a start, or one of the values it had when it was only whether.
+fn connections(v: &Variable, given: &str) -> SqlResult<()> {
+    const ALONE: [&str; 8] = ["off", "false", "no", "0", "on", "true", "yes", "1"];
+    const PARTS: [&str; 5] =
+        ["receipt", "authentication", "authorization", "setup_durations", "all"];
+    let fail = |detail: String| Err(value::wrong(v, given).detail(detail));
+    let is = |word: &str, all: &[&str]| all.iter().any(|one| one.eq_ignore_ascii_case(word));
+    let Some(words) = split(given) else {
+        return fail(format!("Invalid list syntax in parameter \"{}\".", v.name));
+    };
+    match words.first() {
+        Some(first) if is(first, &ALONE) => {
+            if words.len() == 1 {
+                return Ok(());
+            }
+            return fail(format!(
+                "Cannot specify log_connections option \"{first}\" in a list with other options."
+            ));
+        }
+        _ => {}
+    }
+    match words.iter().find(|word| !is(word, &PARTS)) {
+        Some(word) => fail(format!("Invalid option \"{word}\".")),
+        None => Ok(()),
+    }
+}
+
 fn log_levels(v: &Variable, given: &str) -> SqlResult<String> {
     let is_level = |word: &str| {
         let levels: &[Choice] = match state::known("log_min_error_statement").map(|v| v.kind) {
@@ -551,6 +586,29 @@ fn check_mode(s: &mut Session, name: &str, given: &str) -> SqlResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_goes_to_the_log_of_a_connection_is_a_list_of_its_parts() {
+        let v = state::known("log_connections").expect("a variable");
+        let said = |given: &str| {
+            connections(v, given).map_err(|e| (e.message, e.fields.detail.unwrap_or_default()))
+        };
+        for good in ["", "on", "No", "all", "receipt, Authorization", "setup_durations"] {
+            assert_eq!(said(good), Ok(()), "{good}");
+        }
+        for (given, detail) in [
+            (
+                "on, receipt",
+                "Cannot specify log_connections option \"on\" in a list with other options.",
+            ),
+            ("receipt, on", "Invalid option \"on\"."),
+            ("tr", "Invalid option \"tr\"."),
+            ("receipt,,all", "Invalid list syntax in parameter \"log_connections\"."),
+        ] {
+            let message = format!("invalid value for parameter \"log_connections\": \"{given}\"");
+            assert_eq!(said(given), Err((message, detail.to_owned())), "{given}");
+        }
+    }
 
     #[test]
     fn a_list_of_names_is_split_as_in_the_reference() {

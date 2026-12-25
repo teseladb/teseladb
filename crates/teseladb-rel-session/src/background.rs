@@ -5,9 +5,10 @@ use teseladb_rel_core::{Oid, Session, SqlError, SqlResult};
 use teseladb_rel_store::analyze::auto;
 use teseladb_rel_store::online::alone;
 
-use crate::guc;
 use crate::node::databases::sweep;
 use crate::node::found::{measure, unmeasured};
+use crate::node::freeing::free;
+use crate::{guc, temporary};
 
 /// The seconds of `autovacuum_naptime` that nobody changed.
 pub const NAP: i64 = 60;
@@ -37,9 +38,9 @@ fn first_statistics(s: &mut Session, errors: &mut Vec<SqlError>) -> SqlResult<bo
     Ok(left)
 }
 
-/// Frees what the databases that went left, and works out the statistics of the catalogs of a new cluster and those of the
-/// tables that changed much, in every database that is there. `session` gives one of the node. The errors of what could
-/// not be are given back, with the seconds to wait until the next time.
+/// Frees what the databases, the sessions, the tables and the indexes that went left, and works out the statistics of the
+/// catalogs of a new cluster and those of the tables that changed much, in every database that is there. `session` gives
+/// one of the node. The errors of what could not be are given back, with the seconds to wait until the next time.
 ///
 /// # Errors
 ///
@@ -58,6 +59,10 @@ pub fn analyze(session: &mut dyn FnMut() -> SqlResult<Session>) -> SqlResult<(Ve
             errors.push(e);
             continue;
         }
+        match free(&mut s) {
+            Ok((_, failed)) => errors.extend(failed),
+            Err(e) => errors.push(e),
+        }
         match first_statistics(&mut s, &mut errors) {
             Ok(true) => nap = nap.min(SOON),
             Ok(false) => {}
@@ -65,6 +70,7 @@ pub fn analyze(session: &mut dyn FnMut() -> SqlResult<Session>) -> SqlResult<(Ve
         }
         // Nobody changes the tables of one that takes none.
         if takes_connections {
+            errors.extend(temporary::sweep(&mut s).err());
             errors.extend(auto::run(&mut s).unwrap_or_else(|e| vec![e]));
         }
     }

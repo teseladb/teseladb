@@ -1,106 +1,179 @@
-//! What the node's HTTP port answers (019): `/healthz` without credentials (FR-028), the REST
-//! API of `/v1` run by the node's executor of the wire protocol (FR-005), and a `404` problem for
-//! a path it does not serve. Its options come from `httpOptions`, read from Group 0 at most once
-//! a second.
+//! What the HTTP port of a node answers (019, 036 FR-013): `/healthz` without credentials (FR-028), the statements and the
+//! cursors of `/v1`, MCP in `/mcp`, and a `404` problem for a path it does not serve. Whoever asks is a role of SQL, by the
+//! rules of the port of SQL.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use teseladb_auth::audit_param::{Transport, http_request};
+use teseladb_auth::bearer::{self, Bearer};
 use teseladb_http::http1::Request;
 use teseladb_http::server::Response;
-use teseladb_wire::commands::Backend;
-use teseladb_wire::commands::http_parameters::{
-    HTTP_OPTIONS, HttpOptions, MCP_OPTIONS, McpOptions, http_options, mcp_options,
-};
+use teseladb_http::sse::{EVENT_STREAM, Event, HEARTBEAT};
+use teseladb_io::engine::answer::{self, RecvTimeoutError};
+use teseladb_io::engine::wait;
+use teseladb_json::{Object, Value};
+use teseladb_mcp::oauth_metadata;
+use teseladb_mcp::server::{Call, Options, PROGRESS_TOKEN, SESSION_HEADER, Server};
+use teseladb_rest::api::{Answer, handle, header};
+use teseladb_rest::routes::{BASE, find};
+use teseladb_rest::sql::ArrowRows;
 
-use crate::backend::{NodeHandle, ServerBackend};
-use crate::client_listener::NodeState;
-use crate::http_listener::{Caller, HttpService, Reply};
+use crate::cluster_parameters::http::{HttpOptions, McpOptions, http_options, mcp_options};
+use crate::http_listener::{self, Caller, HttpService, Pieces, Reply};
 use crate::late_answers::LateAnswers;
-use teseladb_auth::audit_param::{Transport, http_request};
-use teseladb_auth::bearer::Bearer;
-use teseladb_http::sse::{EVENT_STREAM, HEARTBEAT};
-use teseladb_mcp::server::SESSION_HEADER;
-use teseladb_rest::changestream::HEARTBEAT_MS;
-
+use crate::log::{Level, defer_failure};
+use crate::node_handle::NodeHandle;
+use crate::oidc_client::Oidc;
 use crate::rest_executor::{
-    Credential, Forwarded, NodeExecutor, Surface, authenticate, encode_response, tenant_switch,
-    touch_later,
+    Attempts, Credential, Door, Forwarded, NodeExecutor, audit_refused, encode_response,
 };
-
-use teseladb_rest::routes::BASE;
 
 /// The path a load balancer asks whether the node answers.
 pub const HEALTHZ: &str = "/healthz";
 /// The path of MCP's Streamable HTTP transport.
 pub const MCP: &str = "/mcp";
-/// How long the options read from Group 0 are kept.
-const OPTIONS_TTL: Duration = Duration::from_secs(1);
-/// How long a read of the options waits for Group 0 before keeping the last ones.
-const OPTIONS_WAIT: Duration = Duration::from_millis(500);
+/// The `route` of the audit event of a request no route takes.
+const UNROUTED: &str = "-";
+/// How long a stream says nothing before it says that it is still there.
+const HEARTBEAT_AFTER: Duration = Duration::from_secs(10);
+/// How often the stream of an MCP session looks whether its client left.
+const STREAM_POLL: Duration = Duration::from_secs(1);
+/// How often the stream of a call with progress looks whether its client left.
+const PROGRESS_POLL: Duration = Duration::from_millis(200);
 
-/// The node's HTTP service.
+/// The HTTP service of a node.
 pub struct NodeHttp {
     handle: NodeHandle,
-    state: std::sync::Arc<dyn NodeState>,
     /// Requests need a credential (a node started without `--insecure`).
     auth: bool,
-    /// Backends of finished requests, for the next ones.
-    backends: Mutex<Vec<ServerBackend>>,
-    options: Mutex<Option<(Instant, (HttpOptions, McpOptions))>>,
-    /// MCP's sessions and exports on this node.
-    mcp: std::sync::Arc<teseladb_mcp::server::Server>,
-    /// The identity providers of OIDC authentication, for `Authorization: Bearer` with a token.
-    oidc: Option<std::sync::Arc<crate::oidc_client::Oidc>>,
-    /// `authenticationMechanisms` of the node.
-    mechanisms: Vec<teseladb_auth::sasl::SaslMechanism>,
+    /// The failed attempts to come in.
+    attempts: Attempts,
+    /// The sessions of MCP on this node.
+    mcp: Arc<Server>,
+    /// The identity providers, which the metadata of `/mcp` names.
+    oidc: Option<Arc<Oidc>>,
     /// The `host:port` clients reach the port by, once the port listens (FR-027).
-    advertised: std::sync::OnceLock<String>,
+    advertised: OnceLock<String>,
     /// The requests of other nodes that take long.
     late: LateAnswers,
 }
 
+/// The path of a request, without its query.
+fn path_of(request: &Request) -> &str {
+    request.target.split('?').next().unwrap_or_default()
+}
+
+/// The fields of a stream of events.
+fn of_events() -> Vec<(String, String)> {
+    vec![
+        ("Content-Type".to_owned(), EVENT_STREAM.to_owned()),
+        ("Cache-Control".to_owned(), "no-store".to_owned()),
+    ]
+}
+
 impl NodeHttp {
-    /// `httpOptions` and `mcpOptions`, read from Group 0 at most once a second; with Group 0 out
-    /// of reach, the last ones read or the defaults.
+    /// The service of the node of `handle`; with `auth`, each request says who sends it.
+    #[must_use]
+    pub fn new(handle: NodeHandle, auth: bool) -> NodeHttp {
+        let mcp = Arc::new(Server::new(handle.node.0));
+        NodeHttp {
+            handle,
+            auth,
+            attempts: Attempts::default(),
+            mcp,
+            oidc: None,
+            advertised: OnceLock::new(),
+            late: LateAnswers::default(),
+        }
+    }
+
+    /// The service with the identity providers of the node.
+    #[must_use]
+    pub fn with_auth(self, oidc: Option<Arc<Oidc>>) -> NodeHttp {
+        NodeHttp { oidc, ..self }
+    }
+
+    /// Sets the `host:port` clients reach the port by, of which `/mcp`'s resource URI is made
+    /// while `mcpOptions.resourceUri` is not set (FR-027); only the first call counts.
+    pub fn advertise(&self, authority: String) {
+        let _ = self.advertised.set(authority);
+    }
+
+    /// `httpOptions` and `mcpOptions` as this node has them now; their defaults before there is a cluster.
     fn parameters(&self) -> (HttpOptions, McpOptions) {
-        let last = {
-            let cached = self.options.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((at, o)) = cached.as_ref()
-                && at.elapsed() < OPTIONS_TTL
-            {
-                return o.clone();
-            }
-            cached.as_ref().map(|(_, o)| o.clone())
-        };
-        // Read without the lock: the read parks this engine thread until Group 0 answers, and
-        // another handler of the shard that took the lock meanwhile would block the shard.
-        let mut backend =
-            ServerBackend::new(self.handle.clone(), self.handle.node.0).with_deadline(OPTIONS_WAIT);
-        let read = backend.cluster_parameters().map(|all| {
-            let http = http_options(all.get(HTTP_OPTIONS).map(Vec::as_slice));
-            (http, mcp_options(all.get(MCP_OPTIONS).map(Vec::as_slice)))
-        });
-        let o = match (read, last) {
-            (Ok(o), _) => o,
-            (Err(_), Some(last)) => last,
-            (Err(_), None) => (http_options(None), mcp_options(None)),
-        };
-        let mut cached = self.options.lock().unwrap_or_else(PoisonError::into_inner);
-        *cached = Some((Instant::now(), o.clone()));
-        o
+        let settings = self.handle.routes.settings().unwrap_or_default();
+        (http_options(&settings), mcp_options(&settings))
     }
 
-    /// The answer of `/mcp` to `request` of `who` (019 FR-020).
-    /// With `audit`, the request goes to the audit log (a forwarded one went on the node the
-    /// client reached).
-    fn mcp(&self, request: &Request, who: &Credential, given_up: &Arc<AtomicBool>) -> Response {
-        self.mcp_for(request, who, true, self.resource(), given_up)
+    fn door(&self) -> Door<'_> {
+        Door { handle: &self.handle, attempts: &self.attempts, auth: self.auth }
     }
 
-    /// [`NodeHttp::mcp`] with the URI of `/mcp` an OIDC token must name, `resource`.
-    fn mcp_for(
+    /// The URI of `/mcp` as tokens for MCP name it (RFC 8707): `mcpOptions.resourceUri`, or the
+    /// one at the address the port is reached by, from the node's configuration. Never the
+    /// request's `Host`, which the client chooses: a token the provider issued for another
+    /// resource would pass by naming that resource's host. `None` when the node does not know it.
+    fn resource(&self) -> Option<String> {
+        if let Some(fixed) = self.parameters().1.resource_uri {
+            return Some(fixed);
+        }
+        let authority = self.advertised.get()?;
+        let scheme = if self.auth { "https" } else { "http" };
+        Some(oauth_metadata::resource_uri(scheme, authority))
+    }
+
+    /// The metadata of the protected resource `/mcp` (RFC 9728, FR-027), public.
+    fn oauth_metadata(&self) -> Response {
+        let Some(resource) = self.resource() else { return unknown_resource(404) };
+        let providers = self.oidc.as_ref().map(|o| o.providers.0.as_slice()).unwrap_or_default();
+        let issuers: Vec<String> = providers.iter().map(|p| p.issuer.clone()).collect();
+        let mut scopes: Vec<String> = providers.iter().flat_map(|p| p.scopes.clone()).collect();
+        scopes.sort();
+        scopes.dedup();
+        let body = oauth_metadata::document(&resource, &issuers, &scopes).into_bytes();
+        let headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
+        Response { status: 200, headers, body }
+    }
+
+    /// The options of MCP's calls now, from `mcpOptions`.
+    fn mcp_options(&self) -> Options {
+        let m = self.parameters().1;
+        Options {
+            limits: teseladb_mcp::calls::Limits {
+                max_rows: m.max_rows,
+                max_bytes: m.max_bytes,
+                max_time_ms: m.max_time_ms,
+            },
+        }
+    }
+
+    /// Whoever sends a request of `/mcp` (FR-015, FR-027): a token must be issued for `resource`, and without one the node
+    /// takes no token, with a `401` that says how to fix it. A `401` names the metadata of the resource in
+    /// `WWW-Authenticate`.
+    fn mcp_enter(
+        &self,
+        request: &Request,
+        who: &Credential,
+        resource: Option<String>,
+        given_up: &Arc<AtomicBool>,
+    ) -> Result<NodeExecutor, Response> {
+        let token = header(request, "Authorization")
+            .is_some_and(|v| matches!(bearer::parse(v), Ok(Bearer::Jwt(_))));
+        if resource.is_none() && self.auth && token {
+            return Err(unknown_resource(401));
+        }
+        let entered = self.door().enter(request, who, resource.clone(), given_up);
+        entered.map_err(|r| match &resource {
+            Some(resource) => with_metadata(resource, r),
+            None => r,
+        })
+    }
+
+    /// The answer of `/mcp` to `request` of `who` (019 FR-020), whose tokens name `resource`. With `audit`, the request goes
+    /// to the audit log (a forwarded one went on the node the client reached).
+    fn mcp(
         &self,
         request: &Request,
         who: &Credential,
@@ -108,23 +181,22 @@ impl NodeHttp {
         resource: Option<String>,
         given_up: &Arc<AtomicBool>,
     ) -> Response {
-        let mut exec = self.executor(self.backend(crate::sql::metrics::Port::Mcp), given_up);
-        let mut key_id = None;
-        let answer = match self.mcp_login(&mut exec, request, who, resource) {
-            Ok(key) => {
-                if let Some(k) = key {
-                    key_id = Some(k.key_id.clone());
-                    touch_later(&mut exec, k);
+        match self.mcp_enter(request, who, resource, given_up) {
+            Ok(mut exec) => {
+                let options = self.mcp_options();
+                let answer = run_mcp(&self.mcp, &mut exec, request, (options, given_up), None);
+                if audit {
+                    exec.audit(of_mcp(request, answer.status), answer.status);
                 }
-                run_mcp(&self.mcp, &mut exec, request, self.mcp_options(), None)
+                answer
             }
-            Err(r) => r,
-        };
-        if audit {
-            audit_mcp(&mut exec, request, answer.status, key_id.as_deref());
+            Err(r) => {
+                if audit {
+                    audit_refused(&self.handle, who, of_mcp(request, r.status), r.status);
+                }
+                r
+            }
         }
-        self.backends.lock().unwrap_or_else(PoisonError::into_inner).push(exec.into_backend());
-        answer
     }
 
     /// A `tools/call` with a `progressToken` that accepts an event stream (FR-026): the stream
@@ -138,486 +210,56 @@ impl NodeHttp {
         who: &Credential,
         given_up: &Arc<AtomicBool>,
     ) -> Reply {
-        let mut exec = self.executor(self.backend(crate::sql::metrics::Port::Mcp), given_up);
-        let key_id = match self.mcp_login(&mut exec, request, who, self.resource()) {
-            Ok(key) => key.map(|k| {
-                let id = k.key_id.clone();
-                touch_later(&mut exec, k);
-                id
-            }),
+        let mut exec = match self.mcp_enter(request, who, self.resource(), given_up) {
+            Ok(exec) => exec,
             Err(r) => {
-                audit_mcp(&mut exec, request, r.status, None);
+                audit_refused(&self.handle, who, of_mcp(request, r.status), r.status);
                 return Reply::Whole(r);
             }
         };
-        let (tx, rx) = teseladb_io::engine::answer::channel::<Vec<u8>>();
+        let (tx, rx) = answer::channel::<Vec<u8>>();
         let (mcp, options, request) = (self.mcp.clone(), self.mcp_options(), request.clone());
+        let stop = given_up.clone();
         crate::engine_jobs::spawn_or_run(move || {
             let notes = tx.clone();
-            let mut send = |note: teseladb_json::Value| {
+            let mut send = |note: Value| {
                 let data = teseladb_json::to_string(&note).unwrap_or_default();
-                let _ = notes.send(teseladb_http::sse::Event::data(data).encode());
+                // The client may have left.
+                let _ = notes.send(Event::data(data).encode());
             };
-            let r = run_mcp(&mcp, &mut exec, &request, options, Some(&mut send));
+            let r = run_mcp(&mcp, &mut exec, &request, (options, &stop), Some(&mut send));
             let streamed = r.headers.iter().any(|(k, v)| {
                 k.eq_ignore_ascii_case("Content-Type") && v.starts_with(EVENT_STREAM)
             });
             let last = if streamed {
                 r.body.clone()
             } else {
-                teseladb_http::sse::Event::data(String::from_utf8_lossy(&r.body)).encode()
+                Event::data(String::from_utf8_lossy(&r.body)).encode()
             };
             let _ = tx.send(last);
-            audit_mcp(&mut exec, &request, r.status, key_id.as_deref());
+            exec.audit(of_mcp(&request, r.status), r.status);
         });
-        let headers = vec![
-            ("Content-Type".to_owned(), EVENT_STREAM.to_owned()),
-            ("Cache-Control".to_owned(), "no-store".to_owned()),
-        ];
-        let pieces: crate::http_listener::Pieces = Box::new(move |cancelled: &AtomicBool| {
+        let pieces: Pieces = Box::new(move |cancelled: &AtomicBool| {
             loop {
                 match rx.recv_timeout(PROGRESS_POLL) {
                     Ok(piece) => return Some(piece),
-                    Err(teseladb_io::engine::answer::RecvTimeoutError::Timeout)
-                        if !cancelled.load(Ordering::Relaxed) => {}
+                    Err(RecvTimeoutError::Timeout) if !cancelled.load(Ordering::Relaxed) => {}
                     Err(_) => return None,
                 }
             }
         });
-        Reply::Stream { status: 200, headers, pieces }
+        Reply::Stream { status: 200, headers: of_events(), pieces }
     }
 
-    /// The options of MCP's calls now, from `mcpOptions`.
-    fn mcp_options(&self) -> teseladb_mcp::server::Options {
-        let m = self.parameters().1;
-        teseladb_mcp::server::Options {
-            read_only: m.read_only,
-            allow_destructive: m.allow_destructive,
-            limits: teseladb_mcp::calls::Limits {
-                max_documents: m.max_documents,
-                max_bytes: m.max_bytes,
-                max_time_ms: m.max_time_ms,
-            },
+    /// `GET /mcp` of a session (revisions with `initialize`): the stream of the server (FR-023), which any node serves.
+    fn mcp_stream(&self, request: &Request, who: &Credential, given_up: &Arc<AtomicBool>) -> Reply {
+        match self.mcp_enter(request, who, self.resource(), given_up) {
+            Ok(_) => Reply::Stream { status: 200, headers: of_events(), pieces: quiet_stream() },
+            Err(r) => Reply::Whole(r),
         }
     }
 
-    /// The service of the node of `handle`, whose replies take the node's state from `state`;
-    /// with `auth`, each request authenticates (013).
-    #[must_use]
-    pub fn new(handle: NodeHandle, state: std::sync::Arc<dyn NodeState>, auth: bool) -> NodeHttp {
-        let mcp = std::sync::Arc::new(teseladb_mcp::server::Server::new(handle.node.0));
-        NodeHttp {
-            handle,
-            state,
-            auth,
-            backends: Mutex::new(Vec::new()),
-            options: Mutex::new(None),
-            mcp,
-            oidc: None,
-            mechanisms: Vec::new(),
-            advertised: std::sync::OnceLock::new(),
-            late: LateAnswers::default(),
-        }
-    }
-
-    /// Sets the `host:port` clients reach the port by, of which `/mcp`'s resource URI is made
-    /// while `mcpOptions.resourceUri` is not set (FR-027); only the first call counts.
-    pub fn advertise(&self, authority: String) {
-        let _ = self.advertised.set(authority);
-    }
-
-    /// The service with the node's identity providers and `authenticationMechanisms`: a Bearer
-    /// token of a provider logs in with OIDC authentication as on the clients' port (FR-015).
-    #[must_use]
-    pub fn with_auth(
-        self,
-        oidc: Option<std::sync::Arc<crate::oidc_client::Oidc>>,
-        mechanisms: Vec<teseladb_auth::sasl::SaslMechanism>,
-    ) -> NodeHttp {
-        NodeHttp { oidc, mechanisms, ..self }
-    }
-
-    /// A backend for a request of `port` (REST or MCP, whose statements of the SQL count under
-    /// it, 025 FR-086): one a finished request left, or a new one, with the node's identity
-    /// providers.
-    fn backend(&self, port: crate::sql::metrics::Port) -> ServerBackend {
-        let kept = self.backends.lock().unwrap_or_else(PoisonError::into_inner).pop();
-        kept.unwrap_or_else(|| ServerBackend::new(self.handle.clone(), random_seed()))
-            .with_oidc(self.oidc.clone())
-            .with_sql_port(port)
-    }
-
-    /// An executor for a request, with the node's mechanisms. Its statement stops when `given_up` turns true.
-    fn executor(&self, backend: ServerBackend, given_up: &Arc<AtomicBool>) -> NodeExecutor {
-        let mut exec =
-            NodeExecutor::new(&self.handle, backend, self.state.clone()).with_sessions(given_up);
-        exec.auth_state().mechanisms.clone_from(&self.mechanisms);
-        exec
-    }
-
-    /// The URI of `/mcp` as tokens for MCP name it (RFC 8707): `mcpOptions.resourceUri`, or the
-    /// one at the address the port is reached by, from the node's configuration. Never the
-    /// request's `Host`, which the client chooses: a token the provider issued for another
-    /// resource would pass by naming that resource's host. `None` when the node does not know it.
-    fn resource(&self) -> Option<String> {
-        if let Some(fixed) = self.parameters().1.resource_uri {
-            return Some(fixed);
-        }
-        let authority = self.advertised.get()?;
-        Some(teseladb_mcp::oauth_metadata::resource_uri(self.scheme(), authority))
-    }
-
-    /// Authenticates a request of `/mcp` (FR-015, FR-027): an OIDC token must be issued for
-    /// `resource`, and without one the node takes no token, with a `401` that says how to fix
-    /// it. A `401` names the resource's metadata in `WWW-Authenticate`.
-    fn mcp_login(
-        &self,
-        exec: &mut NodeExecutor,
-        request: &Request,
-        who: &Credential,
-        resource: Option<String>,
-    ) -> Result<Option<teseladb_auth::apikey::ApiKey>, Response> {
-        let token = header_of(request, "Authorization")
-            .is_some_and(|v| matches!(teseladb_auth::bearer::parse(v), Ok(Bearer::Jwt(_))));
-        let Some(resource) = resource else {
-            if self.auth && token {
-                return Err(unknown_resource(401));
-            }
-            return mcp_key(exec, request, who, self.auth);
-        };
-        exec.auth_state().oidc_resource = Some(resource.clone());
-        mcp_key(exec, request, who, self.auth).map_err(|r| with_metadata(&resource, r))
-    }
-}
-
-/// [`authenticate`] for `/mcp`, which also refuses a user of a tenant with MCP off (007 FR-036).
-fn mcp_key(
-    exec: &mut NodeExecutor,
-    request: &Request,
-    who: &Credential,
-    auth: bool,
-) -> Result<Option<teseladb_auth::apikey::ApiKey>, Response> {
-    let key = authenticate(exec, request, who, auth)?;
-    tenant_switch(exec, Surface::Mcp)?;
-    Ok(key)
-}
-
-/// A change stream opened on the node: where its cursor is and the events of its first batch.
-struct OpenStream {
-    db: String,
-    coll: String,
-    id: i64,
-    first: Vec<u8>,
-}
-
-/// Opens the change stream of `cmd` on `db`: the answer's status and fields, and the stream, or
-/// the problem of a stream that does not open.
-fn open_stream(
-    exec: &mut NodeExecutor,
-    db: String,
-    cmd: teseladb_bson::Document,
-) -> (Response, Option<OpenStream>) {
-    use teseladb_rest::changestream::{cursor_collection, events};
-    let reply = teseladb_rest::api::Executor::run(exec, &db, cmd);
-    match events(&reply) {
-        Ok((id, first)) => {
-            let headers = vec![
-                ("Content-Type".to_owned(), EVENT_STREAM.to_owned()),
-                ("Cache-Control".to_owned(), "no-store".to_owned()),
-            ];
-            let first = first.iter().flat_map(|e| e.encode()).collect();
-            let coll = cursor_collection(&reply);
-            let open = OpenStream { db, coll, id, first };
-            (Response { status: 200, headers, body: Vec::new() }, Some(open))
-        }
-        Err(r) => {
-            let answer = teseladb_rest::api::answer(
-                r,
-                &teseladb_rest::commands::Shape::Plain,
-                teseladb_rest::media::Format::Relaxed,
-                None,
-            );
-            (answer, None)
-        }
-    }
-}
-
-impl OpenStream {
-    /// The body of the stream: the first batch, then each `getMore`'s events, a heartbeat after
-    /// [`HEARTBEAT_MS`] without one, and an `error` event that ends it.
-    fn into_pieces(self, mut exec: NodeExecutor) -> crate::http_listener::Pieces {
-        use teseladb_rest::api::Executor;
-        use teseladb_rest::changestream::{error_event, events, get_more};
-        let OpenStream { db, coll, mut id, first } = self;
-        let mut pending = first;
-        let mut last = Instant::now();
-        let mut done = false;
-        Box::new(move |cancelled: &AtomicBool| {
-            if done {
-                return None;
-            }
-            // A client that left before the first batch went gets no batch: the loop kills the cursor first.
-            if !pending.is_empty() && !cancelled.load(Ordering::Relaxed) {
-                last = Instant::now();
-                return Some(std::mem::take(&mut pending));
-            }
-            loop {
-                if cancelled.load(Ordering::Relaxed) || id == 0 {
-                    if id != 0 {
-                        let ids =
-                            teseladb_bson::Value::Array(vec![teseladb_bson::Value::Int64(id)]);
-                        let kill = teseladb_bson::Document::new()
-                            .with("killCursors", coll.as_str())
-                            .with("cursors", ids);
-                        let _ = exec.run(&db, kill);
-                    }
-                    done = true;
-                    return None;
-                }
-                let reply = exec.run(&db, get_more(id, &coll));
-                match events(&reply) {
-                    Ok((next, batch)) => {
-                        id = next;
-                        if !batch.is_empty() {
-                            last = Instant::now();
-                            return Some(batch.iter().flat_map(|e| e.encode()).collect());
-                        }
-                    }
-                    Err(r) => {
-                        done = true;
-                        let (_, p) = teseladb_rest::api::problem_body(&r);
-                        return Some(error_event(&p).encode());
-                    }
-                }
-                if last.elapsed() >= Duration::from_millis(HEARTBEAT_MS) {
-                    last = Instant::now();
-                    return Some(HEARTBEAT.to_vec());
-                }
-            }
-        })
-    }
-}
-
-/// The value of field `name` of `request`, case-insensitively.
-fn header_of<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
-    teseladb_rest::api::header(request, name)
-}
-
-/// Why `/mcp` takes no OIDC token on a node that does not know its URI.
-const UNKNOWN_RESOURCE: &str = "this node does not know the URI clients reach /mcp by, so it \
-     takes no OIDC access token there: set mcpOptions.resourceUri with setClusterParameter";
-
-/// The answer of `/mcp` (`401`) or of its metadata (`404`) while the node does not know the
-/// resource's URI (FR-027): a problem that says how to set it.
-fn unknown_resource(status: u16) -> Response {
-    let mut r = Response::problem(status);
-    let mut problem = teseladb_json::Object::new();
-    problem.insert("type", "about:blank");
-    problem.insert("title", if status == 401 { "Unauthorized" } else { "Not Found" });
-    problem.insert("status", i64::from(status));
-    problem.insert("detail", UNKNOWN_RESOURCE);
-    r.body = teseladb_json::to_string(&teseladb_json::Value::Object(problem))
-        .unwrap_or_default()
-        .into_bytes();
-    if status == 401 {
-        let challenge = format!(
-            "{}, error_description=\"{UNKNOWN_RESOURCE}\"",
-            teseladb_auth::bearer::challenge(true, None)
-        );
-        r.headers.push(("WWW-Authenticate".to_owned(), challenge));
-    }
-    r
-}
-
-/// A `401` of `/mcp` with the URL of the metadata of `resource` in `WWW-Authenticate`
-/// (RFC 9728, 5.1). Every refusal of [`authenticate`] is a `401` with that field. A resource
-/// always has a scheme (`mcpOptions.resourceUri` takes only `http` and `https` URIs, and the
-/// node's own is `https://`), so its metadata always has a URL.
-fn with_metadata(resource: &str, mut r: Response) -> Response {
-    let url = teseladb_mcp::oauth_metadata::metadata_url(resource).unwrap_or_default();
-    for (k, v) in &mut r.headers {
-        if k.eq_ignore_ascii_case("WWW-Authenticate") {
-            let invalid = v.contains("invalid_token");
-            *v = teseladb_auth::bearer::challenge(invalid, Some(&url));
-        }
-    }
-    r
-}
-
-/// How often the stream of an MCP session reads `mcpOptions` again.
-const OPTIONS_POLL: Duration = Duration::from_secs(1);
-
-/// The tools a session may see under `mcpOptions` `m`.
-fn tool_view(m: &McpOptions) -> (bool, bool) {
-    (m.read_only, m.allow_destructive)
-}
-
-/// The notifications of the server's stream of an MCP session (`GET /mcp`, FR-023): a
-/// `notifications/tools/list_changed` each time `mcpOptions` changes the tools the session
-/// sees, and the heartbeat comment after [`HEARTBEAT_MS`] without one.
-fn options_stream(mut exec: NodeExecutor, first: McpOptions) -> crate::http_listener::Pieces {
-    let mut seen = tool_view(&first);
-    let mut last = Instant::now();
-    Box::new(move |cancelled: &AtomicBool| {
-        loop {
-            if cancelled.load(Ordering::Relaxed) {
-                return None;
-            }
-            teseladb_io::engine::wait::sleep(OPTIONS_POLL);
-            let stored = exec.cluster_parameters().ok().and_then(|p| p.get(MCP_OPTIONS).cloned());
-            let now = tool_view(&mcp_options(stored.as_deref()));
-            if now != seen {
-                seen = now;
-                last = Instant::now();
-                let e = teseladb_http::sse::Event::data(teseladb_mcp::server::TOOLS_LIST_CHANGED);
-                return Some(e.encode());
-            }
-            if last.elapsed() >= Duration::from_millis(HEARTBEAT_MS) {
-                last = Instant::now();
-                return Some(HEARTBEAT.to_vec());
-            }
-        }
-    })
-}
-
-/// The `route` of the audit event of a request no route takes.
-const UNROUTED: &str = "-";
-
-/// The JSON-RPC method of an MCP request (`batch` for a batch, `-` for a body that is not one)
-/// and, for `tools/call`, the tool's name: what the audit log records of it (019 FR-018).
-fn mcp_call(request: &Request) -> (String, Option<String>) {
-    if request.body.trim_ascii_start().first() == Some(&b'[') {
-        return ("batch".to_owned(), None);
-    }
-    let Ok(text) = std::str::from_utf8(&request.body) else { return (UNROUTED.to_owned(), None) };
-    let Ok(doc) = teseladb_bson::extjson::parse(text) else {
-        return (UNROUTED.to_owned(), None);
-    };
-    let text_of = |v: Option<&teseladb_bson::Value>| match v {
-        Some(teseladb_bson::Value::String(s)) => Some(s.clone()),
-        _ => None,
-    };
-    let method = text_of(doc.get("method")).unwrap_or_else(|| UNROUTED.to_owned());
-    let tool = match doc.get("params") {
-        Some(teseladb_bson::Value::Document(p)) if method == "tools/call" => text_of(p.get("name")),
-        _ => None,
-    };
-    (method, tool)
-}
-
-/// A seed for a backend's random numbers.
-/// How often the stream of a call with progress looks whether its client left.
-const PROGRESS_POLL: Duration = Duration::from_millis(200);
-
-/// `request` on `/mcp` with `exec`'s user and `options`; the notes of progress go to `stream`
-/// when one is open.
-fn run_mcp(
-    mcp: &teseladb_mcp::server::Server,
-    exec: &mut NodeExecutor,
-    request: &Request,
-    options: teseladb_mcp::server::Options,
-    stream: Option<&mut dyn FnMut(teseladb_json::Value)>,
-) -> Response {
-    let mut random = || {
-        let mut b = [0u8; 16];
-        // Mixed with a hash of the clock, so that ids stay unique without the system's
-        // generator too.
-        let _filled = teseladb_sys::fill_random(&mut b);
-        let seed = [random_seed().to_le_bytes(), random_seed().to_le_bytes()].concat();
-        for (x, y) in b.iter_mut().zip(seed) {
-            *x ^= y;
-        }
-        b
-    };
-    let mut call = teseladb_mcp::server::Call {
-        exec: &mut *exec,
-        options,
-        now_ms: crate::clock::wall_ms(),
-        random: &mut random,
-        progress: Vec::new(),
-        stream: match stream {
-            Some(s) => Some(s as &mut dyn FnMut(teseladb_json::Value)),
-            None => None,
-        },
-    };
-    mcp.http(request, &mut call)
-}
-
-/// Writes the `httpRequest` event of `request` on `/mcp` (FR-018).
-fn audit_mcp(exec: &mut NodeExecutor, request: &Request, status: u16, key_id: Option<&str>) {
-    let (route, tool) = mcp_call(request);
-    let p = http_request(Transport::Mcp, &request.method, &route, tool.as_deref(), status, key_id);
-    exec.audit(p, status);
-}
-
-/// Whether `request` is a `tools/call` with a `progressToken` from a client that accepts an
-/// event stream: its notes of progress go as they come (FR-026).
-fn wants_progress(request: &Request) -> bool {
-    let accepts = header_of(request, "Accept").is_some_and(|a| a.contains(EVENT_STREAM));
-    if request.method != "POST" || !accepts {
-        return false;
-    }
-    let Ok(v) = teseladb_json::parse(&request.body) else { return false };
-    let call = v.get("method").and_then(teseladb_json::Value::as_str) == Some("tools/call");
-    let token = v
-        .get("params")
-        .and_then(|p| p.get("_meta"))
-        .and_then(|m| m.get(teseladb_mcp::server::PROGRESS_TOKEN));
-    call && token.is_some()
-}
-
-fn random_seed() -> u64 {
-    std::hash::BuildHasher::hash_one(
-        &std::collections::hash_map::RandomState::new(),
-        Instant::now(),
-    )
-}
-
-/// The answer of a path without a route.
-fn not_found() -> Reply {
-    Reply::Whole(Response::problem(404))
-}
-
-impl NodeHttp {
-    /// The scheme the clients reach this node's HTTP port with.
-    fn scheme(&self) -> &'static str {
-        if self.auth { "https" } else { "http" }
-    }
-
-    /// The metadata of the protected resource `/mcp` (RFC 9728, FR-027), public.
-    fn oauth_metadata(&self) -> Response {
-        let Some(resource) = self.resource() else { return unknown_resource(404) };
-        let providers = self.oidc.as_ref().map(|o| o.providers.0.as_slice()).unwrap_or_default();
-        let issuers: Vec<String> = providers.iter().map(|p| p.issuer.clone()).collect();
-        let mut scopes: Vec<String> = providers.iter().flat_map(|p| p.scopes.clone()).collect();
-        scopes.sort();
-        scopes.dedup();
-        let body =
-            teseladb_mcp::oauth_metadata::document(&resource, &issuers, &scopes).into_bytes();
-        let headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
-        Response { status: 200, headers, body }
-    }
-
-    /// `GET /mcp` of a session (revisions with `initialize`): the server's stream with the
-    /// notifications of `listChanged` (FR-023). Any node serves it: what it says depends only on
-    /// the cluster's `mcpOptions`.
-    fn mcp_stream(&self, request: &Request, who: &Credential) -> Reply {
-        let backend =
-            ServerBackend::new(self.handle.clone(), random_seed()).with_oidc(self.oidc.clone());
-        let mut exec = self.executor(backend, &Arc::default());
-        if let Err(r) = self.mcp_login(&mut exec, request, who, self.resource()) {
-            return Reply::Whole(r);
-        }
-        let headers = vec![
-            ("Content-Type".to_owned(), EVENT_STREAM.to_owned()),
-            ("Cache-Control".to_owned(), "no-store".to_owned()),
-        ];
-        let first = self.parameters().1;
-        Reply::Stream { status: 200, headers, pieces: options_stream(exec, first) }
-    }
-
-    /// The REST answer to `request` of `who`: whole, or a change stream as Server-Sent Events
-    /// (FR-012). With `audit`, the request goes to the audit log (019 FR-018).
+    /// The answer of `/v1` to `request` of `who`. With `audit`, the request goes to the audit log (019 FR-018).
     fn rest(
         &self,
         request: &Request,
@@ -625,78 +267,30 @@ impl NodeHttp {
         audit: bool,
         given_up: &Arc<AtomicBool>,
     ) -> Reply {
-        // A backend opens its own rings to the cores (012 FR-005), which the cores take some time
-        // to pick up: the requests reuse them.
-        let mut exec = self.executor(self.backend(crate::sql::metrics::Port::Rest), given_up);
-        let mut key_id = None;
-        let login = authenticate(&mut exec, request, who, self.auth)
-            .and_then(|key| tenant_switch(&mut exec, Surface::Rest).map(|()| key));
-        let mut arrow = None;
-        let (answer, stream) = match login {
-            Ok(key) => {
-                if let Some(k) = key {
-                    key_id = Some(k.key_id.clone());
-                    touch_later(&mut exec, k);
+        let door = self.door();
+        let mut exec = match door.enter(request, who, None, given_up) {
+            Ok(exec) => exec,
+            Err(r) => {
+                if audit {
+                    audit_refused(&self.handle, who, of_rest(request, r.status), r.status);
                 }
-                if crate::sql::http::wants_columnar_stream(request) {
-                    // A statement answered as the Arrow stream (025 FR-074).
-                    let (head, rows) = crate::sql::http::open(&mut exec, request);
-                    arrow = rows;
-                    (head, None)
-                } else {
-                    match teseladb_rest::api::watch(request) {
-                        None => (teseladb_rest::api::handle(request, &mut exec), None),
-                        Some(Err(r)) => (r, None),
-                        Some(Ok((db, cmd))) => open_stream(&mut exec, db, cmd),
-                    }
-                }
+                return Reply::Whole(r);
             }
-            Err(r) => (r, None),
+        };
+        let answer = match handle(request, &mut exec) {
+            Answer::Whole(r) => Answer::Whole(door.leave(&exec, r)),
+            rows @ Answer::Rows(..) => rows,
         };
         if audit {
-            let path = request.target.split('?').next().unwrap_or_default();
-            let route = match teseladb_rest::routes::find(&request.method, path) {
-                Ok((r, _)) => format!("{BASE}{}", r.path),
-                Err(_) => UNROUTED.to_owned(),
-            };
-            let p = http_request(
-                Transport::Rest,
-                &request.method,
-                &route,
-                None,
-                answer.status,
-                key_id.as_deref(),
-            );
-            exec.audit(p, answer.status);
+            exec.audit(of_rest(request, answer.status()), answer.status());
         }
-        if let Some(rows) = arrow {
-            return Reply::Stream {
-                status: answer.status,
-                headers: answer.headers,
-                pieces: rows.into_pieces(exec),
-            };
-        }
-        let Some(stream) = stream else {
-            self.backends.lock().unwrap_or_else(PoisonError::into_inner).push(exec.into_backend());
-            return Reply::Whole(answer);
-        };
-        Reply::Stream {
-            status: answer.status,
-            headers: answer.headers,
-            pieces: stream.into_pieces(exec),
-        }
-    }
-
-    /// [`NodeHttp::rest`] for a request another node forwarded: a cursor's, never a stream.
-    fn rest_whole(
-        &self,
-        request: &Request,
-        who: &Credential,
-        given_up: &Arc<AtomicBool>,
-    ) -> Response {
-        match self.rest(request, who, false, given_up) {
-            Reply::Whole(r) => r,
-            Reply::Stream { .. } => Response::problem(500),
+        match answer {
+            Answer::Whole(r) => Reply::Whole(r),
+            Answer::Rows(head, rows) => Reply::Stream {
+                status: head.status,
+                headers: head.headers,
+                pieces: arrow_pieces(exec, *rows),
+            },
         }
     }
 
@@ -709,52 +303,242 @@ impl NodeHttp {
         };
         let service = self.clone();
         self.late.answer(&request, encode_response, move |request, given_up| {
-            if request.target.split('?').next() != Some(MCP) {
-                return encode_response(&service.rest_whole(request, &who, given_up));
+            if path_of(request) == MCP {
+                let resource = resource.or_else(|| service.resource());
+                return encode_response(&service.mcp(request, &who, false, resource, given_up));
             }
-            let resource = resource.or_else(|| service.resource());
-            encode_response(&service.mcp_for(request, &who, false, resource, given_up))
+            // Only the requests about a cursor go to another node, and their answers are whole.
+            match service.rest(request, &who, false, given_up) {
+                Reply::Whole(r) => encode_response(&r),
+                Reply::Stream { .. } => encode_response(&Response::problem(500)),
+            }
         })
     }
 }
 
+/// Why `/mcp` takes no token on a node that does not know its URI.
+const UNKNOWN_RESOURCE: &str = "this node does not know the URI clients reach /mcp by, so it \
+     takes no OIDC access token there: set mcpOptions.resourceUri with setClusterParameter";
+
+/// The answer of `/mcp` (`401`) or of its metadata (`404`) while the node does not know the
+/// resource's URI (FR-027): a problem that says how to set it.
+fn unknown_resource(status: u16) -> Response {
+    let mut r = Response::problem(status);
+    let mut problem = Object::new();
+    problem.insert("type", "about:blank");
+    problem.insert("title", if status == 401 { "Unauthorized" } else { "Not Found" });
+    problem.insert("status", i64::from(status));
+    problem.insert("detail", UNKNOWN_RESOURCE);
+    r.body = teseladb_json::to_string(&Value::Object(problem)).unwrap_or_default().into_bytes();
+    if status == 401 {
+        let challenge =
+            format!("{}, error_description=\"{UNKNOWN_RESOURCE}\"", bearer::challenge(true, None));
+        r.headers.push(("WWW-Authenticate".to_owned(), challenge));
+    }
+    r
+}
+
+/// A `401` of `/mcp` with the URL of the metadata of `resource` in `WWW-Authenticate`
+/// (RFC 9728, 5.1). A resource always has a scheme (`mcpOptions.resourceUri` takes only `http` and `https` URIs, and the
+/// node's own has one), so its metadata always has a URL.
+fn with_metadata(resource: &str, mut r: Response) -> Response {
+    let url = oauth_metadata::metadata_url(resource).unwrap_or_default();
+    for (k, v) in &mut r.headers {
+        if k.eq_ignore_ascii_case("WWW-Authenticate") {
+            let invalid = v.contains("invalid_token");
+            *v = bearer::challenge(invalid, Some(&url));
+        }
+    }
+    r
+}
+
+/// The server's stream of an MCP session (`GET /mcp`, 019 FR-023): the tools never change, so it only has the comment that
+/// keeps it open, after [`HEARTBEAT_AFTER`] without anything.
+fn quiet_stream() -> Pieces {
+    let mut last = Instant::now();
+    Box::new(move |cancelled: &AtomicBool| {
+        while !cancelled.load(Ordering::Relaxed) {
+            wait::sleep(STREAM_POLL);
+            if last.elapsed() >= HEARTBEAT_AFTER {
+                last = Instant::now();
+                return Some(HEARTBEAT.to_vec());
+            }
+        }
+        None
+    })
+}
+
+/// The rows of a statement in Arrow, each batch read when the one before went. One that fails ends the answer without its
+/// mark of the end, which a client reads as a stream cut short; the log says with which code, never with what values. The
+/// cursor of a client that left ends with its statement.
+fn arrow_pieces(mut exec: NodeExecutor, mut rows: ArrowRows) -> Pieces {
+    Box::new(move |cancelled: &AtomicBool| {
+        if cancelled.load(Ordering::Relaxed) {
+            rows.leave(&mut exec);
+            return None;
+        }
+        match rows.next(&mut exec) {
+            Ok(piece) => piece,
+            Err(e) => {
+                let what = "A statement of the HTTP port failed after its first rows";
+                defer_failure(Level::Warn, what, &e.code.name);
+                None
+            }
+        }
+    })
+}
+
+/// The JSON-RPC method of an MCP request (`batch` for a batch, `-` for a body that is not one)
+/// and, for `tools/call`, the tool's name: what the audit log records of it (019 FR-018).
+fn mcp_call(request: &Request) -> (String, Option<String>) {
+    let Ok(call) = teseladb_json::parse(&request.body) else { return (UNROUTED.to_owned(), None) };
+    if matches!(call, Value::Array(_)) {
+        return ("batch".to_owned(), None);
+    }
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
+    let method = text(call.get("method")).unwrap_or_else(|| UNROUTED.to_owned());
+    let named = call.get("params").filter(|_| method == "tools/call");
+    let tool = named.and_then(|params| text(params.get("name")));
+    (method, tool)
+}
+
+/// What the audit says of a request of `/mcp` (FR-018).
+fn of_mcp(request: &Request, status: u16) -> teseladb_bson::Document {
+    let (route, tool) = mcp_call(request);
+    http_request(Transport::Mcp, &request.method, &route, tool.as_deref(), status, None)
+}
+
+/// What the audit says of a request of `/v1` (019 FR-018).
+fn of_rest(request: &Request, status: u16) -> teseladb_bson::Document {
+    let route = match find(&request.method, path_of(request)) {
+        Ok((r, _)) => format!("{BASE}{}", r.path),
+        Err(_) => UNROUTED.to_owned(),
+    };
+    http_request(Transport::Rest, &request.method, &route, None, status, None)
+}
+
+/// `request` on `/mcp` as the role of `exec`, which stops when its client gives it up; the notes of progress go to `stream`
+/// when one is open.
+fn run_mcp(
+    mcp: &Server,
+    exec: &mut NodeExecutor,
+    request: &Request,
+    (options, given_up): (Options, &Arc<AtomicBool>),
+    stream: Option<&mut dyn FnMut(Value)>,
+) -> Response {
+    let mut random = crate::rel::random::<16>;
+    let mut call = Call {
+        exec: &mut *exec,
+        options,
+        now_ms: crate::clock::wall_ms(),
+        random: &mut random,
+        progress: Vec::new(),
+        stream: match stream {
+            Some(s) => Some(s as &mut dyn FnMut(Value)),
+            None => None,
+        },
+        given_up: given_up.clone(),
+    };
+    mcp.http(request, &mut call)
+}
+
+/// Whether `request` is a `tools/call` with a `progressToken` from a client that accepts an
+/// event stream: its notes of progress go as they come (FR-026).
+fn wants_progress(request: &Request) -> bool {
+    let accepts = header(request, "Accept").is_some_and(|a| a.contains(EVENT_STREAM));
+    if request.method != "POST" || !accepts {
+        return false;
+    }
+    let Ok(v) = teseladb_json::parse(&request.body) else { return false };
+    let call = v.get("method").and_then(Value::as_str) == Some("tools/call");
+    let token = v.get("params").and_then(|p| p.get("_meta")).and_then(|m| m.get(PROGRESS_TOKEN));
+    call && token.is_some()
+}
+
 impl HttpService for NodeHttp {
     fn serve(&self, request: &Request, caller: &Caller, given_up: &Arc<AtomicBool>) -> Reply {
-        let path = request.target.split('?').next().unwrap_or_default();
+        let path = path_of(request);
         if path == HEALTHZ && matches!(request.method.as_str(), "GET" | "HEAD") {
             let headers = vec![("Content-Type".to_owned(), "text/plain".to_owned())];
             return Reply::Whole(Response { status: 200, headers, body: b"ok\n".to_vec() });
         }
-        if teseladb_mcp::oauth_metadata::is_metadata_path(path) && request.method == "GET" {
+        if oauth_metadata::is_metadata_path(path) && request.method == "GET" {
             return Reply::Whole(self.oauth_metadata());
         }
+        let who = Credential::of(caller);
         if path == MCP {
-            if request.method == "GET" && header_of(request, SESSION_HEADER).is_some() {
-                return self.mcp_stream(request, &Credential::of(caller));
+            if request.method == "GET" && header(request, SESSION_HEADER).is_some() {
+                return self.mcp_stream(request, &who, given_up);
             }
             if wants_progress(request) {
-                return self.mcp_progress(request, &Credential::of(caller), given_up);
+                return self.mcp_progress(request, &who, given_up);
             }
-            return Reply::Whole(self.mcp(request, &Credential::of(caller), given_up));
+            return Reply::Whole(self.mcp(request, &who, true, self.resource(), given_up));
         }
         if path != BASE && !path.starts_with(&format!("{BASE}/")) {
-            return not_found();
+            return Reply::Whole(Response::problem(404));
         }
-        self.rest(request, &Credential::of(caller), true, given_up)
+        self.rest(request, &who, true, given_up)
     }
 
     fn route(&self, request: &Request) -> String {
-        let path = request.target.split('?').next().unwrap_or_default();
+        let path = path_of(request);
         if path == HEALTHZ || path == MCP {
             return path.to_owned();
         }
-        match teseladb_rest::routes::find(&request.method, path) {
+        match find(&request.method, path) {
             Ok((r, _)) => format!("{BASE}{}", r.path),
-            Err(_) => crate::http_listener::UNROUTED.to_owned(),
+            Err(_) => http_listener::UNROUTED.to_owned(),
         }
     }
 
     fn options(&self) -> HttpOptions {
         self.parameters().0
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    fn post(body: &str) -> Request {
+        Request::new("POST", MCP).body(body.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn the_audit_says_the_method_and_the_tool_of_a_call() {
+        let call = r#"{"method":"tools/call","params":{"name":"sql"}}"#;
+        assert_eq!(mcp_call(&post(call)), ("tools/call".to_owned(), Some("sql".to_owned())));
+        let list = r#"{"method":"tools/list","params":{"name":"x"}}"#;
+        assert_eq!(mcp_call(&post(list)), ("tools/list".to_owned(), None));
+        assert_eq!(mcp_call(&post(&format!("[{call}]"))), ("batch".to_owned(), None));
+        assert_eq!(mcp_call(&post("no json")), (UNROUTED.to_owned(), None));
+        assert_eq!(mcp_call(&post("{}")), (UNROUTED.to_owned(), None));
+    }
+
+    #[test]
+    fn only_a_call_with_a_token_that_takes_events_has_progress() {
+        let call = r#"{"method":"tools/call","params":{"_meta":{"progressToken":1},"name":"sql"}}"#;
+        assert!(wants_progress(&post(call).header("Accept", EVENT_STREAM)));
+        assert!(!wants_progress(&post(call)));
+        let without = r#"{"method":"tools/call","params":{"name":"sql"}}"#;
+        assert!(!wants_progress(&post(without).header("Accept", EVENT_STREAM)));
+    }
+
+    #[test]
+    fn a_node_that_does_not_know_its_resource_says_how_to_set_it() {
+        let r = unknown_resource(401);
+        assert!(String::from_utf8_lossy(&r.body).contains("mcpOptions.resourceUri"));
+        assert!(r.headers.iter().any(|(k, _)| k == "WWW-Authenticate"));
+        assert!(unknown_resource(404).headers.iter().all(|(k, _)| k != "WWW-Authenticate"));
+    }
+
+    #[test]
+    fn a_refusal_of_mcp_names_its_metadata() {
+        let refused = crate::rest_executor::unauthenticated(true);
+        let r = with_metadata("https://db.example.com/mcp", refused);
+        let (_, v) = r.headers.iter().find(|(k, _)| k == "WWW-Authenticate").unwrap();
+        assert!(v.contains("invalid_token") && v.contains("https://db.example.com/"), "{v}");
     }
 }

@@ -14,6 +14,7 @@ use teseladb_rel_core::{HashMap, Session, Severity, SqlError, SqlResult, TupleDe
 use teseladb_rel_nodes::pipeline::{Execution, Params};
 use teseladb_rel_nodes::{CURSOR_OPT_HOLD, CURSOR_OPT_NO_SCROLL, PlannedStmt};
 
+pub(crate) use cursor::undefined;
 pub use cursor::{close, current_row, fetch, open};
 pub use kept::{portals, reserve};
 pub use run::{ALL, Completion, run, run_fetch, set_formats, start};
@@ -124,6 +125,11 @@ impl Portal {
     /// 0 text, 1 binary, for each column.
     pub fn formats(&self) -> Rc<[i16]> {
         self.formats.borrow().clone()
+    }
+
+    /// Whether it has given nothing yet.
+    pub(crate) fn is_at_start(&self) -> bool {
+        self.at_start.get()
     }
 
     /// What it is doing.

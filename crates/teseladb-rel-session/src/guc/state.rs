@@ -8,6 +8,8 @@ use teseladb_rel_core::security::SecurityContext;
 use teseladb_rel_core::{HashMap, Oid, Session, Severity, SqlError, SqlResult, states};
 
 use super::generated::VARIABLES;
+use super::lent::Lent;
+use super::own;
 use super::table::{Context, Kind, Source, Variable, flag};
 use super::{check, effect, value};
 
@@ -101,7 +103,8 @@ pub(super) fn known(name: &str) -> Option<&'static Variable> {
     let old = OLD_NAMES.iter().find(|(old, _)| *old == name).map(|(_, new)| *new);
     let name = old.unwrap_or(name);
     let key = |v: &Variable| v.name.bytes().map(|b| b.to_ascii_lowercase()).cmp(name.bytes());
-    VARIABLES.binary_search_by(key).ok().map(|i| &VARIABLES[i])
+    let listed = VARIABLES.binary_search_by(key).ok().map(|i| &VARIABLES[i]);
+    listed.or_else(|| own::VARIABLES.iter().find(|v| v.name == name))
 }
 
 /// A variable with a name, if the session has it.
@@ -137,8 +140,9 @@ pub(super) fn check_custom_name(s: &mut Session, name: &str) -> SqlResult<()> {
             "Custom parameter names must be two or more simple identifiers separated by dots.";
         return Err(SqlError::new(states::INVALID_NAME, message).detail(detail));
     }
-    let reserved = &s.slot::<State>().reserved;
-    if let Some(prefix) = reserved.iter().find(|prefix| starts_with(name, prefix)) {
+    let reserved = s.slot::<State>().reserved.iter().map(String::as_str);
+    let reserved = reserved.chain(own::PREFIXES).find(|prefix| starts_with(name, prefix));
+    if let Some(prefix) = reserved {
         let message = format!("invalid configuration parameter name \"{name}\"");
         let detail = format!("\"{prefix}\" is a reserved prefix.");
         return Err(SqlError::new(states::INVALID_NAME, message).detail(detail));
@@ -604,14 +608,38 @@ pub(super) fn reserve(s: &mut Session, prefix: &str) -> Vec<String> {
     gone
 }
 
+/// The variables that are not as they are at first, for a session that works for this one: `SerializeGUCState`. Those of
+/// the whole server are the same there.
+pub(crate) fn lend(s: &mut Session) -> Vec<Lent> {
+    let state = s.slot::<State>();
+    let is_lent = |name: &str, held: &Held| {
+        let of = known(name).or_else(|| state.custom.get(name)).map(|v| v.context);
+        held.source != Source::Default
+            && of.is_some_and(|of| !matches!(of, Context::Internal | Context::Postmaster))
+    };
+    let lent = state.entries.iter().filter(|(name, entry)| is_lent(name, &entry.now));
+    let mut all: Vec<Lent> = lent.map(|(name, entry)| Lent::new(name, &entry.now)).collect();
+    all.sort_by(|a, b| a.name.cmp(&b.name));
+    all
+}
+
+/// Gives a session the variables of the one it works for: `RestoreGUCState`.
+pub(crate) fn borrow(s: &mut Session, all: Vec<Lent>) -> SqlResult<()> {
+    for lent in all {
+        let v = find_or_make(s, &lent.name)?;
+        let (key, held): (Rc<str>, Held) = (Rc::from(&*lent.name), lent.held());
+        assign(s, &v, &key, held.clone())?;
+        entry(s, &v, &key).reset = held;
+    }
+    Ok(())
+}
+
 /// The variables that `SHOW ALL` and the view have, in their order.
 pub(super) fn shown_in_lists(s: &mut Session) -> Vec<Variable> {
     let custom = &s.slot::<State>().custom;
-    let all = VARIABLES.iter().chain(custom.values()).filter(|v| !v.has(flag::NO_SHOW_ALL));
-    let mut all: Vec<Variable> = all.cloned().collect();
-    if !custom.is_empty() {
-        all.sort_by_cached_key(|v| v.name.to_ascii_lowercase());
-    }
+    let all = VARIABLES.iter().chain(&own::VARIABLES).chain(custom.values());
+    let mut all: Vec<Variable> = all.filter(|v| !v.has(flag::NO_SHOW_ALL)).cloned().collect();
+    all.sort_by_cached_key(|v| v.name.to_ascii_lowercase());
     all
 }
 

@@ -47,7 +47,7 @@ use crate::comment::set_comment;
 use crate::links::Links;
 use crate::reloptions;
 use crate::restricted::{as_owner, with_safe_path};
-use crate::rows::{class, column, save};
+use crate::rows::{class, column, save_in_place};
 use crate::table::owns_relation;
 use crate::tablespace;
 use columns::{Reading, Shape, is_mutable, read_columns};
@@ -409,13 +409,10 @@ fn check_class_options(
     Ok(())
 }
 
-/// Says in the row of a table that it has some index.
+/// Says in the row of a table that it has some index. It is no harm if it ends without any, and others can make theirs
+/// meanwhile.
 fn note_index(s: &mut Session, table: Oid) -> SqlResult<()> {
-    let mut form = class(s, table)?;
-    if !form.relhasindex {
-        form.relhasindex = true;
-        save(s, &form)?;
-    }
+    save_in_place(s, table, &|form| PgClass { relhasindex: true, ..form.clone() })?;
     increment(s)
 }
 
@@ -440,20 +437,19 @@ pub fn note_built(
     for (oid, has_index, count) in of {
         let relation = s.relation(oid)?;
         let place = s.store().placement(s, &relation)?;
-        let mut form = class(s, oid)?;
-        let before = (form.relhasindex, form.relpages, form.reltuples);
-        form.relhasindex = has_index;
         let known = (place.rows > 0.0).then_some(place.rows);
         let rows = count.map(|n| n as f64).or(known);
-        // An empty table that nobody has counted stays so: `CREATE TABLE` makes its indexes too.
-        let rows = rows.filter(|rows| *rows > 0.0 || form.reltuples >= 0.0);
-        if let Some(rows) = rows.filter(|_| lets_count(s, &form)) {
-            form.relpages = i32::try_from(place.bytes.div_ceil(PAGE)).unwrap_or(i32::MAX);
-            form.reltuples = rows as f32;
-        }
-        if before != (form.relhasindex, form.relpages, form.reltuples) {
-            save(s, &form)?;
-        }
+        let form = class(s, oid)?;
+        let rows = rows.filter(|_| lets_count(s, &form));
+        let relpages = i32::try_from(place.bytes.div_ceil(PAGE)).unwrap_or(i32::MAX);
+        save_in_place(s, oid, &|form| {
+            let form = PgClass { relhasindex: has_index, ..form.clone() };
+            // An empty table that nobody has counted stays so: `CREATE TABLE` makes its indexes too.
+            match rows.filter(|rows| *rows > 0.0 || form.reltuples >= 0.0) {
+                Some(rows) => PgClass { relpages, reltuples: rows as f32, ..form },
+                None => form,
+            }
+        })?;
     }
     increment(s)
 }

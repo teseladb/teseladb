@@ -8,6 +8,7 @@ use teseladb_rel_core::{CacheId, Oid, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::CompareType;
 
 use super::{column, find, func_strict, func_volatile, need};
+use crate::access_method::builtin_method;
 use crate::forms::{Form, PgAmop, PgOpclass, PgOperator, PgOpfamily};
 use crate::{known, typcache};
 
@@ -40,7 +41,7 @@ fn comparison(strategy: i16) -> Option<CompareType> {
     })
 }
 
-/// The comparison a strategy of an access method is, if it is one.
+/// The comparison a strategy of a method of the initial catalogs is, if it is one.
 pub fn index_am_translate_strategy(strategy: i16, method: Oid) -> CompareType {
     let found = match method {
         pg_am::BTREE_AM_OID => comparison(strategy),
@@ -57,7 +58,7 @@ pub fn index_am_translate_compare_type(
     method: Oid,
     family: Oid,
 ) -> SqlResult<i16> {
-    match method {
+    match builtin_method(s, method)?.unwrap_or(method) {
         pg_am::BTREE_AM_OID => Ok((1..=5).find(|n| comparison(*n) == Some(compare)).unwrap_or(0)),
         pg_am::HASH_AM_OID if compare == CompareType::CompareEq => Ok(HASH_EQUAL),
         pg_am::GIST_AM_OID => {
@@ -77,6 +78,17 @@ pub fn index_am_translate_compare_type(
 fn uses(s: &mut Session, operator: Oid) -> SqlResult<Vec<PgAmop>> {
     let rows = s.catalog().list(s, CacheId::Amopopid, &[operator.into()])?;
     rows.iter().map(|r| PgAmop::of(r)).collect()
+}
+
+/// The same, each with the method of the initial catalogs that its own works as.
+fn uses_as(s: &mut Session, operator: Oid) -> SqlResult<Vec<(PgAmop, Oid)>> {
+    let found = uses(s, operator)?.into_iter();
+    found
+        .map(|m| {
+            let method = builtin_method(s, m.amopmethod)?.unwrap_or(m.amopmethod);
+            Ok((m, method))
+        })
+        .collect()
 }
 
 fn member(s: &mut Session, op: Oid, family: Oid, ordering: bool) -> SqlResult<Option<PgAmop>> {
@@ -146,9 +158,9 @@ pub fn get_ordering_op_properties(
     s: &mut Session,
     operator: Oid,
 ) -> SqlResult<Option<(Oid, Oid, CompareType)>> {
-    let found = uses(s, operator)?.into_iter().find_map(|m| {
-        let compare = index_am_translate_strategy(m.amopstrategy, m.amopmethod);
-        let orders = can_order(m.amopmethod)
+    let found = uses_as(s, operator)?.into_iter().find_map(|(m, method)| {
+        let compare = index_am_translate_strategy(m.amopstrategy, method);
+        let orders = can_order(method)
             && matches!(compare, CompareType::CompareLt | CompareType::CompareGt)
             // An operator between two types does not say how to order either of them.
             && m.amoplefttype == m.amoprighttype;
@@ -186,12 +198,12 @@ pub fn get_ordering_op_for_equality_op(
 
 /// Where an operator is the equality of an ordered family.
 fn ordered_equalities(s: &mut Session, operator: Oid) -> SqlResult<Vec<PgAmop>> {
-    let mut found = uses(s, operator)?;
-    found.retain(|m| {
-        can_order(m.amopmethod)
-            && index_am_translate_strategy(m.amopstrategy, m.amopmethod) == CompareType::CompareEq
+    let mut found = uses_as(s, operator)?;
+    found.retain(|(m, method)| {
+        can_order(*method)
+            && index_am_translate_strategy(m.amopstrategy, *method) == CompareType::CompareEq
     });
-    Ok(found)
+    Ok(found.into_iter().map(|(m, _)| m).collect())
 }
 
 /// The ordered families an operator is the equality of.
@@ -286,8 +298,8 @@ pub fn get_op_index_interpretation(
         right: m.amoprighttype,
     };
     let mut found = Vec::new();
-    for m in uses(s, operator)?.into_iter().filter(|m| can_order(m.amopmethod)) {
-        let compare = index_am_translate_strategy(m.amopstrategy, m.amopmethod);
+    for (m, method) in uses_as(s, operator)?.into_iter().filter(|(_, method)| can_order(*method)) {
+        let compare = index_am_translate_strategy(m.amopstrategy, method);
         if compare != CompareType::CompareInvalid {
             found.push(read(m, compare));
         }
@@ -307,8 +319,8 @@ fn compatible(s: &mut Session, a: Oid, b: Oid, agrees: fn(Oid) -> bool) -> SqlRe
     if a == b {
         return Ok(true);
     }
-    for m in uses(s, a)? {
-        if op_in_opfamily(s, b, m.amopfamily)? && agrees(m.amopmethod) {
+    for (m, method) in uses_as(s, a)? {
+        if op_in_opfamily(s, b, m.amopfamily)? && agrees(method) {
             return Ok(true);
         }
     }

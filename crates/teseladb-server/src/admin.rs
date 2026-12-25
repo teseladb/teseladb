@@ -13,25 +13,23 @@ use teseladb_io::engine::answer as mpsc;
 use teseladb_auth::users::{EXTERNAL_DB, UserName};
 use teseladb_bson::{Document, Value};
 use teseladb_io::engine::{CoreInput, CoreSender, CoreSenders};
-use teseladb_meta::catalog::{Catalog, Namespace};
 use teseladb_meta::command::Group0Command;
 use teseladb_meta::drain::DrainError;
 use teseladb_rest::media::{self, Format};
 use teseladb_tls::{CertifiedKey, ClientConfig, Trust};
 use teseladb_types::{GroupId, NodeId};
-use teseladb_wire::commands::parameters::{GET_CLUSTER_PARAMETER, SET_CLUSTER_PARAMETER};
-use teseladb_wire::commands::{Ctx, Shared, run as run_command};
 use teseladb_x509::{Certificate, PrivateKey};
 
 use crate::admin_http::{self, Caller, HttpRequest, HttpResponse, JSON, Method, PROMETHEUS};
 use crate::admin_roles::Needs;
-use crate::backend::{NodeHandle, ServerBackend};
 use crate::backup::Task;
-use crate::catalog_ops::{CatalogAnswer, CatalogReq};
 use crate::cli::{TLS_CA_FILE, TLS_CERTIFICATE_KEY_FILE};
+use crate::cluster_parameters;
 use crate::data::{DataReply, DataReq};
 use crate::enroll::Enroller;
 use crate::logic::NodeMsg;
+use crate::node_client::NodeClient;
+use crate::node_handle::NodeHandle;
 
 /// `GET`: 200 if the node serves, 503 if not; no body.
 pub const HEALTHZ: &str = "/healthz";
@@ -43,7 +41,7 @@ pub const HEAP: &str = "/debug/heap";
 pub const MEMORY: &str = "/debug/memory";
 /// `GET`: the nodes of the cluster.
 pub const NODES: &str = "/admin/nodes";
-/// `GET`: the ranges (`?collection=db.c` for those of a collection).
+/// `GET`: the ranges (`?table=db.schema.table` for those of a table).
 pub const RANGES: &str = "/admin/ranges";
 /// `POST /admin/ranges/<id>/split`, `/merge` and `/relocate?core=<n>`.
 pub const RANGE: &str = "/admin/ranges/";
@@ -120,16 +118,14 @@ pub trait AdminBackend: Send + Sync {
     fn memory_report(&self) -> String {
         String::new()
     }
-    /// `{nodes: [{_id, voter, learner, state}], group0Leader, self, featureCompatibilityVersion: {current, available}}`,
-    /// `state` being `active`, `draining` or `removed`, `self` the node that answers (whoever runs the node ties its
-    /// address to its number with it, to drain it, 021 FR-040) and `available` the feature compatibility version every
-    /// node runs, where a change of version node by node ends (021 FR-041).
+    /// `{nodes: [{_id, voter, learner, state}], group0Leader, self}`, `state` being `active`, `draining` or `removed`, and
+    /// `self` the node that answers (whoever runs the node ties its address to its number with it, to drain it, 021
+    /// FR-040).
     fn nodes(&self) -> Answer;
-    /// `{ranges: [{_id, start, end, core, voters, leaderHint}]}`, of collection `ns` if given.
-    fn ranges(&self, ns: Option<&str>) -> Answer;
-    /// Asks Group 0 to split `range` at the key of document `at` (`{ns, _id}`), or where a split by
-    /// size would cut it.
-    fn split(&self, range: GroupId, at: Option<Document>) -> Answer;
+    /// `{ranges: [{_id, start, end, core, voters, leaderHint}]}`.
+    fn ranges(&self) -> Answer;
+    /// Asks Group 0 to split `range` where a split by size would cut it.
+    fn split(&self, range: GroupId) -> Answer;
     /// Asks Group 0 to merge `range` with its right neighbour.
     fn merge(&self, range: GroupId) -> Answer;
     /// Asks Group 0 to move `range` to core `core` of every node (007 FR-011).
@@ -150,28 +146,19 @@ pub trait AdminBackend: Send + Sync {
     /// A step of a backup or a restore (039 FR-006). The log names `caller`, the port's user (`None`: a node of the
     /// cluster or without TLS).
     fn backup(&self, op: crate::backup::Op, caller: Option<&UserName>) -> Answer;
-    /// `{tenants: [{_id, name}]}` (007 FR-025).
-    fn tenants(&self) -> Answer;
-    /// Creates tenant `name`: `{_id}`.
-    fn create_tenant(&self, name: &str) -> Answer;
-    /// Drops tenant `name`, which has no database and no user left.
-    fn drop_tenant(&self, name: &str) -> Answer;
-    /// Reads or changes the limits, the access list or the suspension of tenant `name` (007
-    /// FR-030, FR-034, FR-035).
-    fn tenant_state(&self, name: &str, op: crate::admin_tenant_state::StateOp) -> Answer;
-    /// Runs a command of the API keys (`createApiKey`, `listApiKeys`, `revokeApiKey`, 019
-    /// FR-016) with the port's authority, audited with `caller`, the port's user (`None`: a node
-    /// of the cluster or without TLS).
-    fn api_keys(&self, cmd: &Document, caller: Option<&UserName>) -> Answer;
-    /// Runs a command of the catalog of embedding models (`loadEmbeddingModel`, `listEmbeddingModels`,
-    /// `dropEmbeddingModel`, 026 FR-014, FR-101) with the port's authority, audited with `caller`.
-    fn embedding_models(&self, cmd: &Document, caller: Option<&UserName>) -> Answer;
-    /// Runs `setEmbeddingProvider` or `getEmbeddingProvider` (026 FR-062, FR-101) on the providers of tenant `tenant`
-    /// (`None`: the default one) with the port's authority, audited with `caller`.
+    /// The ranges and the zone of a table (039, D-265). The log names `caller`, the port's user (`None`: a node of the
+    /// cluster or without TLS).
+    fn tables(&self, op: crate::admin_zones::TableOp, caller: Option<&UserName>) -> Answer;
+    /// Reads or changes the catalog of the embedding models (026 FR-014, FR-101) for `caller`, whom the audit names.
+    fn embedding_models(
+        &self,
+        request: crate::admin_models::ModelRequest<'_>,
+        caller: Option<&UserName>,
+    ) -> Answer;
+    /// Reads or changes the embedding providers (026 FR-062, FR-101) for `caller`, whom the audit names.
     fn embedding_providers(
         &self,
-        cmd: &Document,
-        tenant: Option<&str>,
+        request: crate::admin_providers::ProviderRequest<'_>,
         caller: Option<&UserName>,
     ) -> Answer;
 }
@@ -226,6 +213,9 @@ pub fn route_as(
     let path = req.path.as_str();
     let get = req.method == Method::Get;
     let wrong_method = || HttpResponse::text(405, "");
+    if let Some(answer) = crate::admin_zones::route(req, |op| b.tables(op, caller)) {
+        return answer;
+    }
     match path {
         HEALTHZ if get => HttpResponse::text(if b.healthy() { 200 } else { 503 }, ""),
         METRICS if get => {
@@ -238,7 +228,7 @@ pub fn route_as(
         },
         MEMORY if get => HttpResponse::text(200, &b.memory_report()),
         NODES if get => json(b.nodes()),
-        RANGES if get => json(b.ranges(req.param("collection"))),
+        RANGES if get => json(b.ranges()),
         TOKENS if !get => match req.param("ttl").map(str::parse::<u64>) {
             None => json(b.create_token(DEFAULT_TTL)),
             Some(Ok(secs)) => json(b.create_token(Duration::from_secs(secs))),
@@ -248,12 +238,6 @@ pub fn route_as(
         HEALTHZ | METRICS | HEAP | MEMORY | NODES | RANGES | TOKENS | CERT_ROTATE => wrong_method(),
         _ => {
             if let Some(answer) = crate::backup::route(req, |op| b.backup(op, caller)) {
-                return answer;
-            }
-            if let Some(answer) = crate::admin_tenants::route(path, req, b) {
-                return answer;
-            }
-            if let Some(answer) = crate::admin_apikeys::route(path, req, b, caller) {
                 return answer;
             }
             if let Some(answer) = crate::admin_models::route(path, req, b, caller) {
@@ -303,7 +287,7 @@ fn range_route(rest: &str, req: &HttpRequest, b: &dyn AdminBackend) -> HttpRespo
             _ => json(Err(AdminError::bad("core: the number of a core"))),
         };
     }
-    json(body_doc(req).and_then(|at| b.split(range, at)))
+    json(b.split(range))
 }
 
 /// The state of node `node` as the port names it: `active`, `draining` or `removed` (007 FR-015).
@@ -425,18 +409,11 @@ fn machine_metrics(
         let _ = writeln!(out, "# TYPE {name} gauge\n{name} {}", m.resident);
     }
     // The node's memory by component (012 FR-016), next to each core's memtables and caches.
-    let mut parts = vec![
-        (
-            "teseladb_memory_frozen_memtables_bytes",
-            "Bytes of the frozen memtables alive in the process, those only a reader's view holds included.",
-            teseladb_lsm::frozen_alive_bytes(),
-        ),
-        (
-            "teseladb_memory_aggregations_bytes",
-            "Bytes of the documents the running aggregations read into memory.",
-            teseladb_wire::commands::agg_memory::held(),
-        ),
-    ];
+    let mut parts = vec![(
+        "teseladb_memory_frozen_memtables_bytes",
+        "Bytes of the frozen memtables alive in the process, those only a reader's view holds included.",
+        teseladb_lsm::frozen_alive_bytes(),
+    )];
     if let Some(e) = engine {
         let help = "Bytes the engine's allocator holds for the shards.";
         parts.push(("teseladb_memory_allocated_bytes", help, e.allocated_bytes()));
@@ -444,59 +421,12 @@ fn machine_metrics(
     for (name, help, n) in parts {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {n}");
     }
-    teseladb_wire::commands::durations::render(out);
     if let Some(e) = engine {
         out.push_str(&e.metrics());
     }
 }
 
 impl NodeAdmin {
-    /// `{current, available}`: the feature compatibility version the cluster runs and the latest every node that is not
-    /// removed runs, the one `setFeatureCompatibilityVersion` can go to (007 FR-027).
-    fn fcv(&self) -> Result<Document, AdminError> {
-        let Some(CatalogAnswer::Settings(all)) =
-            self.ask(0, |tx| NodeMsg::Catalog(CatalogReq::Settings, tx))
-        else {
-            return Err(AdminError::unavailable("Group 0 did not answer"));
-        };
-        let current =
-            teseladb_wire::commands::fcv::version_of(&crate::backend::parameters_of(&all));
-        let available = self
-            .handle
-            .routes
-            .fcv_limit()
-            .unwrap_or_else(|| teseladb_wire::commands::fcv::VERSIONS[0].to_owned());
-        Ok(Document::new().with("current", current).with("available", available))
-    }
-
-    /// The series of each embedding index this node serves (026 FR-045): what its search indexes embedded, named by
-    /// the collections of the routing's catalog and the tenants' names, with the levels of the catalog of embedding
-    /// models that core 0 keeps (none when it does not answer).
-    fn embed_index_series(&self) -> Vec<teseladb_range::metrics::EmbedIndexSeries> {
-        let states = teseladb_wire::commands::search_ops::embed_index_states(&self.handle.sessions);
-        if states.is_empty() {
-            return Vec::new();
-        }
-        let Some(catalog) = self.handle.routes.catalog() else { return Vec::new() };
-        let collections: BTreeMap<u32, Namespace> =
-            catalog.collections.iter().map(|(ns, c)| (c.id, ns.clone())).collect();
-        let tenant = teseladb_meta::tenants::DEFAULT_TENANT;
-        let levels: Option<BTreeMap<String, teseladb_types::ModelLevel>> =
-            match self.ask(0, |tx| NodeMsg::Catalog(CatalogReq::EmbedCatalog(tenant), tx)) {
-                Some(CatalogAnswer::EmbedCatalog(c)) => {
-                    Some(c.models.iter().map(|m| (m.name.clone(), m.level)).collect())
-                }
-                _ => None,
-            };
-        let routes = &self.handle.routes;
-        crate::embed_metrics::series_of(
-            &states,
-            &collections,
-            |t| routes.tenant_name(t),
-            levels.as_ref(),
-        )
-    }
-
     /// Sends `msg` to core `core` and waits for its answer, as long as [`CORE_WAIT`].
     pub fn ask<T: Send + 'static>(
         &self,
@@ -514,25 +444,6 @@ impl NodeAdmin {
         senders
             .map(CoreSenders::sender)
             .ok_or_else(|| AdminError::unavailable("the node has no cores"))
-    }
-
-    pub(crate) fn catalog(&self) -> Result<Arc<Catalog>, AdminError> {
-        match self.ask(0, |tx| NodeMsg::Catalog(CatalogReq::Read, tx)) {
-            Some(CatalogAnswer::Catalog(c)) => Ok(c),
-            _ => Err(AdminError::unavailable("the catalog did not answer")),
-        }
-    }
-
-    /// The identifier of collection `ns` (`db.c`).
-    fn collection(&self, ns: &str) -> Result<teseladb_meta::catalog::CollectionEntry, AdminError> {
-        let (db, coll) =
-            ns.split_once('.').ok_or_else(|| AdminError::bad(format!("not a namespace: {ns}")))?;
-        let name = Namespace { db: db.to_owned(), coll: coll.to_owned() };
-        let catalog = self.catalog()?;
-        catalog
-            .get(&name)
-            .cloned()
-            .ok_or_else(|| AdminError::not_found(format!("no collection {ns}")))
     }
 
     /// This node's replica of range `g`, asked of the core that holds it.
@@ -574,78 +485,21 @@ impl NodeAdmin {
         crate::node::group0_change(&self.core0()?, cmd).map_err(AdminError::unavailable)
     }
 
-    /// Runs a command of the wire protocol on database `admin`, as a client of this node would.
-    pub(crate) fn command(&self, cmd: &Document) -> Answer {
-        self.command_as(cmd, None)
-    }
-
-    /// Runs `cmd` on `admin` with the port's authority for `caller` (the user of the client
-    /// certificate; `None`: a node of the cluster or a node without TLS), and writes the audit
-    /// events it raises with that caller (025 lane R47): a `setClusterParameter` through
-    /// `/admin/config` goes to the log with its values before and after, as through a driver.
-    pub(crate) fn command_as(&self, cmd: &Document, caller: Option<&UserName>) -> Answer {
-        let mut backend =
-            ServerBackend::new(self.handle.clone(), self.handle.node.0).capturing_audit();
-        let shared: &Shared = &self.handle.sessions;
-        let mut ctx = Ctx { backend: &mut backend, shared, db: "admin", cmd };
-        let ran = run_command(&mut ctx);
-        let result = match &ran {
-            Some(Ok(_)) => 0,
-            Some(Err(e)) => e.code.code,
-            None => 0,
-        };
-        let events = backend.take_audit();
-        let client = teseladb_wire::commands::audit::admin_client(caller);
-        let now = crate::clock::wall_ms();
-        teseladb_wire::commands::audit::record_for(shared, &client, now, events, result);
-        match ran {
-            Some(Ok(d)) => Ok(d),
-            Some(Err(e))
-                if e.code.code == teseladb_wire::error::KEY_NOT_FOUND.code
-                    || e.code.code == teseladb_wire::error::USER_NOT_FOUND.code =>
-            {
-                Err(AdminError::not_found(e.errmsg))
-            }
-            Some(Err(e)) => Err(AdminError::bad(e.errmsg)),
-            None => Err(AdminError::bad("not a command of the node")),
-        }
-    }
-
-    /// A command of the embedding providers on tenant `tenant` (`None`: the default one), as [`Self::command_as`]
-    /// runs the others: `teseladb admin … --tenant` names it as a client of the default tenant does with `$tenant`.
-    pub(crate) fn provider_command(
+    /// Does `run` with a client of the node, and writes the events of the audit it leaves with `caller`, the port's user.
+    pub(crate) fn audited(
         &self,
-        cmd: &Document,
-        tenant: Option<&str>,
         caller: Option<&UserName>,
+        run: impl FnOnce(&mut NodeClient) -> Result<Document, crate::error::CommandError>,
     ) -> Answer {
-        use teseladb_wire::commands::Backend as _;
-        let mut backend =
-            ServerBackend::new(self.handle.clone(), self.handle.node.0).capturing_audit();
-        let id = match tenant {
-            None => teseladb_meta::tenants::DEFAULT_TENANT,
-            Some(name) => match backend.tenant_named(name) {
-                Ok(Some(id)) => id,
-                Ok(None) => return Err(AdminError::not_found(format!("no tenant named '{name}'"))),
-                Err(e) => return Err(AdminError::unavailable(e.errmsg)),
-            },
-        };
-        let shared: &Shared = &self.handle.sessions;
-        let mut ctx = Ctx { backend: &mut backend, shared, db: "admin", cmd };
-        let ran = teseladb_wire::commands::embedding_providers::run_in(&mut ctx, id);
-        let result = match &ran {
-            Some(Err(e)) => e.code.code,
-            _ => 0,
-        };
-        let events = backend.take_audit();
-        let client = teseladb_wire::commands::audit::admin_client(caller);
-        let now = crate::clock::wall_ms();
-        teseladb_wire::commands::audit::record_for(shared, &client, now, events, result);
-        match ran {
-            Some(Ok(d)) => Ok(d),
-            Some(Err(e)) => Err(AdminError::bad(e.errmsg)),
-            None => Err(AdminError::bad("not a command of the embedding providers")),
+        let mut client = NodeClient::new(self.handle.clone(), self.handle.node.0);
+        let ran = run(&mut client);
+        let result = ran.as_ref().err().map_or(0, |e| e.code.code);
+        let who = crate::audit_log::on_account_of(caller);
+        let (now, events) = (crate::clock::wall_ms(), client.take_audited());
+        if let Some(log) = &self.handle.audit {
+            log.record(&who, now, &events, result);
         }
+        ran.map_err(|e| AdminError::bad(e.errmsg))
     }
 }
 
@@ -882,38 +736,27 @@ fn lsm_metrics(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
             reason.label()
         );
     }
-    let _ = writeln!(
-        out,
-        "# HELP teseladb_core_reads_total Reads the cores took, by kind: parts of scans, parts folded by an aggregation or filtered, batches of point reads, point reads and reads of transactions."
-    );
-    let _ = writeln!(out, "# TYPE teseladb_core_reads_total counter");
     let reads = crate::data::core_reads();
+    let name = "teseladb_core_reads_total";
+    let _ = writeln!(out, "# HELP {name} Reads the cores took, by kind.");
+    let _ = writeln!(out, "# TYPE {name} counter");
     for (kind, (n, _)) in crate::data::CoreRead::ALL.iter().zip(reads) {
-        let _ = writeln!(out, "teseladb_core_reads_total{{kind=\"{}\"}} {n}", kind.label());
+        let _ = writeln!(out, "{name}{{kind=\"{}\"}} {n}", kind.label());
     }
-    let _ = writeln!(
-        out,
-        "# HELP teseladb_core_read_documents_total Documents the reads the cores took asked for at most, by kind: the limit of a scan's part, the keys of a batch."
-    );
-    let _ = writeln!(out, "# TYPE teseladb_core_read_documents_total counter");
-    for (kind, (_, docs)) in crate::data::CoreRead::ALL.iter().zip(reads) {
-        let _ =
-            writeln!(out, "teseladb_core_read_documents_total{{kind=\"{}\"}} {docs}", kind.label());
+    let name = "teseladb_core_read_rows_total";
+    let _ =
+        writeln!(out, "# HELP {name} Rows the reads the cores took asked for at most, by kind.");
+    let _ = writeln!(out, "# TYPE {name} counter");
+    for (kind, (_, rows)) in crate::data::CoreRead::ALL.iter().zip(reads) {
+        let _ = writeln!(out, "{name}{{kind=\"{}\"}} {rows}", kind.label());
     }
-    let name = "teseladb_core_fold_documents_total";
+    let name = "teseladb_pushed_row_scans_for_other_nodes_total";
     let _ = writeln!(
         out,
-        "# HELP {name} Documents the cores read for the parts of aggregations they folded: those of the blocks a part skipped by their zones do not count."
+        "# HELP {name} Scans of rows of SQL that sessions of other nodes asked this node for."
     );
-    let _ = writeln!(out, "# TYPE {name} counter");
-    let _ = writeln!(out, "{name} {}", crate::data::fold_documents());
-    let name = "teseladb_core_fold_documents_passed_total";
-    let _ = writeln!(
-        out,
-        "# HELP {name} Documents of those the cores read for the parts of aggregations that the program's filter ruled out where they were read, and that were not copied."
-    );
-    let _ = writeln!(out, "# TYPE {name} counter");
-    let _ = writeln!(out, "{name} {}", crate::data::fold_documents_passed());
+    let _ =
+        writeln!(out, "# TYPE {name} counter\n{name} {}", crate::data::row_scans_for_other_nodes());
     let scans = teseladb_range::push::core_scan_totals();
     let rows = [
         ("entries", "Entries the cores' scans took from their sources.", scans.entries),
@@ -930,23 +773,6 @@ fn lsm_metrics(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
         let _ = writeln!(out, "# HELP {name} {help}");
         let _ = writeln!(out, "# TYPE {name} counter");
         let _ = writeln!(out, "{name} {n}");
-    }
-    let name = "teseladb_writes_evaluated_total";
-    let _ = writeln!(
-        out,
-        "# HELP {name} Writes a range evaluated, by how: with the evaluation their connection prepared, again because a version had changed, or in the core without one."
-    );
-    let _ = writeln!(out, "# TYPE {name} counter");
-    let evaluated = teseladb_wire::commands::mutation::evaluated_counts();
-    for (how, n) in teseladb_wire::commands::mutation::EvaluatedBy::ALL.iter().zip(evaluated) {
-        let _ = writeln!(out, "{name}{{how=\"{}\"}} {n}", how.label());
-    }
-    let name = "teseladb_range_retries_total";
-    let _ = writeln!(out, "# HELP {name} Requests sent to their range again, by the reason.");
-    let _ = writeln!(out, "# TYPE {name} counter");
-    let retries = crate::backend::retry_counts();
-    for (reason, n) in crate::backend::RETRY_REASONS.iter().zip(retries) {
-        let _ = writeln!(out, "{name}{{reason=\"{reason}\"}} {n}");
     }
     let name = "teseladb_lsm_column_blocks_total";
     let _ = writeln!(out, "# HELP {name} Data blocks at which a scan that asks for columns chose.");
@@ -1282,125 +1108,6 @@ fn client_metrics(out: &mut String, working: &[u32], moved: u64) {
     let _ = writeln!(out, "# TYPE {name} counter\n{name} {moved}");
 }
 
-/// The commands that read several ranges at one mark (005 FR-044), by who served the mark when they
-/// took it: the views of all their ranges, or the core of a range whose view lacked a
-/// transactional entry at or below the mark or a write answered before.
-fn command_mark_metrics(out: &mut String, (views, cores): (u64, u64)) {
-    let name = "teseladb_command_marks_total";
-    let _ = writeln!(
-        out,
-        "# HELP {name} Read commands over several ranges, by who served their one mark at first."
-    );
-    let _ = writeln!(out, "# TYPE {name} counter");
-    let _ = writeln!(out, "{name}{{served=\"views\"}} {views}");
-    let _ = writeln!(out, "{name}{{served=\"cores\"}} {cores}");
-}
-
-/// The reads the connections' threads served without the cores (005 FR-028), and those whose
-/// range's view sent them back to its core (a write in flight, an intent, a view past its time).
-fn outside_metrics(out: &mut String, (served, declined, unchanged, blocks): (u64, u64, u64, u64)) {
-    let name = "teseladb_reads_outside_total";
-    let _ = writeln!(out, "# HELP {name} Reads served on a connection's thread without a core.");
-    let _ = writeln!(out, "# TYPE {name} counter\n{name} {served}");
-    let name = "teseladb_reads_outside_declined_total";
-    let _ = writeln!(
-        out,
-        "# HELP {name} Reads and scans a range's view sent back to its core: a write in flight \
-         on what they read, an intent or a view past its time."
-    );
-    let _ = writeln!(out, "# TYPE {name} counter\n{name} {declined}");
-    let name = "teseladb_writes_unchanged_outside_total";
-    let _ = writeln!(
-        out,
-        "# HELP {name} Writes that changed nothing answered on a connection's thread without a core."
-    );
-    let _ = writeln!(out, "# TYPE {name} counter\n{name} {unchanged}");
-    let name = "teseladb_reads_outside_blocks_total";
-    let _ = writeln!(
-        out,
-        "# HELP {name} Blocks a connection's thread read from their files for a read outside a core."
-    );
-    let _ = writeln!(out, "# TYPE {name} counter\n{name} {blocks}");
-}
-
-/// The transactions' metrics (008 FR-019).
-fn txn_metrics(out: &mut String, t: &teseladb_wire::commands::status::TxnCounts) {
-    let counters = [
-        ("teseladb_txn_commits_total", "Transactions committed.", t.committed),
-        ("teseladb_txn_pushes_total", "Transactions pushed by readers and writers.", t.pushes),
-        (
-            "teseladb_txn_uncertainty_restarts_total",
-            "Reads that met a version in their uncertainty window.",
-            t.uncertainty_restarts,
-        ),
-    ];
-    for (name, help, n) in counters {
-        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {n}");
-    }
-    let name = "teseladb_txn_aborts_total";
-    let _ = writeln!(out, "# HELP {name} Transactions aborted, by the error that ended them.");
-    let _ = writeln!(out, "# TYPE {name} counter");
-    for (cause, n) in &t.abort_causes {
-        let _ = writeln!(out, "{name}{{cause=\"{cause}\"}} {n}");
-    }
-    let name = "teseladb_txn_unresolved_intents";
-    let _ = writeln!(out, "# HELP {name} Intents of finished transactions still to resolve.");
-    let _ = writeln!(out, "# TYPE {name} gauge\n{name} {}", t.unresolved_intents);
-}
-
-/// The change streams' metrics (014 FR-018): cursors open, events returned and, by range, how far
-/// behind the clock its resolved mark was at the last read of a stream.
-fn stream_metrics(out: &mut String, (open, events): (u64, u64), lags: &[(u64, u64)]) {
-    let name = "teseladb_changestream_cursors";
-    let _ = writeln!(out, "# HELP {name} Change stream cursors open.");
-    let _ = writeln!(out, "# TYPE {name} gauge\n{name} {open}");
-    let name = "teseladb_changestream_events_total";
-    let _ = writeln!(out, "# HELP {name} Events change stream cursors returned.");
-    let _ = writeln!(out, "# TYPE {name} counter\n{name} {events}");
-    let name = "teseladb_changestream_range_lag_ms";
-    let _ = writeln!(out, "# HELP {name} How far behind the clock a range's resolved mark was.");
-    let _ = writeln!(out, "# TYPE {name} gauge");
-    for (g, lag) in lags {
-        let _ = writeln!(out, "{name}{{range=\"{g}\"}} {lag}");
-    }
-}
-
-/// The search metrics (011 FR-026): queries and their time, the indexer's lag behind the read's
-/// mark, segments, segments rebuilt and their memory.
-fn search_metrics(out: &mut String, m: &teseladb_wire::commands::search_ops::SearchMetrics) {
-    let rows = [
-        ("teseladb_search_queries_total", "Search queries answered.", "counter", m.queries),
-        (
-            "teseladb_search_query_micros_total",
-            "Microseconds search queries took.",
-            "counter",
-            m.query_micros,
-        ),
-        (
-            "teseladb_search_indexer_lag_ms",
-            "How far behind the read's mark the last search index brought up to date was.",
-            "gauge",
-            m.indexer_lag_ms,
-        ),
-        ("teseladb_search_segments", "Segments of the search indexes served.", "gauge", m.segments),
-        (
-            "teseladb_search_merges_total",
-            "Search segments rebuilt when their ranges split or merged.",
-            "counter",
-            m.merges,
-        ),
-        (
-            "teseladb_search_segment_bytes",
-            "Estimated bytes of the search segments.",
-            "gauge",
-            m.memory_bytes,
-        ),
-    ];
-    for (name, help, kind, n) in rows {
-        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {n}");
-    }
-}
-
 /// Writes the node's clock against its wall clock and its bound on disk (005 FR-003): how far
 /// ahead of the wall clock it runs, how far its bound is ahead of it, and the marks it refused at
 /// the bound, which waited for the next one to be written.
@@ -1474,10 +1181,6 @@ impl AdminBackend for NodeAdmin {
             let leads = u8::from(s.leader == self.handle.node);
             let _ = writeln!(out, "teseladb_range_leader{{range=\"{}\"}} {leads}", g.0);
         }
-        let status = teseladb_wire::commands::txn_stats::status(&teseladb_wire::commands::lock(
-            &self.handle.sessions,
-        ));
-        txn_metrics(&mut out, &status.txn);
         log_metrics(
             &mut out,
             teseladb_io::counters::log_syncs(),
@@ -1490,24 +1193,6 @@ impl AdminBackend for NodeAdmin {
             &teseladb_io::engine::client_port::working(),
             teseladb_io::engine::client_port::moved_total(),
         );
-        let outside = (
-            crate::backend::served_outside(),
-            crate::backend::declined_outside(),
-            crate::backend::unchanged_outside(),
-            crate::backend::blocks_read_outside(),
-        );
-        outside_metrics(&mut out, outside);
-        let marks = (
-            crate::backend::commands_marked_on_views(),
-            crate::backend::commands_marked_on_cores(),
-        );
-        command_mark_metrics(&mut out, marks);
-        let lags = crate::backend::range_lags(crate::clock::wall_ms());
-        stream_metrics(&mut out, teseladb_wire::commands::change_stream::stream_metrics(), &lags);
-        search_metrics(
-            &mut out,
-            &teseladb_wire::commands::search_ops::search_metrics(&self.handle.sessions),
-        );
         if let Some(m) = &self.memory {
             m.metrics(&mut out);
         }
@@ -1518,16 +1203,10 @@ impl AdminBackend for NodeAdmin {
             })
             .collect();
         lsm_metrics(&mut out, &lsm);
-        crate::pushed::metrics(&mut out);
-        // Those of the SQL over documents have the same names.
-        match crate::rel::metrics() {
-            Some(text) => out.push_str(&text),
-            None => crate::sql::metrics::render(&mut out),
+        if let Some(text) = crate::rel::metrics() {
+            out.push_str(&text);
         }
-        let indexes = self.embed_index_series();
-        crate::embed_metrics::render(&mut out, self.handle.senders.len(), &indexes);
-        crate::tenant_limits::metrics(&self.handle.routes, &mut out);
-        crate::archive_metrics::prometheus(&self.handle.routes, &mut out);
+        crate::embed_metrics::render(&mut out);
         machine_metrics(&mut out, self.data_dir.as_deref(), self.engine.as_ref());
         if let Some(h) = &self.http_metrics {
             out.push_str(&h.lock().unwrap_or_else(std::sync::PoisonError::into_inner).render());
@@ -1543,29 +1222,16 @@ impl AdminBackend for NodeAdmin {
         Ok(Document::new()
             .with("nodes", Value::Array(nodes))
             .with("group0Leader", node_value(v.leader))
-            .with("self", node_value(self.handle.node))
-            .with("featureCompatibilityVersion", self.fcv()?))
+            .with("self", node_value(self.handle.node)))
     }
 
-    fn ranges(&self, ns: Option<&str>) -> Answer {
-        let interval = match ns {
-            None => None,
-            Some(ns) => {
-                // `db.c` of the default tenant, the one the administration port works in.
-                let c = self.collection(ns)?;
-                let (t, id) = (c.tenant, c.id);
-                let start = teseladb_keys::KeyBuilder::collection_start(t, id).as_bytes().to_vec();
-                let end = teseladb_keys::KeyBuilder::collection_end(t, id).as_bytes().to_vec();
-                Some((start, end))
-            }
-        };
+    fn ranges(&self) -> Answer {
         let mut replicas = self.replicas();
         let ranges: Vec<Value> = self
             .handle
             .routes
             .entries()
             .into_iter()
-            .filter(|e| interval.as_ref().is_none_or(|(s, en)| overlaps((&e.start, &e.end), s, en)))
             .map(|e| {
                 let voters = e.voters.iter().map(|n| node_value(*n)).collect();
                 let here = replicas.remove(&e.group).unwrap_or_default();
@@ -1585,27 +1251,17 @@ impl AdminBackend for NodeAdmin {
         Ok(Document::new().with("ranges", Value::Array(ranges)))
     }
 
-    fn split(&self, range: GroupId, at: Option<Document>) -> Answer {
+    fn split(&self, range: GroupId) -> Answer {
         let entry = self
             .handle
             .routes
             .entry(range)
             .ok_or_else(|| AdminError::not_found(format!("no range {}", range.0)))?;
-        let key = match at {
-            Some(at) => {
-                let Some(Value::String(ns)) = at.get("ns") else {
-                    return Err(AdminError::bad("--at needs {\"ns\": \"db.c\", \"_id\": …}"));
-                };
-                let coll = self.collection(ns)?;
-                teseladb_wire::commands::sharding::split_point(&coll, &at)
-                    .map_err(|e| AdminError::bad(e.errmsg))?
-            }
-            None => self.cut(range).ok_or_else(|| {
-                AdminError::unavailable(
-                    "this node has no data of the range to cut it by size: give --at, or ask a node with a replica",
-                )
-            })?,
-        };
+        let key = self.cut(range).ok_or_else(|| {
+            AdminError::unavailable(
+                "this node has no data of the range to cut it by size: ask a node with a replica, or split a table at a key",
+            )
+        })?;
         if !strictly_inside(&key, &entry.start, &entry.end) {
             return Err(AdminError::bad(format!("the key is not inside range {}", range.0)));
         }
@@ -1636,37 +1292,34 @@ impl AdminBackend for NodeAdmin {
         Ok(Document::new().with("ok", 1.0).with("core", Value::Int32(i32::from(core))))
     }
 
-    fn tenants(&self) -> Answer {
-        crate::admin_tenants::list(self)
+    fn tables(&self, op: crate::admin_zones::TableOp, caller: Option<&UserName>) -> Answer {
+        crate::rel::zones::run(self, &op, caller.map(|c| c.user.as_str()))
     }
 
-    fn create_tenant(&self, name: &str) -> Answer {
-        crate::admin_tenants::create(self, name)
-    }
-
-    fn api_keys(&self, cmd: &Document, caller: Option<&UserName>) -> Answer {
-        self.command_as(cmd, caller)
-    }
-
-    fn embedding_models(&self, cmd: &Document, caller: Option<&UserName>) -> Answer {
-        self.command_as(cmd, caller)
+    fn embedding_models(
+        &self,
+        request: crate::admin_models::ModelRequest<'_>,
+        caller: Option<&UserName>,
+    ) -> Answer {
+        use crate::admin_models::ModelRequest;
+        self.audited(caller, |node| match request {
+            ModelRequest::List => crate::model_catalog::list(node),
+            ModelRequest::Load(portion) => crate::model_catalog::load(node, portion),
+            ModelRequest::Drop(name) => crate::model_catalog::drop_model(node, name),
+        })
     }
 
     fn embedding_providers(
         &self,
-        cmd: &Document,
-        tenant: Option<&str>,
+        request: crate::admin_providers::ProviderRequest<'_>,
         caller: Option<&UserName>,
     ) -> Answer {
-        self.provider_command(cmd, tenant, caller)
-    }
-
-    fn drop_tenant(&self, name: &str) -> Answer {
-        crate::admin_tenants::drop(self, name)
-    }
-
-    fn tenant_state(&self, name: &str, op: crate::admin_tenant_state::StateOp) -> Answer {
-        crate::admin_tenant_state::apply(self, name, op)
+        use crate::admin_providers::ProviderRequest;
+        self.audited(caller, |node| match request {
+            ProviderRequest::Get(name) => crate::model_providers::get(node, name),
+            ProviderRequest::Set(name, body) => crate::model_providers::set(node, name, body),
+            ProviderRequest::Clear(name) => crate::model_providers::clear(node, name),
+        })
     }
 
     fn drain(&self, node: NodeId, drain: bool) -> Answer {
@@ -1683,14 +1336,12 @@ impl AdminBackend for NodeAdmin {
     }
 
     fn parameter(&self, name: &str) -> Answer {
-        self.command(&Document::new().with(GET_CLUSTER_PARAMETER, name))
+        self.audited(None, |node| cluster_parameters::value(&*node.settings()?, name))
     }
 
     fn set_parameter(&self, name: &str, value: Document, caller: Option<&UserName>) -> Answer {
-        self.command_as(
-            &Document::new().with(SET_CLUSTER_PARAMETER, Document::new().with(name, value)),
-            caller,
-        )
+        let log = self.handle.audit.as_ref();
+        self.audited(caller, |node| cluster_parameters::set(node, log, name, &value))
     }
 
     fn create_token(&self, ttl: Duration) -> Answer {
@@ -1730,59 +1381,6 @@ impl AdminBackend for NodeAdmin {
     }
 }
 
-/// `teseladb admin topology set <mode> [--name <set>] [--primary <host>]` (018 FR-007): the
-/// cluster parameter `topologyPresentation`, as `setClusterParameter` sets it.
-fn topology_set(
-    mode: &str,
-    name: Option<String>,
-    primary: Option<String>,
-) -> Result<AdminAction, String> {
-    use teseladb_wire::commands::presentation::{MODE, PRIMARY, SET_NAME, TOPOLOGY_PRESENTATION};
-    if teseladb_topology::replset::PresentationMode::from_name(mode).is_none() {
-        let router = teseladb_names::ROUTER;
-        return Err(format!("not a presentation: {mode} ({router} or replicaset)"));
-    }
-    let mut value = Document::new().with(MODE, mode);
-    if let Some(n) = name {
-        value.push(SET_NAME, n);
-    }
-    if let Some(p) = primary {
-        value.push(PRIMARY, p);
-    }
-    let bytes = value.to_bytes().map_err(|e| e.to_string())?;
-    let raw = teseladb_bson::RawDoc::from_bytes(&bytes).map_err(|e| e.to_string())?;
-    Ok(AdminAction::ConfigSet {
-        name: TOPOLOGY_PRESENTATION.to_owned(),
-        value: teseladb_bson::extjson::to_relaxed(raw),
-    })
-}
-
-/// The warning of a `topology set` that renames the replica set: the drivers configured with the
-/// old name (`replicaSet=`) stop using the cluster. `before` is the stored parameter (alone or
-/// under its name), `after` the requested value.
-pub fn rename_warning(before: &Document, after: &Document) -> Option<String> {
-    use teseladb_wire::commands::presentation::{MODE, SET_NAME, TOPOLOGY_PRESENTATION};
-    let stored = match before.get(TOPOLOGY_PRESENTATION) {
-        Some(Value::Document(d)) => d,
-        _ => before,
-    };
-    let text = |d: &Document, f: &str| match d.get(f) {
-        Some(Value::String(s)) => Some(s.clone()),
-        _ => None,
-    };
-    if text(stored, MODE).as_deref() != Some("replicaset") {
-        return None;
-    }
-    let old = text(stored, SET_NAME)?;
-    let new = match (text(after, MODE).as_deref(), text(after, SET_NAME)) {
-        (Some("replicaset"), Some(n)) if n != old => n,
-        _ => return None,
-    };
-    Some(format!(
-        "warning: the replica set {old} becomes {new}; drivers connected with replicaSet={old} stop using the cluster until their URI says replicaSet={new}"
-    ))
-}
-
 /// What `teseladb admin` asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdminAction {
@@ -1793,17 +1391,12 @@ pub enum AdminAction {
     /// `metrics`: the node's metrics in Prometheus' text format (the battery scans them for
     /// secrets, 013 FR-023).
     Metrics,
-    /// `ranges [--collection db.c]`.
-    Ranges {
-        /// Only the ranges of this collection.
-        collection: Option<String>,
-    },
-    /// `range split <id> [--at <Extended JSON>]`.
+    /// `ranges`.
+    Ranges,
+    /// `range split <id>`.
     Split {
         /// Range.
         range: u64,
-        /// `{"ns": "db.c", "_id": …}`.
-        at: Option<String>,
     },
     /// `range merge <id>`.
     Merge {
@@ -1857,10 +1450,8 @@ pub enum AdminAction {
         /// Goes on with a restore of the same backup that was cut.
         resume: bool,
     },
-    /// `tenant create|list|drop` (007 FR-025).
-    Tenant(crate::admin_tenants::TenantAction),
-    /// `apikey create|list|revoke` (019 FR-016).
-    ApiKey(crate::admin_apikeys::ApiKeyAction),
+    /// `ranges --table`, `range split --table` and `zone set|unset|list` (039, D-265).
+    Table(crate::admin_zones::TableOp),
     /// `model list|load|drop` (026 FR-014, FR-101).
     Model(crate::admin_models::ModelAction),
     /// `embedding provider set|show|clear` (026 FR-101).
@@ -1900,6 +1491,17 @@ fn read_pem(path: &std::path::Path, option: &str) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("--{option} {}: {e}", path.display()))
 }
 
+/// The certificates of `--tlsCAFile`. A file without any would trust nothing, and every handshake would fail later with an
+/// unknown issuer instead of naming the option.
+pub(crate) fn ca_anchors(path: &std::path::Path) -> Result<Vec<Certificate>, String> {
+    let anchors = Certificate::from_pem_all(&read_pem(path, TLS_CA_FILE)?)
+        .map_err(|e| format!("--{TLS_CA_FILE} {}: {e}", path.display()))?;
+    if anchors.is_empty() {
+        return Err(format!("--{TLS_CA_FILE} {}: no certificate in the file", path.display()));
+    }
+    Ok(anchors)
+}
+
 impl AdminCredentials {
     /// The client side of TLS; `None` for plain HTTP.
     pub fn client(&self) -> Result<Option<Arc<ClientConfig>>, String> {
@@ -1914,9 +1516,7 @@ impl AdminCredentials {
                     .ca_file
                     .as_ref()
                     .ok_or_else(|| format!("--{TLS_CERTIFICATE_KEY_FILE} needs --{TLS_CA_FILE}"))?;
-                let anchors = Certificate::from_pem_all(&read_pem(ca, TLS_CA_FILE)?)
-                    .map_err(|e| format!("--{TLS_CA_FILE} {}: {e}", ca.display()))?;
-                (CertifiedKey { chain, key }, anchors)
+                (CertifiedKey { chain, key }, ca_anchors(ca)?)
             }
             None if crate::pki::absent(&self.dbpath) => return Ok(None),
             None => {
@@ -1956,9 +1556,8 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
             words.push("help");
             continue;
         }
-        // `--clear` of `tenant access` takes no value.
-        // Nor do `--normalize` of `model import` and `--resume` of `restore`.
-        if ["clear", "resume", crate::admin_model_import::NORMALIZE].contains(&name) {
+        // `--normalize` of `model import` and `--resume` of `restore` take no value.
+        if ["resume", crate::admin_model_import::NORMALIZE].contains(&name) {
             opts.push((name.to_owned(), String::new()));
             continue;
         }
@@ -1975,12 +1574,8 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
                     other => return Err(format!("--format: text or json, not {other}")),
                 }
             }
-            "collection" | "at" | "ttl" | "core" | "out" | "from" | "user" | "db" | "role"
-            | "expires-after-days" | "name" | "primary" | "allow" | "tenant" | "api"
+            "at" | "ttl" | "core" | "out" | "from" | "name" | "api" | "table" | "zone"
             | "endpoint" | "model" | "rerank-model" | "indexing-key-file" | "query-key-file" => {
-                opts.push((name.to_owned(), value));
-            }
-            limit if crate::admin_tenants::LIMIT_OPTIONS.contains(&limit) => {
                 opts.push((name.to_owned(), value));
             }
             import if crate::admin_model_import::VALUE_OPTIONS.contains(&import) => {
@@ -1997,13 +1592,15 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
     let range_id = |s: &str| s.parse::<u64>().map_err(|_| format!("not a range: {s}"));
     let action = match words.as_slice() {
         ["help" | "-h", ..] => AdminAction::Help,
+        words if crate::admin_zones::is_one(words, &opts) => {
+            AdminAction::Table(crate::admin_zones::parse(words, &opts)?)
+        }
         ["nodes"] => allow(&[]).map(|()| AdminAction::Nodes)?,
         ["metrics"] => allow(&[]).map(|()| AdminAction::Metrics)?,
-        ["ranges"] => allow(&["collection"])
-            .map(|()| AdminAction::Ranges { collection: opt("collection") })?,
+        ["ranges"] => allow(&[]).map(|()| AdminAction::Ranges)?,
         ["range", "split", id] => {
-            allow(&["at"])?;
-            AdminAction::Split { range: range_id(id)?, at: opt("at") }
+            allow(&[])?;
+            AdminAction::Split { range: range_id(id)? }
         }
         ["range", "merge", id] => {
             allow(&[])?;
@@ -2027,10 +1624,6 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
             name: (*name).to_owned(),
             value: (*value).to_owned(),
         })?,
-        ["topology", "set", mode] => {
-            allow(&["name", "primary"])?;
-            topology_set(mode, opt("name"), opt("primary"))?
-        }
         ["cert", "rotate"] => allow(&[]).map(|()| AdminAction::CertRotate)?,
         ["backup"] => {
             allow(&["at", "out"])?;
@@ -2054,16 +1647,12 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
         }
         words => {
             match (
-                crate::admin_tenants::parse(words, &opts),
-                crate::admin_apikeys::parse(words, &opts),
                 crate::admin_models::parse(words, &opts),
                 crate::admin_providers::parse(words, &opts),
             ) {
-                (Some(t), _, _, _) => AdminAction::Tenant(t?),
-                (None, Some(k), _, _) => AdminAction::ApiKey(k?),
-                (None, None, Some(m), _) => AdminAction::Model(m?),
-                (None, None, None, Some(p)) => AdminAction::Provider(p?),
-                (None, None, None, None) => return Err((*ADMIN_USAGE).to_owned()),
+                (Some(m), _) => AdminAction::Model(m?),
+                (None, Some(p)) => AdminAction::Provider(p?),
+                (None, None) => return Err((*ADMIN_USAGE).to_owned()),
             }
         }
     };
@@ -2109,34 +1698,22 @@ usage: teseladb admin [--node <ip:port>] [--format text|json] [--dbpath <dir>]
                       [--tlsCertificateKeyFile <pem> --tlsCAFile <pem>] <subcommand>
   nodes
   metrics
-  ranges [--collection <db.c>]
-  range split <range> [--at '{\"ns\": \"db.c\", \"_id\": <value>}']
+  ranges [--table <db.schema.table>]
+  range split <range>
+  range split --table <db.schema.table> --at '(<value>, ...)'
   range merge <range>
   range relocate <range> --core <n>
+  zone set --table <db.schema.table> --zone <zone>
+  zone unset --table <db.schema.table>
+  zone list
   node drain <node>
   node remove <node>
   config get <parameter>
   config set <parameter> '<Extended JSON document>'
-  topology set <${name:ROUTER}|replicaset> [--name <set>] [--primary <host:port>]
   token create [--ttl <90s|30m|1h|2d>]
   cert rotate
   backup [--at <now|seconds.increment|date>] --out <dir>
   restore --from <dir> [--resume]
-  tenant create <name>
-  tenant list
-  tenant drop <name>
-  tenant limits <name> [--storage-bytes <n>] [--max-connections <n>] [--ops-per-second <n>]
-    [--max-api-keys <n>] [--max-time-ms <n>] [--max-concurrent-ops <n>]
-    [--max-write-bytes-per-second <n>] [--max-databases <n>] [--max-collections <n>]
-    [--max-search-indexes <n>] [--sql on|off] [--http on|off] [--mcp on|off] [--archive on|off]
-    [--embed-tokens-per-second <n>] [--max-passages-per-index <n>] [--service-user <user>]
-  tenant access <name> [--allow <cidr>]... [--clear]
-  tenant suspend <name>
-  tenant resume <name>
-  tenant usage <name>
-  apikey create --user <u> --db <db> [--role <role>@<db>]... [--expires-after-days <n>]
-  apikey list [--user <u>]
-  apikey revoke <keyId>
   model list
   model load <file> | <name> --from <dir> | --from-onnx <file> <import options>
   model import --from-onnx <file> | --from-safetensors <dir> <import options> --out <file>
@@ -2147,11 +1724,11 @@ usage: teseladb admin [--node <ip:port>] [--format text|json] [--dbpath <dir>]
     [--score-activation identity|sigmoid] [--quantize none|dynamic]
     [--query-weights <model.safetensors>] [--sparse-activation relu|log1p_relu]
   model drop <name>
-  embedding provider set [--tenant <name>] --name <n> --api <form> --endpoint <url>
+  embedding provider set --name <n> --api <form> --endpoint <url>
     [--model <name>:<dims>[:<d1,d2,...>]]... [--rerank-model <name>]...
     [--indexing-key-file <file|->] [--query-key-file <file|->]
-  embedding provider show [--tenant <name>] [--name <n>]
-  embedding provider clear [--tenant <name>] --name <n>";
+  embedding provider show [--name <n>]
+  embedding provider clear --name <n>";
 
 /// Runs `teseladb admin` against the node's port; the exit code: 0 correct, 1 error.
 pub fn run(o: &AdminOpts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -2162,12 +1739,9 @@ pub fn run(o: &AdminOpts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }
         AdminAction::Nodes => (Method::Get, NODES.to_owned(), String::new()),
         AdminAction::Metrics => (Method::Get, METRICS.to_owned(), String::new()),
-        AdminAction::Ranges { collection: None } => (Method::Get, RANGES.to_owned(), String::new()),
-        AdminAction::Ranges { collection: Some(c) } => {
-            (Method::Get, format!("{RANGES}?collection={}", component(c)), String::new())
-        }
-        AdminAction::Split { range, at } => {
-            (Method::Post, format!("{RANGE}{range}/{SPLIT}"), at.clone().unwrap_or_default())
+        AdminAction::Ranges => (Method::Get, RANGES.to_owned(), String::new()),
+        AdminAction::Split { range } => {
+            (Method::Post, format!("{RANGE}{range}/{SPLIT}"), String::new())
         }
         AdminAction::Merge { range } => {
             (Method::Post, format!("{RANGE}{range}/{MERGE}"), String::new())
@@ -2197,20 +1771,7 @@ pub fn run(o: &AdminOpts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             let task = Task::Restore(std::path::Path::new(from), *resume);
             return crate::backup::run(o, task, out, err);
         }
-        AdminAction::Tenant(t) => match crate::admin_tenants::request(t) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = writeln!(err, "teseladb admin: {e}");
-                return 1;
-            }
-        },
-        AdminAction::ApiKey(k) => match crate::admin_apikeys::request(k) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = writeln!(err, "teseladb admin: {e}");
-                return 1;
-            }
-        },
+        AdminAction::Table(op) => crate::admin_zones::request(op),
         // A load takes one request per portion.
         AdminAction::Model(m) => return crate::admin_models::run(o, m, out, err),
         // The keys are read from their files or the standard input, never from the command line.
@@ -2223,21 +1784,6 @@ pub fn run(o: &AdminOpts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             return 1;
         }
     };
-    if let AdminAction::ConfigSet { name, value } = &o.action
-        && name == teseladb_wire::commands::presentation::TOPOLOGY_PRESENTATION
-    {
-        // A new name leaves the drivers configured with the old one out: say it before applying
-        // it (018 spec, edge cases).
-        let current = format!("{CONFIG}{}", component(name));
-        let before = admin_http::request_with(&o.node, tls.clone(), Method::Get, &current, b"");
-        let before = before.ok().and_then(|(_, a)| media::decode(&a, Format::Relaxed).ok());
-        let after = media::decode(value.as_bytes(), Format::Relaxed).ok();
-        if let (Some(b), Some(a)) = (before, after)
-            && let Some(w) = rename_warning(&b, &a)
-        {
-            let _ = writeln!(err, "teseladb admin: {w}");
-        }
-    }
     let sent = admin_http::request_with(&o.node, tls, method, &target, body.as_bytes());
     let (status, answer) = match sent {
         Ok(a) => a,
@@ -2276,7 +1822,7 @@ fn text(action: &AdminAction, doc: Option<&Document>, raw: &[u8]) -> String {
             .collect::<Vec<_>>(),
         _ => Vec::new(),
     };
-    let show = |v: Option<&Value>| v.map_or_else(String::new, teseladb_wire::commands::display);
+    let show = |v: Option<&Value>| v.map_or_else(String::new, crate::admin_fields::show);
     let mut out = String::new();
     match action {
         AdminAction::Help => {
@@ -2303,7 +1849,7 @@ fn text(action: &AdminAction, doc: Option<&Document>, raw: &[u8]) -> String {
                 let _ = writeln!(out, "{id}\t{role}{voting}{lead}{state}");
             }
         }
-        AdminAction::Ranges { .. } => {
+        AdminAction::Ranges => {
             for r in list("ranges") {
                 let _ = writeln!(
                     out,
@@ -2338,9 +1884,8 @@ fn text(action: &AdminAction, doc: Option<&Document>, raw: &[u8]) -> String {
         AdminAction::Node { node, drain: false } => {
             let _ = writeln!(out, "node {node} removed");
         }
-        AdminAction::Tenant(t) => out.push_str(&crate::admin_tenants::text(t, doc)),
+        AdminAction::Table(op) => out.push_str(&crate::admin_zones::text(op, doc)),
         AdminAction::Metrics => out.push_str(&String::from_utf8_lossy(raw)),
-        AdminAction::ApiKey(k) => out.push_str(&crate::admin_apikeys::text(k, doc)),
         AdminAction::Model(m) => out.push_str(&crate::admin_models::text(m, doc)),
         AdminAction::Provider(p) => {
             if let Some(d) = doc {
@@ -2360,11 +1905,6 @@ fn text(action: &AdminAction, doc: Option<&Document>, raw: &[u8]) -> String {
     out
 }
 
-/// Whether a range `[start, end)` (`end` empty: no end) holds some key of `[from, to)`.
-fn overlaps((start, end): (&[u8], &[u8]), from: &[u8], to: &[u8]) -> bool {
-    (end.is_empty() || end > from) && start < to
-}
-
 /// Whether `key` is inside `[start, end)` past its first key: a cut there leaves both sides
 /// with keys.
 fn strictly_inside(key: &[u8], start: &[u8], end: &[u8]) -> bool {
@@ -2376,82 +1916,12 @@ fn strictly_inside(key: &[u8], start: &[u8], end: &[u8]) -> bool {
 mod tests {
     #[test]
     fn bounds_without_an_end_reach_every_key_past_the_start() {
-        assert!(super::overlaps((b"m", b""), b"a", b"z"), "no end");
-        assert!(super::overlaps((b"a", b"m"), b"b", b"c"));
-        assert!(!super::overlaps((b"a", b"m"), b"m", b"z"), "ends where the interval starts");
-        assert!(!super::overlaps((b"m", b""), b"a", b"m"), "starts where the interval ends");
         assert!(super::strictly_inside(b"q", b"m", b""), "no end");
         assert!(!super::strictly_inside(b"m", b"m", b""), "its first key");
         assert!(!super::strictly_inside(b"q", b"a", b"q"), "its end");
     }
 
     use super::*;
-
-    #[test]
-    fn the_change_stream_metrics_give_cursors_events_and_the_lag_of_each_range() {
-        let mut out = String::new();
-        stream_metrics(&mut out, (2, 7), &[(4, 180), (9, 230)]);
-        for line in [
-            "teseladb_changestream_cursors 2",
-            "teseladb_changestream_events_total 7",
-            "teseladb_changestream_range_lag_ms{range=\"4\"} 180",
-            "teseladb_changestream_range_lag_ms{range=\"9\"} 230",
-        ] {
-            assert!(out.lines().any(|l| l == line), "{line} in {out}");
-        }
-    }
-
-    #[test]
-    fn the_search_metrics_name_each_counter() {
-        let mut out = String::new();
-        let m = teseladb_wire::commands::search_ops::SearchMetrics {
-            queries: 5,
-            query_micros: 1200,
-            indexer_lag_ms: 3,
-            segments: 2,
-            merges: 1,
-            memory_bytes: 4096,
-        };
-        search_metrics(&mut out, &m);
-        for line in [
-            "teseladb_search_queries_total 5",
-            "teseladb_search_query_micros_total 1200",
-            "teseladb_search_indexer_lag_ms 3",
-            "teseladb_search_segments 2",
-            "teseladb_search_merges_total 1",
-            "teseladb_search_segment_bytes 4096",
-            "# TYPE teseladb_search_segments gauge",
-            "# TYPE teseladb_search_merges_total counter",
-        ] {
-            assert!(out.lines().any(|l| l == line), "{line} in {out}");
-        }
-    }
-
-    #[test]
-    fn the_marks_of_commands_over_several_ranges_are_counted_by_who_served_them() {
-        let mut out = String::new();
-        command_mark_metrics(&mut out, (7, 2));
-        assert!(
-            out.lines().any(|l| l == "teseladb_command_marks_total{served=\"views\"} 7"),
-            "{out}"
-        );
-        assert!(
-            out.lines().any(|l| l == "teseladb_command_marks_total{served=\"cores\"} 2"),
-            "{out}"
-        );
-        assert!(out.lines().any(|l| l == "# TYPE teseladb_command_marks_total counter"), "{out}");
-    }
-
-    #[test]
-    fn the_read_metrics_give_the_reads_served_outside_the_cores_and_those_sent_back() {
-        let mut out = String::new();
-        outside_metrics(&mut out, (40, 2, 5, 3));
-        assert!(out.lines().any(|l| l == "teseladb_reads_outside_blocks_total 3"), "{out}");
-        assert!(out.lines().any(|l| l == "teseladb_writes_unchanged_outside_total 5"), "{out}");
-        assert!(out.lines().any(|l| l == "teseladb_reads_outside_total 40"), "{out}");
-        assert!(out.lines().any(|l| l == "teseladb_reads_outside_declined_total 2"), "{out}");
-        assert!(out.lines().any(|l| l == "# TYPE teseladb_reads_outside_total counter"), "{out}");
-    }
 
     #[test]
     fn the_log_metrics_give_the_syncs_of_the_raft_log() {
@@ -2607,32 +2077,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_transactions_metrics_name_each_counter_and_each_cause() {
-        let mut t = teseladb_wire::commands::status::TxnCounts {
-            committed: 3,
-            pushes: 4,
-            uncertainty_restarts: 5,
-            unresolved_intents: 6,
-            ..Default::default()
-        };
-        t.abort_causes.insert(teseladb_wire::error::WRITE_CONFLICT.name.to_owned(), 2);
-        let mut out = String::new();
-        txn_metrics(&mut out, &t);
-        let conflicts = format!(
-            "teseladb_txn_aborts_total{{cause=\"{}\"}} 2",
-            teseladb_wire::error::WRITE_CONFLICT.name
-        );
-        for line in [
-            "teseladb_txn_commits_total 3",
-            "teseladb_txn_pushes_total 4",
-            "teseladb_txn_uncertainty_restarts_total 5",
-            &conflicts,
-            "teseladb_txn_unresolved_intents 6",
-        ] {
-            assert!(out.lines().any(|l| l == line), "{line} in {out}");
-        }
-    }
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -2657,17 +2101,20 @@ mod tests {
         fn metrics(&self) -> String {
             "teseladb_up 1\n".into()
         }
+        fn tables(&self, op: crate::admin_zones::TableOp, _: Option<&UserName>) -> Answer {
+            self.called(format!("{op:?}"))
+        }
         fn nodes(&self) -> Answer {
             self.called("nodes".into())
         }
-        fn ranges(&self, ns: Option<&str>) -> Answer {
-            self.called(format!("ranges {ns:?}"))
+        fn ranges(&self) -> Answer {
+            self.called("ranges".into())
         }
-        fn split(&self, range: GroupId, at: Option<Document>) -> Answer {
+        fn split(&self, range: GroupId) -> Answer {
             if range == GroupId(99) {
                 return Err(AdminError::not_found("no range 99"));
             }
-            self.called(format!("split {} {}", range.0, at.is_some()))
+            self.called(format!("split {}", range.0))
         }
         fn merge(&self, range: GroupId) -> Answer {
             self.called(format!("merge {}", range.0))
@@ -2698,37 +2145,35 @@ mod tests {
             self.callers.lock().unwrap().push(caller.map(|u| u.user.clone()));
             self.called(format!("backup {op:?}"))
         }
-        fn api_keys(&self, cmd: &Document, caller: Option<&UserName>) -> Answer {
+        fn embedding_models(
+            &self,
+            request: crate::admin_models::ModelRequest<'_>,
+            caller: Option<&UserName>,
+        ) -> Answer {
+            use crate::admin_models::ModelRequest;
             self.callers.lock().unwrap().push(caller.map(|u| u.user.clone()));
-            self.called(format!("apikeys {}", cmd.iter().next().map_or("", |(k, _)| k)))
-        }
-        fn embedding_models(&self, cmd: &Document, caller: Option<&UserName>) -> Answer {
-            self.callers.lock().unwrap().push(caller.map(|u| u.user.clone()));
-            self.called(format!("models {}", cmd.iter().next().map_or("", |(k, _)| k)))
+            self.called(match request {
+                ModelRequest::List => "models list".to_owned(),
+                ModelRequest::Load(d) => format!("models load {:?}", d.get("name")),
+                ModelRequest::Drop(name) => format!("models drop {name}"),
+            })
         }
         fn embedding_providers(
             &self,
-            cmd: &Document,
-            tenant: Option<&str>,
+            request: crate::admin_providers::ProviderRequest<'_>,
             caller: Option<&UserName>,
         ) -> Answer {
+            use crate::admin_providers::ProviderRequest;
             self.callers.lock().unwrap().push(caller.map(|u| u.user.clone()));
-            let first = cmd.iter().next().map_or_else(String::new, |(k, v)| format!("{k}={v:?}"));
-            let keys = ["indexingKey", "queryKey"].iter().filter(|k| cmd.get(k).is_some()).count();
-            let clear = cmd.get("clear").is_some();
-            self.called(format!("providers {first} tenant={tenant:?} keys={keys} clear={clear}"))
-        }
-        fn tenants(&self) -> Answer {
-            self.called("tenants".into())
-        }
-        fn create_tenant(&self, name: &str) -> Answer {
-            self.called(format!("create tenant {name}"))
-        }
-        fn drop_tenant(&self, name: &str) -> Answer {
-            self.called(format!("drop tenant {name}"))
-        }
-        fn tenant_state(&self, name: &str, op: crate::admin_tenant_state::StateOp) -> Answer {
-            self.called(format!("tenant {name} {op:?}"))
+            self.called(match request {
+                ProviderRequest::Get(name) => format!("providers get {name:?}"),
+                ProviderRequest::Set(name, d) => {
+                    let keys = ["indexingKey", "queryKey"];
+                    let keys = keys.iter().filter(|k| d.get(k).is_some()).count();
+                    format!("providers set {name} keys={keys}")
+                }
+                ProviderRequest::Clear(name) => format!("providers clear {name}"),
+            })
         }
 
         fn allows(&self, role: &str, needs: Needs) -> Result<bool, AdminError> {
@@ -2789,21 +2234,12 @@ mod tests {
     fn each_route_reaches_its_operation() {
         let b = Fake::default();
         assert_eq!(did(&route(&req(Method::Get, NODES, ""), &b)), "nodes");
-        assert_eq!(did(&route(&req(Method::Get, RANGES, ""), &b)), "ranges None");
-        let r = route(&req(Method::Get, "/admin/ranges?collection=db.c", ""), &b);
-        assert_eq!(did(&r), "ranges Some(\"db.c\")");
+        assert_eq!(did(&route(&req(Method::Get, RANGES, ""), &b)), "ranges");
+        let r = route(&req(Method::Get, "/admin/ranges?table=db.public.t", ""), &b);
+        assert_eq!(did(&r), "Ranges(\"db.public.t\")");
         let r = route(&req(Method::Post, "/admin/ranges/7/split", ""), &b);
-        assert_eq!(did(&r), "split 7 false");
-        let at = r#"{"ns": "db.c", "_id": 5}"#;
-        assert_eq!(
-            did(&route(&req(Method::Post, "/admin/ranges/7/split", at), &b)),
-            "split 7 true"
-        );
+        assert_eq!(did(&r), "split 7");
         assert_eq!(did(&route(&req(Method::Post, "/admin/ranges/7/merge", ""), &b)), "merge 7");
-        // A tenant is created and dropped with POST only.
-        for path in ["/admin/tenants/acme", "/admin/tenants/acme/drop"] {
-            assert_eq!(route(&req(Method::Get, path, ""), &b).status, 405, "{path}");
-        }
         let relocate = req(Method::Post, "/admin/ranges/7/relocate?core=3", "");
         assert_eq!(did(&route(&relocate, &b)), "relocate 7 3");
         let no_core = route(&req(Method::Post, "/admin/ranges/7/relocate", ""), &b);
@@ -2824,17 +2260,6 @@ mod tests {
         assert_eq!(parse(&words(&["node", "drain", "x"])).unwrap_err(), "not a node: x");
         assert!(parse(&words(&["node", "stop", "3"])).is_err());
         assert_eq!(route(&req(Method::Get, CERT_ROTATE, ""), &b).status, 405);
-        // A tenant is created or dropped with a POST only.
-        assert_eq!(did(&route(&req(Method::Get, "/admin/tenants", ""), &b)), "tenants");
-        assert_eq!(route(&req(Method::Post, "/admin/tenants", ""), &b).status, 405);
-        assert_eq!(route(&req(Method::Get, "/admin/tenants/t1", ""), &b).status, 405);
-        assert_eq!(
-            did(&route(&req(Method::Post, "/admin/tenants/t1", ""), &b)),
-            "create tenant t1"
-        );
-        let r = route(&req(Method::Post, "/admin/tenants/t1/drop", ""), &b);
-        assert_eq!(did(&r), "drop tenant t1");
-        assert_eq!(route(&req(Method::Post, "/admin/tenants/t1/x", ""), &b).status, 404);
         let args: Vec<String> = ["cert", "rotate"].iter().map(|s| s.to_string()).collect();
         assert_eq!(parse(&args).map(|o| o.action), Ok(AdminAction::CertRotate));
     }
@@ -2883,29 +2308,6 @@ mod tests {
     }
 
     #[test]
-    fn the_api_key_and_tenant_routes_reach_their_commands() {
-        let b = Fake::default();
-        let keys = crate::admin_apikeys::API_KEYS;
-        assert_eq!(did(&route(&req(Method::Get, keys, ""), &b)), "apikeys listApiKeys");
-        let mine = format!("{keys}?user=ann");
-        assert_eq!(did(&route(&req(Method::Get, &mine, ""), &b)), "apikeys listApiKeys");
-        let body = r#"{"user": "ann", "db": "admin", "expiresAfterDays": 3}"#;
-        assert_eq!(did(&route(&req(Method::Post, keys, body), &b)), "apikeys createApiKey");
-        let revoke = format!("{keys}/k1/revoke");
-        assert_eq!(did(&route(&req(Method::Post, &revoke, ""), &b)), "apikeys revokeApiKey");
-        let status = |m, t: &str, body: &str| route(&req(m, t, body), &b).status;
-        assert_eq!(status(Method::Post, keys, ""), 400);
-        assert_eq!(status(Method::Post, keys, r#"{"user": 1}"#), 400);
-        assert_eq!(status(Method::Get, &revoke, ""), 405);
-        assert_eq!(status(Method::Post, &format!("{keys}/k1"), ""), 404);
-        assert_eq!(status(Method::Post, &format!("{keys}/k1/rotate"), ""), 404);
-        assert_eq!(status(Method::Get, "/admin/tenants/acme", ""), 405);
-        assert_eq!(status(Method::Post, "/admin/tenants", ""), 405);
-        let calls = b.calls.lock().unwrap().clone();
-        assert_eq!(calls.len(), 4, "{calls:?}");
-    }
-
-    #[test]
     fn wrong_requests_get_their_status() {
         let b = Fake::default();
         let status = |m, t: &str, body: &str| route(&req(m, t, body), &b).status;
@@ -2920,7 +2322,6 @@ mod tests {
         assert_eq!(status(Method::Get, "/admin/ranges/7/split", ""), 405);
         assert_eq!(status(Method::Post, "/admin/ranges/x/split", ""), 400);
         assert_eq!(status(Method::Post, "/admin/ranges/7/cut", ""), 404);
-        assert_eq!(status(Method::Post, "/admin/ranges/7/split", "{"), 400);
         assert_eq!(status(Method::Get, "/admin/nodes/3/drain", ""), 405);
         assert_eq!(status(Method::Post, "/admin/nodes/3/stop", ""), 404);
         assert_eq!(status(Method::Post, "/admin/nodes/3", ""), 404);
@@ -2988,26 +2389,6 @@ mod tests {
         assert_eq!(*b.callers.lock().unwrap(), vec![admin.clone(), admin, None, None]);
     }
 
-    /// 025 lane R47: the API key commands of the port (list, create, revoke) reach the backend
-    /// with the certificate's user, which their audit events name.
-    #[test]
-    fn the_caller_goes_down_to_the_api_key_commands() {
-        let b = Fake::default();
-        let user = Caller::User("CN=admin".to_owned());
-        let list = req(Method::Get, crate::admin_apikeys::API_KEYS, "");
-        let revoke = req(Method::Post, "/admin/apiKeys/abc/revoke", "");
-        assert_eq!(answer(&list, &user, &b).status, 200);
-        assert_eq!(answer(&revoke, &user, &b).status, 200);
-        assert_eq!(answer(&list, &Caller::Open, &b).status, 200);
-        let admin = Some("CN=admin".to_owned());
-        assert_eq!(*b.callers.lock().unwrap(), vec![admin.clone(), admin, None]);
-        let calls = b.calls.lock().unwrap().clone();
-        assert_eq!(
-            calls,
-            vec!["apikeys listApiKeys", "apikeys revokeApiKey", "apikeys listApiKeys"]
-        );
-    }
-
     #[test]
     fn a_backup_needs_its_roles_and_a_restore_the_certificate_of_a_node() {
         let b = Fake::default();
@@ -3064,9 +2445,9 @@ mod tests {
             .with("core", 1i64)
             .with("voters", Value::Array(vec![1i64.into()]));
         let ranges = Document::new().with("ranges", Value::Array(vec![Value::Document(range)]));
-        let line = text(&AdminAction::Ranges { collection: None }, Some(&ranges), b"");
+        let line = text(&AdminAction::Ranges, Some(&ranges), b"");
         assert!(line.starts_with("4\t[") && line.contains("core 1"), "{line}");
-        assert_eq!(text(&AdminAction::Ranges { collection: None }, None, b""), "");
+        assert_eq!(text(&AdminAction::Ranges, None, b""), "");
         // Each replica of the node shows its role, applied and commit index and snapshot state,
         // also one on another core than the descriptor's (025 drivers' battery, 2-12-2026).
         let stuck = crate::data::DataStatus {
@@ -3091,7 +2472,7 @@ mod tests {
             Value::Array(vec![replica_value(10, &stuck), replica_value(9, &led)]),
         );
         let ranges = Document::new().with("ranges", Value::Array(vec![Value::Document(range)]));
-        let line = text(&AdminAction::Ranges { collection: None }, Some(&ranges), b"");
+        let line = text(&AdminAction::Ranges, Some(&ranges), b"");
         assert!(
             line.contains(
                 "\treplica core 10 follower applied 0/12 snapshot 0 awaiting-snapshot waiting-data \
@@ -3111,32 +2492,8 @@ mod tests {
         let odd = Document::new().with("token", 5i64);
         assert_eq!(text(&AdminAction::TokenCreate { ttl }, Some(&odd), b""), "5\n");
         assert_eq!(text(&AdminAction::CertRotate, None, b""), "certificates rotated\n");
-        // Renaming the replica set warns before it is applied (018, edge cases).
-        let rs = |name: &str| Document::new().with("mode", "replicaset").with("setName", name);
-        let stored = Document::new()
-            .with("_id", "topologyPresentation")
-            .with("topologyPresentation", rs("rs0"));
-        let w = rename_warning(&stored, &rs("rs1")).expect("a warning");
-        assert!(w.contains("replicaSet=rs0") && w.contains("replicaSet=rs1"), "{w}");
-        assert_eq!(rename_warning(&rs("rs0"), &rs("rs0")), None, "the same name");
-        assert_eq!(
-            rename_warning(&rs("rs0"), &Document::new().with("mode", teseladb_names::ROUTER)),
-            None
-        );
-        let router = Document::new().with("mode", teseladb_names::ROUTER);
-        assert_eq!(rename_warning(&router, &rs("rs1")), None, "no replica set yet");
-        assert_eq!(rename_warning(&Document::new().with("mode", "replicaset"), &rs("a")), None);
-        // `topology set` is `setClusterParameter` of `topologyPresentation` (018 FR-007).
         let words = |w: &[&str]| parse(&w.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
-        let set = words(&["topology", "set", "replicaset", "--name", "rs0", "--primary", "h:1"]);
-        assert_eq!(
-            set.map(|o| o.action),
-            Ok(AdminAction::ConfigSet {
-                name: "topologyPresentation".into(),
-                value: r#"{"mode":"replicaset","setName":"rs0","primary":"h:1"}"#.into(),
-            })
-        );
-        assert!(words(&["topology", "set", "other"]).is_err());
+        assert!(words(&["topology", "set", "replicaset"]).is_err());
         // `metrics` prints Prometheus' text as the port gives it.
         let metrics = parse(&["metrics".to_owned()]).map(|o| o.action);
         assert_eq!(metrics, Ok(AdminAction::Metrics));

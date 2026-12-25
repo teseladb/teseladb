@@ -1,6 +1,6 @@
 //! Making indexes, laying a table out by its primary key, and leaving a table empty or without space.
 //!
-//! What a change leaves without use is written down in the same transaction, and [`crate::maintenance::sweep`] frees it
+//! What a change leaves without use is written down in the same transaction, and [`crate::maintenance::free`] frees it
 //! once it is committed: nothing is lost if the transaction is undone.
 
 use std::rc::Rc;
@@ -251,6 +251,13 @@ pub fn index(
 ) -> SqlResult<Option<Built>> {
     let reader = &writer.reader;
     let table = &reader.table;
+    if is_system(&table.rel) {
+        // A catalog has its keys in an order of its own, and the rows are the entries of the index that is not here.
+        let Some(index) = table.indexes.iter().find(|i| i.oid == rel.oid).cloned() else {
+            return Ok(None);
+        };
+        return fill(source, s, reader, &index).map(Some);
+    }
     let from = (&reader.kv, reader.at);
     let Some(mut index) = Index::open(s, &table.rel, rel, table.space, from)? else {
         return Ok(None);

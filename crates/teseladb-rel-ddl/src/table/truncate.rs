@@ -16,12 +16,13 @@ use teseladb_rel_catalog::{increment, is_system_class, lock};
 use teseladb_rel_core::ids::pg_class::*;
 use teseladb_rel_core::ids::pg_constraint::{CONFRELID, CONSTRAINT_FOREIGN, CONTYPE};
 use teseladb_rel_core::ids::pg_trigger::{TGRELID, TRIGGER_TYPE_TRUNCATE};
-use teseladb_rel_core::services::WaitPolicy;
+use teseladb_rel_core::services::{Built, WaitPolicy};
 use teseladb_rel_core::table_use::check_not_in_use;
 use teseladb_rel_core::{HashSet, Oid, Relation, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::foreign_import::TableTruncates;
 use teseladb_rel_nodes::{ACL_TRUNCATE, DropBehavior, Node, ObjectType, RangeVar, TruncateStmt};
 
+use crate::index::note_built;
 use crate::links::Links;
 use crate::rows::{class, constraint, forms, save};
 use crate::sequence;
@@ -212,20 +213,47 @@ fn with_triggers(s: &mut Session, tables: &[Oid]) -> SqlResult<Vec<Rc<Relation>>
     Ok(out)
 }
 
-/// Leaves a table empty, with its indexes. It asks nothing.
-pub(super) fn empty(s: &mut Session, table: Oid) -> SqlResult<()> {
+/// Takes the rows of a table and of its indexes away. It asks nothing. `None` for a table without rows of its own.
+fn take_rows(s: &mut Session, table: Oid) -> SqlResult<Option<Rc<Relation>>> {
     s.txn().lock_table(s, table, lock::ACCESS_EXCLUSIVE, WaitPolicy::Block)?;
     let relation = s.relation(table)?;
     if relation.kind == RELKIND_PARTITIONED_TABLE {
-        return Ok(());
+        return Ok(None);
     }
     s.store().truncate(s, &relation)?;
     increment(s)?;
-    let mut form = class(s, table)?;
+    Ok(Some(relation))
+}
+
+/// `heap_truncate` for a table: what was known of its size stays, except that its indexes are counted again.
+pub(super) fn empty_at_commit(s: &mut Session, table: Oid) -> SqlResult<()> {
+    let Some(relation) = take_rows(s, table)? else { return Ok(()) };
+    for index in &relation.indexes {
+        note_built(s, (table, *index), Some(Built { table: 0, index: 0 }))?;
+    }
+    Ok(())
+}
+
+/// Leaves a table empty, with its indexes. It asks nothing.
+fn empty(s: &mut Session, table: Oid) -> SqlResult<()> {
+    let relation = s.relation(table)?;
+    // One that goes with the transaction is emptied where it is, as at a commit.
+    if relation.kind != RELKIND_PARTITIONED_TABLE && s.store().is_new(s, &relation)? {
+        return empty_at_commit(s, table);
+    }
+    let Some(relation) = take_rows(s, table)? else { return Ok(()) };
+    for emptied in std::iter::once(&table).chain(&relation.indexes) {
+        forget_size(s, *emptied)?;
+    }
+    Ok(())
+}
+
+/// What was known of the size of a relation is no longer so: it has a new storage.
+fn forget_size(s: &mut Session, relation: Oid) -> SqlResult<()> {
+    let mut form = class(s, relation)?;
     if (form.relpages, form.reltuples, form.relallvisible) == (0, -1.0, 0) {
         return Ok(());
     }
-    // What was known of its size is no longer so.
     (form.relpages, form.reltuples, form.relallvisible) = (0, -1.0, 0);
     save(s, &form)
 }

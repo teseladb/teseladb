@@ -1,6 +1,7 @@
 //! Translated from commands/copyfrom.c and part of commands/copyfromparse.c of the reference (see NOTICE): the rows that
 //! come from a client or a file go into a table.
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use teseladb_rel_catalog::lsyscache::format_type_be;
@@ -9,7 +10,7 @@ use teseladb_rel_core::ids::{pg_class, pg_trigger, pg_type as t};
 use teseladb_rel_core::{
     Datum, FnCall, FnInfo, FnState, Oid, Relation, Row, Session, SqlError, SqlResult, states,
 };
-use teseladb_rel_nodes::pipeline::{Pipeline, RowSink};
+use teseladb_rel_nodes::pipeline::{MOST_WAITING, Pipeline, RowSink};
 use teseladb_rel_nodes::{CopyStmt, Node};
 use teseladb_sqlwire::rel::out;
 
@@ -78,6 +79,8 @@ pub(super) struct Reader {
     /// Those that the condition of the command left out.
     excluded: u64,
     place: Place,
+    /// The lines of the last rows that went to the table, which may wait there.
+    sent: VecDeque<u64>,
 }
 
 fn bad_file(message: impl Into<String>) -> SqlError {
@@ -242,7 +245,29 @@ impl Reader {
         }
         let lines = Lines::new(source, encoding);
         let (relation, place) = (relation.clone(), Place::Line);
-        Ok(Reader { relation, options, lines, columns, others, errors: 0, excluded: 0, place })
+        let sent = VecDeque::new();
+        let (errors, excluded) = (0, 0);
+        Ok(Reader { relation, options, lines, columns, others, errors, excluded, place, sent })
+    }
+
+    /// Whether a default can see which rows are written.
+    fn sees_rows(&self, s: &mut Session) -> SqlResult<bool> {
+        let given = self.columns.iter().filter_map(|c| c.default.as_ref());
+        for default in given.chain(self.others.iter().map(|(_, default)| default)) {
+            if teseladb_rel_exec::sees_rows(s, default)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Goes back to the line of a row that waited to be written, whose text is no longer there.
+    fn go_back(&mut self, sink: &dyn RowSink) {
+        let Some(behind) = sink.behind().and_then(|n| usize::try_from(n).ok()) else { return };
+        self.lines.valid = false;
+        if let Some(line) = self.sent.iter().nth_back(behind) {
+            self.lines.number = *line;
+        }
     }
 
     /// Says of an error where the data was being read.
@@ -611,6 +636,10 @@ pub fn copy(
         check_freeze(s, relation)?;
     }
     let mut sink = (s.slot::<Pipeline>().insert)(s, relation)?;
+    let looks = condition.map_or(Ok(false), |c| teseladb_rel_exec::sees_rows(s, c))?;
+    if looks || reader.sees_rows(s)? {
+        sink.write_each();
+    }
     let (mut processed, mut read) = (0, 0u64);
     loop {
         s.check()?;
@@ -623,6 +652,10 @@ pub fn copy(
             Some(rows) => processed += rows,
             None => break,
         }
+    }
+    if let Err(error) = sink.write_waiting(s) {
+        reader.go_back(sink.as_ref());
+        return Err(reader.within(error));
     }
     reader.tell(s, processed);
     tell_errors(s, &reader);
@@ -651,14 +684,14 @@ fn store_next(
             return Ok(Some(0));
         }
     }
+    if reader.sent.len() == MOST_WAITING {
+        reader.sent.pop_front();
+    }
+    reader.sent.push_back(reader.lines.number);
     match sink.row(s, &row) {
         Ok(stored) => Ok(Some(u64::from(stored))),
         Err(e) => {
-            // The keys are checked when some rows are written together, and then the line is not there to show it.
-            let of_index = [states::UNIQUE_VIOLATION, states::EXCLUSION_VIOLATION];
-            if of_index.contains(&e.code) && !sink.is_one_by_one() {
-                reader.lines.valid = false;
-            }
+            reader.go_back(sink);
             Err(e)
         }
     }

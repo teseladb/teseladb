@@ -3,8 +3,12 @@
 //! CA and the master key over TLS anchored at the CA's fingerprint, and joins over mTLS. A used
 //! or expired token, and a token with another fingerprint, end the start with a message naming
 //! the step and leave the data directory without a PKI; the token of a failed step 1 stays
-//! unspent.
+//! unspent. A connection cut before or after the token is used is asked again, by the same start
+//! and by the next one.
 
+#[cfg(target_os = "linux")]
+#[path = "common/cuts.rs"]
+mod cuts;
 #[cfg(target_os = "linux")]
 #[path = "common/procs.rs"]
 mod procs;
@@ -48,6 +52,19 @@ fn main() {
                 the_admin_command_issues_a_token_that_enrolls_a_node,
             ),
             ("a_node_logs_each_step_of_its_start", a_node_logs_each_step_of_its_start),
+            ("nodes_that_enroll_at_once_all_come_in", nodes_that_enroll_at_once_all_come_in),
+            (
+                "an_enrollment_cut_before_and_after_its_token_is_used_ends_by_itself",
+                an_enrollment_cut_before_and_after_its_token_is_used_ends_by_itself,
+            ),
+            (
+                "the_next_start_ends_an_enrollment_whose_answer_was_lost",
+                the_next_start_ends_an_enrollment_whose_answer_was_lost,
+            ),
+            (
+                "the_certificate_of_a_node_that_enrolls_names_its_advertised_host",
+                the_certificate_of_a_node_that_enrolls_names_its_advertised_host,
+            ),
         ],
         &[("member", |a| member_config(std::path::Path::new(a.param("pki").expect("pki="))))],
     );
@@ -113,19 +130,13 @@ fn args(data: &Path, log: &Path, join: &str, token: &str) -> Vec<String> {
         "start",
         "--admin-listen",
         "127.0.0.1:0",
-        // Several nodes on one machine: none opens the HTTP port of 019 nor the SQL ports of 025.
+        // Several nodes on one machine: none opens the port of HTTP nor that of SQL.
         "--http-port",
         "0",
         "--sql-port",
         "0",
-        "--bi-port",
-        "0",
-        "--flight-port",
-        "0",
         "--cores",
         "1",
-        "--port",
-        "0",
         "--peer-listen",
         "127.0.0.1:0",
         "--dbpath",
@@ -177,20 +188,32 @@ impl Drop for Started {
     }
 }
 
-/// Starts a node that enrolls and waits for its clients' port; it runs until dropped.
+/// The process of a node that enrolls.
 #[cfg(target_os = "linux")]
-fn enrolls(data: &Path, log: &Path, join: &str, token: &str) -> Started {
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_teseladb"))
-        .args(args(data, log, join, token))
+fn starts(args: &[String]) -> std::process::Child {
+    std::process::Command::new(env!("CARGO_BIN_EXE_teseladb"))
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap()
+}
+
+/// Starts a node that enrolls and waits for its administration port; it runs until dropped.
+#[cfg(target_os = "linux")]
+fn enrolls(data: &Path, log: &Path, join: &str, token: &str) -> Started {
+    enrolls_with(&args(data, log, join, token), log)
+}
+
+/// [`enrolls`] with these arguments.
+#[cfg(target_os = "linux")]
+fn enrolls_with(args: &[String], log: &Path) -> Started {
+    let mut child = starts(args);
     let until = Instant::now() + WAIT;
     loop {
         let text = std::fs::read_to_string(log).unwrap_or_default();
-        if text.contains("clients' port") {
+        if text.contains("administration port addr=") {
             break;
         }
         if let Some(status) = child.try_wait().unwrap() {
@@ -374,7 +397,11 @@ fn a_node_logs_each_step_of_its_start() {
     let join = first.peer_addr().to_string();
     let token = first.create_enroll_token(Duration::from_secs(3600)).unwrap();
     let log = d.0.join("n2.log");
-    let second = enrolls(&d.0.join("n2"), &log, &join, &token);
+    let mut args = args(&d.0.join("n2"), &log, &join, &token);
+    let sql = args.iter().position(|a| a == "--sql-port").unwrap();
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    args[sql + 1] = free.port().to_string();
+    let second = enrolls_with(&args, &log);
     let text = std::fs::read_to_string(&log).unwrap();
     let steps = [
         "enrolling with the cluster",
@@ -384,7 +411,7 @@ fn a_node_logs_each_step_of_its_start() {
         "joined the cluster",
         "starting the cores",
         "core started",
-        "listening for clients",
+        "listening for SQL",
         "waiting for the cluster to be ready",
         "node ready",
     ];
@@ -400,6 +427,112 @@ fn a_node_logs_each_step_of_its_start() {
     let encoded = token.strip_prefix(teseladb_server::enroll::TOKEN_PREFIX).expect("a token");
     let tail = &encoded[encoded.len() - 32..];
     assert!(!text.contains(encoded) && !text.contains(tail), "{text}");
+    drop(second);
+    first.stop();
+}
+
+/// Waits until `first` knows of `nodes` nodes.
+#[cfg(target_os = "linux")]
+fn has_nodes(first: &NodeProc, nodes: usize) {
+    let until = Instant::now() + WAIT;
+    while first.view(WAIT).is_none_or(|v| v.nodes.len() < nodes) {
+        assert!(Instant::now() < until, "{nodes} nodes never joined");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Four nodes with a token each start at the same moment: all of them come in.
+#[cfg(target_os = "linux")]
+fn nodes_that_enroll_at_once_all_come_in() {
+    const AT_ONCE: usize = 4;
+    let d = dir("at-once");
+    let first = member(&d.0.join("n1"));
+    let join = first.peer_addr().to_string();
+    let tokens: Vec<String> = (0..AT_ONCE)
+        .map(|_| first.create_enroll_token(Duration::from_secs(3600)).unwrap())
+        .collect();
+    let others: Vec<Started> = std::thread::scope(|s| {
+        let started: Vec<_> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, token)| {
+                let (data, log) = (d.0.join(format!("m{i}")), d.0.join(format!("m{i}.log")));
+                let join = &join;
+                s.spawn(move || enrolls(&data, &log, join, token))
+            })
+            .collect();
+        started.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    has_nodes(&first, AT_ONCE + 1);
+    drop(others);
+    first.stop();
+}
+
+/// The first connection is cut before the request and the second once the member answered, with the token used: the
+/// same start asks again and the node comes in with that token.
+#[cfg(target_os = "linux")]
+fn an_enrollment_cut_before_and_after_its_token_is_used_ends_by_itself() {
+    let d = dir("cut");
+    let first = member(&d.0.join("n1"));
+    let token = first.create_enroll_token(Duration::from_secs(3600)).unwrap();
+    let path = cuts::Path::to(first.peer_addr(), vec![cuts::Cut::AtOnce, cuts::Cut::Answer]);
+    let (data, log) = (d.0.join("n2"), d.0.join("n2.log"));
+    let second = enrolls(&data, &log, &path.at.to_string(), &token);
+    assert!(path.made() >= 2, "{} cuts", path.made());
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("asking again"), "{text}");
+    assert!(!data.join(pki::ENROLL_KEY).exists());
+    has_nodes(&first, 2);
+    drop(second);
+    first.stop();
+}
+
+/// A node that stops when its token was used and the answer lost comes in at the next start, with the same token and
+/// data directory; a node with another key does not.
+#[cfg(target_os = "linux")]
+fn the_next_start_ends_an_enrollment_whose_answer_was_lost() {
+    let d = dir("lost");
+    let first = member(&d.0.join("n1"));
+    let join = first.peer_addr().to_string();
+    let token = first.create_enroll_token(Duration::from_secs(3600)).unwrap();
+    let path = cuts::Path::to(first.peer_addr(), vec![cuts::Cut::Answer; 1000]);
+    let (data, log) = (d.0.join("n2"), d.0.join("n2.log"));
+    let mut cut = starts(&args(&data, &log, &path.at.to_string(), &token));
+    let until = Instant::now() + WAIT;
+    while path.made() == 0 {
+        assert!(Instant::now() < until, "no answer was cut");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cut.kill().unwrap();
+    cut.wait().unwrap();
+    assert!(pki::absent(&data) && data.join(pki::ENROLL_KEY).exists());
+    let (code, err) = fails(&d.0.join("n3"), &d.0.join("n3.log"), &join, &token);
+    assert_eq!(code, 1);
+    assert!(err.contains("already used") && err.contains("token create"), "{err}");
+    let second = enrolls(&data, &log, &join, &token);
+    assert!(!data.join(pki::ENROLL_KEY).exists());
+    has_nodes(&first, 2);
+    drop(second);
+    first.stop();
+}
+
+/// The certificate a member signs for a node names the host of `--advertise` and not the address it listens on.
+#[cfg(target_os = "linux")]
+fn the_certificate_of_a_node_that_enrolls_names_its_advertised_host() {
+    let d = dir("advertised");
+    let first = member(&d.0.join("n1"));
+    let token = first.create_enroll_token(Duration::from_secs(3600)).unwrap();
+    let (data, log) = (d.0.join("n2"), d.0.join("n2.log"));
+    let mut args = args(&data, &log, &first.peer_addr().to_string(), &token);
+    // `localhost` is a name of every certificate: this one is an address of the machine that is not.
+    args.extend(["--bind_ip", "0.0.0.0", "--advertise", "127.0.0.2"].map(str::to_owned));
+    let listen = args.iter().position(|a| a == "--peer-listen").unwrap() + 1;
+    args[listen] = "0.0.0.0:0".to_owned();
+    let second = enrolls_with(&args, &log);
+    let pem = std::fs::read_to_string(data.join(pki::NODE_CERT)).unwrap();
+    let cert = teseladb_x509::Certificate::from_pem_all(&pem).unwrap().remove(0);
+    assert_eq!(teseladb_x509::verify_hostname(&cert, "127.0.0.2"), Ok(()));
+    assert!(teseladb_x509::verify_hostname(&cert, "0.0.0.0").is_err());
     drop(second);
     first.stop();
 }

@@ -10,7 +10,7 @@ use teseladb_rel_catalog::dependency::{
 use teseladb_rel_catalog::describe::description;
 use teseladb_rel_catalog::forms::*;
 use teseladb_rel_catalog::object::ObjectAddress;
-use teseladb_rel_catalog::object::address::lock_object;
+use teseladb_rel_catalog::object::address::{lock_object, unlock_object};
 use teseladb_rel_catalog::{increment, lock};
 use teseladb_rel_core::ids::pg_largeobject;
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, states};
@@ -86,6 +86,25 @@ fn lock_owned(s: &mut Session, role: Oid, of: ObjectAddress, how: SharedType) ->
     Ok(is_there)
 }
 
+/// Locks a tablespace before its row changes, as who removes it does: the other way round they would wait for each other.
+/// False if it no longer depends on the role. It is true for any other object, which needs no lock here.
+fn lock_tablespace(
+    s: &mut Session,
+    role: Oid,
+    of: ObjectAddress,
+    how: SharedType,
+) -> SqlResult<bool> {
+    if of.catalog != PgTablespace::CATALOG {
+        return Ok(true);
+    }
+    lock_object(s, of, lock::ACCESS_SHARE)?;
+    let is_there = depends(s, role, of, how)?;
+    if !is_there {
+        unlock_object(s, of, lock::ACCESS_SHARE);
+    }
+    Ok(is_there)
+}
+
 /// `DROP OWNED`: what the roles own goes, and also the privileges they were given.
 pub(crate) fn drop_owned(s: &mut Session, stmt: &DropOwnedStmt) -> SqlResult<()> {
     let mut gone = Vec::new();
@@ -100,14 +119,9 @@ pub(crate) fn drop_owned(s: &mut Session, stmt: &DropOwnedStmt) -> SqlResult<()>
                     }
                 }
                 SharedType::Acl if !membership => {
-                    if of.catalog == PgTablespace::CATALOG {
-                        lock_object(s, of, lock::ACCESS_SHARE)?;
-                        if !depends(s, role, of, how)? {
-                            s.txn().unlock_table(s, of.object, lock::ACCESS_SHARE);
-                            continue;
-                        }
+                    if lock_tablespace(s, role, of, how)? {
+                        acl::remove_role(s, role, of.catalog, of.object)?;
                     }
-                    acl::remove_role(s, role, of.catalog, of.object)?;
                 }
                 SharedType::Acl | SharedType::Owner => {
                     let is_local = !teseladb_rel_catalog::dependency::is_shared(of.catalog);
@@ -137,7 +151,11 @@ pub(crate) fn reassign_owned(s: &mut Session, stmt: &ReassignOwnedStmt) -> SqlRe
     for role in roles {
         for (of, how) in dependents(s, role, "reassign ownership of")? {
             match how {
-                SharedType::Owner => give(s, of, role, to)?,
+                SharedType::Owner => {
+                    if lock_tablespace(s, role, of, how)? {
+                        give(s, of, role, to)?;
+                    }
+                }
                 SharedType::InitialAcl => acl::initial::replace_role(s, role, to, of)?,
                 SharedType::Acl | SharedType::Policy | SharedType::Tablespace => {}
             }

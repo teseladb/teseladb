@@ -8,7 +8,7 @@
 //!
 //! A third index runs a small graph model of level 2 on simulated inference threads that are slow
 //! and fail, and its searches rerank what they found with a small cross encoder (026 T330): every
-//! replica keeps the vectors the oracle computes on its own, and every `$rerank` gives the oracle's
+//! replica keeps the vectors the oracle computes on its own, and every reranking gives the oracle's
 //! scores in its order.
 
 use teseladb_sim::faults::FaultPlan;
@@ -78,17 +78,16 @@ fn with_the_provider_failing_seeds_1_to_12_keep_the_oracles_vectors() {
 
 /// 026 T330: with the inference threads of level 2 slow, busy and failing whole jobs, texts the
 /// graph model fails and nodes that go down while their jobs run, the graph index keeps the
-/// oracle's vectors on every replica and every `$rerank` of its searches the oracle's order and
-/// scores; without faults the graph index answers searches with `$rerank` (a liveness check of the
+/// oracle's vectors on every replica and every reranking of its searches the oracle's order and
+/// scores; without faults the graph index answers searches with reranking (a liveness check of the
 /// workload).
 /// 026 T351: a `search` index with an `autoEmbedSparse` field over a small sparse model, whose
 /// terms the leader expands on the inference threads and replicates as derived writes under the
 /// faults: every replica keeps the oracle's terms and weights, every `sparse` search ranks the
-/// committed documents at its mark as the oracle does, and its `$rankFusion` with the vector
-/// search of another index gives the oracle's order and scores. Without faults the sparse index
+/// committed documents at its mark as the oracle does. Without faults the sparse index
 /// answers searches (a liveness check of the workload).
 #[test]
-fn the_sparse_index_keeps_the_oracles_terms_and_answers_sparse_searches_and_their_fusion() {
+fn the_sparse_index_keeps_the_oracles_terms_and_answers_sparse_searches() {
     passes(FaultPlan::None, 3);
     for seed in [3, 8] {
         passes(FaultPlan::Default, seed);

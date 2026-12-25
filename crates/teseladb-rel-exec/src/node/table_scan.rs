@@ -18,38 +18,43 @@ use teseladb_rel_nodes::{
 use super::scan::{Rows, ScanNode, place_of, wanted_columns};
 use super::{ExecNode, Place};
 use crate::current::current_of;
-use crate::exchange::Share;
+use crate::exchange::{Part, Share};
 use crate::expr::{Context, Env, Program, place_of_tid};
-use crate::rows::step;
+use crate::rows::{Kept, step};
 use crate::state::{EState, Slot};
 
 /// A scan of a table without an index.
+///
+/// A repetition of it gives the same rows, because all of them are read at the same snapshot: only the parameters of the
+/// condition change, which is of the node. The reference has its pages in memory; here to read a row again is to ask the
+/// ranges for it and to decode it, so the rows are kept from the second time on, while they fit in `work_mem`.
 pub(super) struct TableRows {
     rel: Rc<Relation>,
     columns: Option<Vec<i16>>,
     scan: Option<Box<dyn RowScan>>,
+    /// The direction the scan was opened in.
+    opened: Direction,
     limit: u64,
     share: Share,
+    kept: Option<Kept<Slot>>,
+    /// Whether they did not fit.
+    is_large: bool,
 }
 
 impl TableRows {
     pub fn new(rel: Rc<Relation>, columns: Option<Vec<i16>>, share: Share) -> TableRows {
-        TableRows { rel, columns, scan: None, limit: 0, share }
+        let opened = Direction::Forward;
+        TableRows { rel, columns, scan: None, opened, limit: 0, share, kept: None, is_large: false }
     }
-}
 
-impl Rows for TableRows {
-    fn next(
-        &mut self,
-        s: &mut Session,
-        _: &Rc<EState>,
-        direction: Direction,
-    ) -> SqlResult<Option<Slot>> {
+    /// The next row of the store.
+    fn read(&mut self, s: &mut Session, direction: Direction) -> SqlResult<Option<Slot>> {
         let scan = match &mut self.scan {
             Some(scan) => scan,
             None => {
                 let (columns, limit) = (self.columns.clone(), self.limit);
                 let spec = ScanSpec { direction, columns, limit, ..ScanSpec::default() };
+                self.opened = direction;
                 self.scan.insert(self.share.open(s, &self.rel, spec)?)
             }
         };
@@ -61,13 +66,45 @@ impl Rows for TableRows {
         }
         Ok(None)
     }
+}
+
+impl Rows for TableRows {
+    fn next(
+        &mut self,
+        s: &mut Session,
+        _: &Rc<EState>,
+        direction: Direction,
+    ) -> SqlResult<Option<Slot>> {
+        if let Some(row) = self.kept.as_mut().and_then(|kept| kept.next(direction)) {
+            if let (Some(_), Some(scan)) = (row, &mut self.scan) {
+                scan.given_again(0, 1);
+            }
+            return Ok(row.cloned());
+        }
+        let row = self.read(s, direction)?;
+        if self.kept.as_mut().is_some_and(|kept| !kept.keep(row.as_ref(), Slot::size)) {
+            (self.kept, self.is_large) = (None, true);
+        }
+        Ok(row)
+    }
 
     fn rescan(&mut self, s: &mut Session, _: &Rc<EState>, _: &Bitmapset) -> SqlResult<()> {
         if self.share.moved() {
-            self.scan = None;
+            (self.scan, self.kept) = (None, None);
         }
         self.share.again();
-        self.scan.as_mut().map_or(Ok(()), |scan| scan.rescan(s, None))
+        let Some(scan) = &mut self.scan else { return Ok(()) };
+        if let Some(kept) = &mut self.kept {
+            kept.restart();
+            scan.given_again(1, 0);
+            return Ok(());
+        }
+        // The rows of a part are told apart by their number, and those of a scan backward start at its end.
+        let is_plain = self.share.part() == Part::WHOLE && self.opened == Direction::Forward;
+        if is_plain && !self.is_large {
+            self.kept = Some(Kept::new(s));
+        }
+        scan.rescan(s, None)
     }
 
     fn bound(&mut self, rows: Option<u64>) {

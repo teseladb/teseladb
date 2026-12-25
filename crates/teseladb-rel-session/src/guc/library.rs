@@ -17,6 +17,8 @@ use crate::stat::statements;
 
 /// Where a client that is not a superuser can load libraries from.
 const PLUGINS: &str = "$libdir/plugins/";
+/// The directory of the libraries.
+const LIBRARIES: &str = "$libdir";
 
 fn variable(setting: &'static Setting) -> SqlResult<Variable> {
     let context = Context::named(setting.context).ok_or_else(|| {
@@ -82,6 +84,14 @@ fn open(s: &mut Session, file: &str, restricted: bool) -> SqlResult<()> {
             let message = format!("access to library \"{file}\" is not allowed");
             return Err(SqlError::new(states::INSUFFICIENT_PRIVILEGE, message));
         }
+    }
+    // A name with a directory has no other macro at its start.
+    if file.starts_with('$')
+        && let Some((name, _)) = file.split_once('/')
+        && name != LIBRARIES
+    {
+        let message = format!("invalid macro name in path: {file}");
+        return Err(SqlError::new(states::INVALID_NAME, message));
     }
     if s.load_library(file)? {
         return Ok(());

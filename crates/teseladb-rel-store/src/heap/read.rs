@@ -3,10 +3,10 @@
 use std::rc::Rc;
 
 use teseladb_keys::rel::row::RowView;
-use teseladb_rel_core::services::{StoredRow, WriteOutcome};
+use teseladb_rel_core::services::{RowId, StoredRow, WriteOutcome};
 use teseladb_rel_core::{Session, SqlResult};
 
-use super::{ctid, row_id};
+use super::{KeptRows, ctid, row_id, split_id};
 use crate::key::corrupted;
 use crate::kv::{KvHandle, KvValue, ReadAt, See};
 use crate::large;
@@ -79,11 +79,39 @@ impl Reader {
     pub fn rows(&self, s: &mut Session, suffixes: &[Vec<u8>]) -> SqlResult<Vec<Option<StoredRow>>> {
         let keys: Vec<_> = suffixes.iter().map(|k| self.table.row_key(k)).collect();
         let values = self.kv.borrow_mut().get_many(&keys, self.at)?;
+        if let Some(kept) = KeptRows::of(s, self.table.rel.oid) {
+            let found = keys.iter().zip(&values).filter_map(|(k, v)| Some((k, v.as_ref()?)));
+            found.for_each(|(key, value)| kept.add(key, self.at, value));
+        }
         let read = |(suffix, value): (&Vec<u8>, Option<KvValue>)| match value {
             Some(value) => decode(s, self, suffix, &value),
             None => Ok(None),
         };
         suffixes.iter().zip(values).map(read).collect()
+    }
+
+    /// The rows that some identifiers say, each in its place. Those that the statement read at this moment are not read again.
+    pub fn placed(&self, s: &mut Session, ids: &[RowId]) -> SqlResult<Vec<Option<StoredRow>>> {
+        let kept = KeptRows::of(s, self.table.rel.oid);
+        let (mut out, mut missing, mut places) = (Vec::with_capacity(ids.len()), vec![], vec![]);
+        for id in ids {
+            let (version, suffix) = split_id(id)?;
+            let key = self.table.row_key(suffix);
+            let known = kept.as_ref().and_then(|kept| kept.read_at(&key, version, self.at));
+            if known.is_none() {
+                places.push(out.len());
+                missing.push(suffix.to_vec());
+            }
+            out.push(match known {
+                Some(value) => decode(s, self, suffix, &value)?,
+                None => None,
+            });
+        }
+        if !missing.is_empty() {
+            let read = self.rows(s, &missing)?;
+            places.into_iter().zip(read).for_each(|(at, row)| out[at] = row);
+        }
+        Ok(out)
     }
 
     /// The rows at several keys with their hidden numbers, each in its place.

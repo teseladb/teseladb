@@ -3,6 +3,10 @@
 
 use std::rc::Rc;
 
+use teseladb_rel_catalog::access_method::builtin_method;
+use teseladb_rel_catalog::lsyscache::{
+    get_opfamily_member_for_cmptype, get_ordering_op_properties,
+};
 use teseladb_rel_catalog::relcache::{index_predicate, statistics_objects};
 use teseladb_rel_core::array::Array;
 use teseladb_rel_core::ids::pg_attribute::ATTRIBUTE_GENERATED_VIRTUAL;
@@ -17,10 +21,10 @@ use teseladb_rel_core::relation::{ElementLayout, IndexInfo, Relation};
 use teseladb_rel_core::services::WaitPolicy;
 use teseladb_rel_core::{Datum, Oid, Session, SqlError, SqlResult};
 use teseladb_rel_nodes::partition::{need_partition_key, partition_desc, partition_qual};
-use teseladb_rel_nodes::{Bitmapset, Node, TargetEntry, Var, from_text};
+use teseladb_rel_nodes::{Bitmapset, CompareType, Node, TargetEntry, Var, from_text};
 use teseladb_rel_parse::rewrite::generation_expression;
 
-use super::catalog::not_null_is_valid;
+use super::catalog::unproved_not_nulls;
 use super::const_fold::eval_const_expressions;
 use super::expr::expr_type;
 use super::make::{ands_explicit, ands_implicit};
@@ -58,9 +62,10 @@ fn not_null_columns(p: &mut Planner<'_>, rel: &Relation) -> SqlResult<Bitmapset>
         return Ok(known.clone());
     }
     let mut columns = Bitmapset::new();
+    // One whose condition was not checked against the rows does not count.
+    let unproved = unproved_not_nulls(p.s, rel.oid)?;
     for (i, column) in rel.desc.attributes.iter().enumerate() {
-        // One whose condition was not checked against the rows does not count.
-        if column.not_null && !column.dropped && not_null_is_valid(p.s, rel.oid, i as i16 + 1)? {
+        if column.not_null && !column.dropped && !unproved.contains(&(i as i16 + 1)) {
             columns.insert(i + 1);
         }
     }
@@ -106,9 +111,10 @@ pub fn get_relation_info(
         let widths = Some((&mut rel.attr_widths[..], rel.min_attr));
         (rel.pages, rel.tuples, rel.allvisfrac) = estimate_rel_size(p.s, &table, widths)?;
         if p.st.glob.network.is_there() {
-            rel.ranges = p.s.store().placement(p.s, &table)?.leaders.len() as f64;
+            rel.ranges = p.s.store().about(p.s, &table)?.leaders.len() as f64;
         }
     }
+    rel.rel_parallel_workers = option_number(&table, "parallel_workers")?.unwrap_or(-1);
     // The indexes of a table that others inherit are not of its children.
     if !inhparent || partitioned {
         // Nobody can drop one while the plan that may read it is in use.
@@ -238,14 +244,16 @@ fn index_info(
     }
     let partitioned = index.kind == pg_class::RELKIND_PARTITIONED_INDEX;
     let mut extension = None;
-    let am = match (partitioned, AmRoutine::of(info.method)) {
+    let builtin = if partitioned { None } else { builtin_method(p.s, info.method)? };
+    let method = builtin.unwrap_or(info.method);
+    let am = match (partitioned, AmRoutine::of(method)) {
         // It has no entries: it only says what is unique.
         (true, _) => AmRoutine::default(),
         (false, Some(am)) => am,
         (false, None) => {
             let row = p.s.need(CacheId::Amoid, &[info.method.into()])?;
-            let method = extension_method(p.s, row.oid(pg_am::AMHANDLER)?)?;
-            AmRoutine::of_extension(extension.insert(method))
+            let of = extension_method(p.s, row.oid(pg_am::AMHANDLER)?)?;
+            AmRoutine::of_extension(extension.insert(of))
         }
     };
     let (mut opfamily, mut opcintype) = (Vec::new(), Vec::new());
@@ -267,6 +275,10 @@ fn index_info(
             all,
         )?));
     }
+    let sortopfamily = match ordered {
+        true => sort_families(p.s, info.method, &opfamily, &opcintype)?,
+        false => Vec::new(),
+    };
     let mut found = IndexOptInfo {
         indexoid: oid,
         reltablespace: index.row.oid(pg_class::RELTABLESPACE)?,
@@ -277,7 +289,7 @@ fn index_info(
         nkeycolumns: info.key_columns,
         indexkeys: info.columns.clone(),
         indexcollations: info.collations.clone(),
-        sortopfamily: if ordered { opfamily.clone() } else { Vec::new() },
+        sortopfamily,
         opfamily,
         opcintype,
         reverse_sort: flag(DESCENDING),
@@ -285,6 +297,7 @@ fn index_info(
         opclassoptions: vec![None; info.key_columns],
         canreturn: Vec::new(),
         relam: info.method,
+        method,
         indexprs,
         indpred,
         indextlist: Vec::new(),
@@ -311,9 +324,39 @@ fn index_info(
     Ok(Some(found))
 }
 
-/// The options an index was made with.
-fn options(index: &Relation) -> SqlResult<Vec<(String, String)>> {
-    index.row.get(pg_class::RELOPTIONS).map_or(Ok(Vec::new()), read_options)
+/// The families that say how an index orders: its own for a B-tree and, for a method that a client made, those that order by its
+/// `<` operators. Without one for each column the index gives no order.
+fn sort_families(
+    s: &mut Session,
+    method: Oid,
+    families: &[Oid],
+    types: &[Oid],
+) -> SqlResult<Vec<Oid>> {
+    if method == pg_am::BTREE_AM_OID {
+        return Ok(families.to_vec());
+    }
+    let mut found = Vec::with_capacity(families.len());
+    for (family, of) in families.iter().zip(types) {
+        let less = CompareType::CompareLt;
+        let operator = get_opfamily_member_for_cmptype(s, *family, *of, *of, less)?;
+        let orders =
+            if operator.is_valid() { get_ordering_op_properties(s, operator)? } else { None };
+        match orders {
+            Some((family, taken, compare)) if taken == *of && compare == less => found.push(family),
+            _ => return Ok(Vec::new()),
+        }
+    }
+    Ok(found)
+}
+
+/// The options a table or an index was made with.
+fn options(rel: &Relation) -> SqlResult<Vec<(String, String)>> {
+    rel.row.get(pg_class::RELOPTIONS).map_or(Ok(Vec::new()), read_options)
+}
+
+/// An option that is a whole number, if the relation has it.
+pub(super) fn option_number(rel: &Relation, name: &str) -> SqlResult<Option<i32>> {
+    Ok(options(rel)?.iter().find(|(given, _)| given == name).and_then(|(_, v)| v.parse().ok()))
 }
 
 /// The names and the values of an array of options.
@@ -331,7 +374,7 @@ pub fn read_options(given: &Datum) -> SqlResult<Vec<(String, String)>> {
 /// `index_can_return`: whether a column can be given back from the index.
 fn can_return(s: &mut Session, index: &IndexOptInfo, column: usize) -> SqlResult<bool> {
     let class = (index.opfamily.get(column), index.opcintype.get(column));
-    Ok(match index.relam {
+    Ok(match index.method {
         pg_am::BTREE_AM_OID => true,
         pg_am::SPGIST_AM_OID => match class {
             (Some(family), Some(of)) => {
@@ -443,7 +486,7 @@ fn shared_entries(
     table: &Relation,
     info: &IndexOptInfo,
 ) -> SqlResult<Option<f64>> {
-    if info.relam != pg_am::BTREE_AM_OID || info.ncolumns != info.nkeycolumns {
+    if info.method != pg_am::BTREE_AM_OID || info.ncolumns != info.nkeycolumns {
         return Ok(None);
     }
     let mut all = 1.0;
@@ -501,7 +544,7 @@ fn size_index(
     } else {
         pages
     };
-    if info.relam == pg_am::BTREE_AM_OID {
+    if info.method == pg_am::BTREE_AM_OID {
         // Above the pages with the entries there is a level for each time they do not go in one.
         let mut level = (info.pages - 1.0).max(1.0);
         info.tree_height = 0;

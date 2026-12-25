@@ -123,6 +123,8 @@ pub struct Driver<P, R> {
     views: Vec<SessionView>,
     /// What each node knows of its sessions and of the locks.
     known: BTreeMap<u32, Sessions<Deaf>>,
+    /// When each node that is not there crashed, by its clock, in microseconds.
+    gone: BTreeMap<u32, i64>,
     xids: XidTable,
     next_xid: u64,
     shipper: Shipper,
@@ -148,6 +150,7 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
             sessions: 0,
             views: Vec::new(),
             known: BTreeMap::new(),
+            gone: BTreeMap::new(),
             xids: XidTable::default(),
             next_xid: 3,
             shipper: Shipper::new(core),
@@ -194,7 +197,26 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
         for ask in self.known.values().next().map(|k| k.locks.strong()).unwrap_or_default() {
             own.locks.apply(ask, 0);
         }
+        // Nor does it know which changes of the schemas it missed.
+        own.misses();
         self.known.insert(node, own);
+        self.gone.remove(&node);
+        self.learn_changes(w);
+    }
+
+    /// The nodes that may have missed the notice of a change of a schema ask the others, which find them already.
+    fn learn_changes(&mut self, w: &World) {
+        let unsure: Vec<u32> =
+            self.known.iter().filter(|(_, k)| !k.hears()).map(|(n, _)| *n).collect();
+        for node in unsure {
+            let ask = PeerAsk::Told(u64::from(node) + 1);
+            let others = self.known.iter_mut().filter(|(n, _)| **n != node);
+            let answers = others.map(|(_, k)| k.answer(&ask, 0)).collect();
+            let gone = self.gone.values().max().copied();
+            if let Some(own) = self.known.get_mut(&node) {
+                own.learn(answers, gone, micros(w, node));
+            }
+        }
     }
 
     fn times(w: &World, node: u32) -> (Nanos, u64) {
@@ -287,6 +309,7 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
     pub fn on_turn(&mut self, w: &mut World, turn: usize, script: &mut dyn Script<P, R>) {
         if turn == ROUND as usize {
             next_round(w);
+            self.learn_changes(w);
             for at in 0..self.seats.len() {
                 match self.seats[at].as_ref().map(|s| matches!(s.state, State::Idle)) {
                     None => self.sit(w, at, script),
@@ -332,6 +355,7 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
             virtual_xid: (backend, 1),
             in_transaction: true,
             wait: None,
+            schema: Vec::new(),
         });
         self.seats[at] = Some(Seat { number, backend, node, session, state: State::Idle });
         self.go_on(w, at, step, script);
@@ -493,9 +517,14 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
             }
             Question::Peers(ask) => Answered::Peers(self.peers(&ask, wall)),
             Question::Changes(database) => {
-                Answered::Count(self.known.get(&node).map_or(0, |k| k.changes(database)))
+                Answered::Changes(self.known.get(&node)?.changes(database))
             }
             Question::Note(activity) => {
+                // A session with statements says which transaction it is in; another is in its only one.
+                self.view(number, |v| {
+                    v.virtual_xid = (backend, activity.transactions);
+                    v.in_transaction = activity.transaction != 0;
+                });
                 if let Some(known) = self.known.get_mut(&node) {
                     known.note(backend, |a| *a = *activity);
                 }
@@ -636,7 +665,7 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
     fn aside(&mut self, w: &mut World, at: usize, script: &mut dyn Script<P, R>) {
         let idle = self.seats[at].as_ref().filter(|s| matches!(s.state, State::Idle));
         let Some(known) = idle.and_then(|s| self.known.get(&s.node)) else { return };
-        if let Some(plan) = script.aside(w, at, &|database| known.changes(database)) {
+        if let Some(plan) = script.aside(w, at, &|database| known.changes(database).count) {
             self.answer(w, at, Answered::Plan(plan), script);
         }
     }
@@ -671,6 +700,7 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
     pub fn on_crash(&mut self, w: &mut World, node: u32, script: &mut dyn Script<P, R>) {
         self.hosts.remove(&node);
         self.known.remove(&node);
+        self.gone.insert(node, micros(w, node));
         self.shipper.on_crash(node);
         for at in 0..self.seats.len() {
             let Some(seat) = self.seats[at].take_if(|s| s.node == node) else { continue };
@@ -740,6 +770,11 @@ fn collect<P>(kind: &Kind, answers: Vec<Answer>) -> Answered<P> {
             }))
         }
     }
+}
+
+/// The clock of a node.
+fn micros(w: &World, node: u32) -> i64 {
+    w.wall_ms(node).cast_signed() * 1_000
 }
 
 fn next_round(w: &mut World) {

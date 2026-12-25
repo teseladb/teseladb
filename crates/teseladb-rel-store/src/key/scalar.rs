@@ -16,7 +16,7 @@ pub fn trimmed(bytes: &[u8]) -> &[u8] {
 }
 
 /// The classes of a `numeric`, in order.
-mod class {
+pub mod class {
     pub const MINUS_INFINITY: u8 = 0;
     pub const NEGATIVE: u8 = 1;
     pub const ZERO: u8 = 2;

@@ -23,6 +23,14 @@ pub enum Use {
 
 /// The models of a node. An unknown model, a limit and a missing permission are its errors.
 pub trait Models {
+    /// Waits, before a text goes to a model, until the database of the session may send one.
+    fn turn(&mut self, _: &mut Session) -> SqlResult<()> {
+        Ok(())
+    }
+
+    /// Counts, once a text has its vector, what it took to the database of the session.
+    fn paid(&mut self, _: &mut Session) {}
+
     /// How many numbers the vectors of a model have.
     fn dimensions(&mut self, model: &str) -> SqlResult<usize>;
     /// The vector of a text.
@@ -45,6 +53,15 @@ pub fn vector_field(column: &str) -> String {
     format!("{VECTOR_OF}{column}")
 }
 
+/// The vector of a text, when it is its turn.
+fn embedded(s: &mut Session, model: &str, text: &str, what_for: Use) -> SqlResult<Vec<f32>> {
+    let models = models(s)?;
+    models.borrow_mut().turn(s)?;
+    let vector = models.borrow_mut().embed(model, text, what_for)?;
+    models.borrow_mut().paid(s);
+    Ok(vector)
+}
+
 fn models(s: &mut Session) -> SqlResult<Rc<RefCell<dyn Models>>> {
     s.slot::<SessionModels>().0.clone().ok_or_else(|| {
         SqlError::new(states::FEATURE_NOT_SUPPORTED, "this server has no embedding models")
@@ -58,7 +75,7 @@ pub fn dimensions(s: &mut Session, model: &str) -> SqlResult<usize> {
 
 /// The vector of a text as a value of the search.
 pub fn vector(s: &mut Session, model: &str, text: &str, what_for: Use) -> SqlResult<Value> {
-    let vector = models(s)?.borrow_mut().embed(model, text, what_for)?;
+    let vector = embedded(s, model, text, what_for)?;
     Ok(Value::Array(vector.into_iter().map(|v| Value::Double(f64::from(v))).collect()))
 }
 
@@ -131,7 +148,7 @@ fn nearest(s: &mut Session, options: &Document, column: &str, model: &str) -> Sq
 /// `tesela_embed(model, input, for_query)`
 pub fn embed(s: &mut Session, c: &mut FnCall<'_>) -> SqlResult<Option<Datum>> {
     let what_for = if c.arg(2)?.as_bool()? { Use::Query } else { Use::Document };
-    let vector = models(s)?.borrow_mut().embed(c.arg_str(0)?, c.arg_str(1)?, what_for)?;
+    let vector = embedded(s, c.arg_str(0)?, c.arg_str(1)?, what_for)?;
     let layout = s.type_info(FLOAT4OID)?.layout;
     let values = vector.into_iter().map(|v| Some(v.into())).collect();
     Array::vector(FLOAT4OID, values).to_datum(layout).map(Some)

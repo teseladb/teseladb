@@ -121,23 +121,6 @@ pub fn stage_operators_with(
             inputs.len()
         )));
     }
-    // Faulty variant (lane STG), only in the build of that variant: partition 0 of a stage fed by another stage drops
-    // what that stage sent it; the simulator's `sql-exchange` workload catches the rows its chained statements miss.
-    #[cfg(teseladb_bug = "sql_chained_stage_loses_partition")]
-    let inputs: Vec<Node> = if spec.partition == 0 {
-        inputs
-            .into_iter()
-            .zip(&spec.inputs)
-            .map(|(node, input)| match input.source {
-                StageSource::Stage(_) => {
-                    Node::leaf(Box::new(BatchSource::new(node.op().schema(), Vec::new())))
-                }
-                StageSource::Leaf(_) => node,
-            })
-            .collect()
-    } else {
-        inputs
-    };
     let op: Box<dyn Operator> = match &spec.op {
         StageOp::FinalAggregate => {
             let source = spec.inputs.first().ok_or_else(|| bad("input"))?.source.spec();

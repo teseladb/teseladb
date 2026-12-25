@@ -1,11 +1,13 @@
 //! How a session says what it waits for and looks at whether the others wait for it (033 FR-007), whatever it waits for:
 //! the lock of another, or that the transactions of others end (031 FR-003).
 
+use std::cell::Cell;
+
 use teseladb_rel_core::services::{SchemaInUse, WaitPolicy};
 use teseladb_rel_core::{Session, SqlError, SqlResult, states};
 
 use crate::client::Waits;
-use crate::deadlock::{Blocker, SessionView, Verdict, Wait, look, look_at_once};
+use crate::deadlock::{Blocker, Older, SessionView, Verdict, Wait, look, look_at_once};
 use crate::locks::node::NodeAsk;
 use crate::locks::{Object, SHARE};
 use crate::port::Cluster;
@@ -18,6 +20,31 @@ pub(crate) const LONGEST_PAUSE_MS: u64 = 50;
 
 /// Puts a session before another one among those who wait for an object in its range.
 pub(crate) type Reorder<'a> = &'a dyn Fn(Object, u64, u64) -> SqlResult<()>;
+
+/// Which sessions are in the way of a wait that is not for a lock.
+#[derive(Clone, Copy)]
+pub enum Whom<'a> {
+    /// Those that meet a condition, while their transactions go on.
+    Those(&'a dyn Fn(&SessionView) -> bool),
+    /// Those that work at older versions of the schema than the one there is here each time.
+    Older(&'a Cell<Older>),
+}
+
+impl Whom<'_> {
+    fn older(self) -> Option<Older> {
+        match self {
+            Whom::Those(_) => None,
+            Whom::Older(older) => Some(older.get()),
+        }
+    }
+
+    fn picks(self, view: &SessionView) -> bool {
+        match self {
+            Whom::Those(meet) => meet(view),
+            Whom::Older(older) => view.works_at(older.get()),
+        }
+    }
+}
 
 /// The wait in course.
 #[derive(Debug, Default)]
@@ -100,8 +127,8 @@ fn obey(cluster: &dyn Cluster, verdict: Verdict, reorder: Reorder<'_>) -> SqlRes
 }
 
 impl Txns {
-    /// Waits while something is so because of some sessions. Those that `by` picks are in its way for the detector of
-    /// deadlocks. `lock_timeout` counts as in the wait for a lock.
+    /// Waits while something is so because of some sessions, which are in its way for the detector of deadlocks and for
+    /// `pg_blocking_pids`. `lock_timeout` counts as in the wait for a lock.
     ///
     /// # Errors
     ///
@@ -109,7 +136,7 @@ impl Txns {
     pub fn wait_while(
         &self,
         s: &mut Session,
-        by: &dyn Fn(&SessionView) -> bool,
+        by: Whom<'_>,
         still: &mut dyn FnMut(&mut Session) -> SqlResult<bool>,
     ) -> SqlResult<()> {
         s.slot::<SchemaInUse>().let_go();
@@ -123,7 +150,7 @@ impl Txns {
         &self,
         s: &mut Session,
         stall: &mut Stall,
-        by: &dyn Fn(&SessionView) -> bool,
+        by: Whom<'_>,
         still: &mut dyn FnMut(&mut Session) -> SqlResult<bool>,
     ) -> SqlResult<()> {
         let cluster = self.cluster();
@@ -139,13 +166,16 @@ impl Txns {
                 looks = at + SLICE_MS;
                 let there = cluster.sessions()?;
                 let me = cluster.session();
-                let those: Vec<_> = there.iter().filter(|v| v.session != me && by(v)).collect();
+                let those: Vec<_> =
+                    there.iter().filter(|v| v.session != me && by.picks(v)).collect();
                 if let Some(first) = those.first() {
                     let object = Object::Virtual { xid: first.virtual_xid };
                     let mut on: Vec<_> =
                         those.iter().map(|v| (Blocker::Session(v.session), false)).collect();
                     on.sort_unstable();
-                    let wait = Wait { object, mode: SHARE, on, since_ms: began, dying: false };
+                    let older = by.older();
+                    let wait =
+                        Wait { object, mode: SHARE, on, since_ms: began, dying: false, older };
                     // Nobody waits in a range for the end of a transaction.
                     stall.turn(&**cluster, at, wait, waits, &|_, _, _| Ok(()))?;
                 } else {

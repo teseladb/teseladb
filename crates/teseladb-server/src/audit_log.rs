@@ -14,15 +14,17 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 use teseladb_auth::audit::{
     AuditType, Auditor, Client, Config, Destination, Event, Options, ProcessInfo,
 };
 use teseladb_auth::audit_crypt::AuditEncryption;
+use teseladb_auth::audit_param::audit_configure;
+use teseladb_auth::users::UserName;
 use teseladb_bson::Document;
-use teseladb_wire::commands::audit::{Audit, SharedAuditor, Sink};
 
+use crate::cluster_parameters::{self, Settings};
 use crate::outlet::dest::{FileDest, StreamDest, SyslogDest};
 use crate::outlet::{Dest, Outlet};
 
@@ -34,6 +36,18 @@ const SYSLOG_SOCKETS: [&str; 2] = ["/dev/log", "/var/run/syslog"];
 const SYSLOG_PRIORITY: u8 = 14;
 /// Name the messages carry in the system log.
 const SYSLOG_TAG: &str = "teseladb";
+
+/// What a node records and how, shared by its shards and replaced as a whole when the configuration changes.
+type SharedAuditor = Arc<RwLock<Auditor>>;
+
+/// Events that wait for who did them.
+pub type Pending = Vec<(AuditType, Document)>;
+
+/// The client of the events that a user of the administration port causes; without one it is a node of the cluster.
+#[must_use]
+pub fn on_account_of(user: Option<&UserName>) -> Client {
+    Client { users: user.into_iter().cloned().collect(), ..Client::system([0; 16]) }
+}
 
 /// The audit options as given (`auditLog.*` of the configuration file or the command line).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -147,8 +161,8 @@ impl Target {
 #[derive(Clone)]
 struct Shared(Outlet);
 
-impl Sink for Shared {
-    fn write(&mut self, bytes: &[u8]) {
+impl Shared {
+    fn write(&self, bytes: &[u8]) {
         // A message that cannot be written is lost with the device; the node goes on, as the
         // log does.
         self.0.push(bytes);
@@ -300,9 +314,49 @@ impl AuditLog {
         self.sink.0.flush();
     }
 
-    /// The audit log of the node's commands: the same auditor and destination.
-    pub fn for_node(&self) -> Audit {
-        Audit::new(Arc::clone(&self.auditor), Box::new(self.sink.clone()))
+    fn auditor(&self) -> RwLockReadGuard<'_, Auditor> {
+        self.auditor.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the filter can change while the node runs (`--auditRuntimeConfiguration`).
+    #[must_use]
+    pub fn changes_while_it_runs(&self) -> bool {
+        self.auditor().config().runtime
+    }
+
+    /// Records what a client did, with its result.
+    pub fn record(&self, client: &Client, ts_ms: u64, events: &Pending, result: i32) {
+        let ts_ms = i64::try_from(ts_ms).unwrap_or(i64::MAX);
+        for (atype, param) in events {
+            let event = Event { atype: *atype, ts_ms, param: param.clone(), result };
+            let bytes = self.auditor().render(&event, client);
+            if let Some(bytes) = bytes {
+                self.sink.0.push(&bytes);
+            }
+        }
+    }
+
+    /// Takes the filter that the cluster has now, once for each change of it, on a node that lets it change.
+    pub fn follow(&self, settings: &Settings, ts_ms: u64) {
+        if !self.changes_while_it_runs() {
+            return;
+        }
+        let Some(new) = cluster_parameters::audit::filter(settings) else { return };
+        let previous = {
+            let mut auditor = self.auditor.write().unwrap_or_else(PoisonError::into_inner);
+            if auditor.runtime_version() == Some(new.changed_at) {
+                return;
+            }
+            let previous = auditor.config().filter_doc.clone().unwrap_or_default();
+            let successes = auditor.config().authorization_success;
+            // Checked when it was set: one that a later version does not know leaves the last one.
+            if auditor.configure(&new.filter, successes, new.changed_at).is_err() {
+                return;
+            }
+            previous
+        };
+        let events = vec![(AuditType::AuditConfigure, audit_configure(previous, new.filter))];
+        self.record(&Client::system([0; 16]), ts_ms, &events, 0);
     }
 
     /// Records an event of the node itself (`startup`, `shutdown`).
@@ -423,7 +477,6 @@ mod tests {
         let log =
             AuditLog::open(&opts(Destination::File, Some(path.clone()), None)).unwrap().unwrap();
         assert!(format!("{log:?}").contains("AuditLog") && log == log.clone());
-        assert!(format!("{:?}", log.for_node()).contains("Audit"));
         log.system(AuditType::Startup, Document::new());
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains(r#""atype" : "startup""#), "{text}");
@@ -469,5 +522,48 @@ mod tests {
         assert!(msg.starts_with("<14>teseladb: {"), "{msg}");
         assert!(msg.contains(r#""atype" : "startup""#), "{msg}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_filter_of_the_cluster_reaches_what_the_node_records() {
+        let dir = std::env::temp_dir().join(format!("teseladb-follow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |name: &str, runtime: bool| {
+            let path = dir.join(name).to_str().unwrap().to_owned();
+            let mut o = opts(Destination::File, Some(path.clone()), None);
+            o.runtime_configuration = runtime;
+            (AuditLog::open(&o).unwrap().unwrap(), path)
+        };
+        let set = |atype: &str, n: u32| {
+            let filter = Document::new().with("atype", atype);
+            let time = teseladb_bson::Value::Timestamp { time: 7, increment: n };
+            let value = Document::new().with("clusterParameterTime", time).with("filter", filter);
+            let key = [teseladb_meta::command::CLUSTER_PARAMETER_PREFIX, b"auditConfig"].concat();
+            Settings::from([(key, value.to_bytes().unwrap())])
+        };
+        let (client, left) = (Client::system([1; 16]), vec![(AuditType::Logout, Document::new())]);
+        let count = |path: &str, what: &str| {
+            let what = format!("\"{what}\"");
+            // An `auditConfigure` has filters inside, which name types too: the first one of a line is its own.
+            let own = |line: &&str| line.split("\"atype\" : ").nth(1).unwrap().starts_with(&what);
+            std::fs::read_to_string(path).unwrap().lines().filter(own).count()
+        };
+
+        let (log, path) = open("runtime.json", true);
+        log.record(&client, 1, &left, 0);
+        log.follow(&set("sqlStatement", 1), 2);
+        log.record(&client, 3, &left, 0);
+        log.follow(&set("sqlStatement", 1), 4);
+        log.follow(&set("logout", 2), 5);
+        log.record(&client, 6, &left, 0);
+        log.flush();
+        assert_eq!(count(&path, "logout"), 2, "the filter between them left one out");
+        assert_eq!(count(&path, "auditConfigure"), 2, "once for each change");
+
+        let (log, path) = open("fixed.json", false);
+        log.follow(&set("sqlStatement", 1), 2);
+        log.record(&client, 3, &left, 0);
+        log.flush();
+        assert_eq!((count(&path, "logout"), count(&path, "auditConfigure")), (1, 0));
     }
 }

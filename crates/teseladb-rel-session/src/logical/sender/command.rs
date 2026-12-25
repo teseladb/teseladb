@@ -50,7 +50,7 @@ const FIRST: [&str; 10] = [
 
 /// The value of an option.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Arg {
+pub(crate) enum Arg {
     /// None was given.
     None,
     Text(String),
@@ -58,11 +58,11 @@ pub(super) enum Arg {
 }
 
 /// An option with its value.
-pub(super) type Opt = (String, Arg);
+pub(crate) type Opt = (String, Arg);
 
 impl Arg {
     /// `defGetString`.
-    pub(super) fn text(&self, name: &str) -> SqlResult<String> {
+    pub(crate) fn text(&self, name: &str) -> SqlResult<String> {
         match self {
             Arg::None => Err(syntax(format!("{name} requires a parameter"))),
             Arg::Text(text) => Ok(text.clone()),
@@ -71,7 +71,7 @@ impl Arg {
     }
 
     /// `defGetBoolean`.
-    pub(super) fn bool(&self, name: &str) -> SqlResult<bool> {
+    pub(crate) fn bool(&self, name: &str) -> SqlResult<bool> {
         let given = match self {
             Arg::None | Arg::Number(1) => Some(true),
             Arg::Number(0) => Some(false),
@@ -88,7 +88,7 @@ impl Arg {
 
 /// A command.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Command {
+pub(crate) enum Command {
     IdentifySystem,
     ReadSlot(String),
     BaseBackup,
@@ -120,7 +120,7 @@ pub(super) enum Command {
 
 impl Command {
     /// Its tag.
-    pub(super) fn tag(&self) -> &'static str {
+    pub(crate) fn tag(&self) -> &'static str {
         match self {
             Command::IdentifySystem => "IDENTIFY_SYSTEM",
             Command::ReadSlot(_) => "READ_REPLICATION_SLOT",
@@ -434,7 +434,7 @@ impl<'a> Parser<'a> {
 }
 
 /// Reads a command, or nothing if the text is not one of these.
-pub(super) fn parse(s: &Session, text: &str) -> SqlResult<Option<Command>> {
+pub(crate) fn parse(s: &Session, text: &str) -> SqlResult<Option<Command>> {
     let mut parser = Parser::new(s, text);
     match parser.token()? {
         Token::Word(first) if FIRST.contains(&first) => parser.command(first).map(Some),

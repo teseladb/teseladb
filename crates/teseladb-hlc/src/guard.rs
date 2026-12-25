@@ -4,7 +4,7 @@
 //! the voters, a wall clock that jumped against the monotonic one, or a report out of margin, and
 //! it stops leading and assigning marks at once.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use teseladb_types::{Nanos, NodeId};
 
@@ -18,17 +18,35 @@ pub fn may_lead(offset_ms: i64) -> bool {
     offset_ms.abs() <= MAX_CLOCK_OFFSET_MS
 }
 
+/// Whether what was heard at `at` still counts at `now`.
+fn counts(at: Nanos, now: Nanos) -> bool {
+    now.0.saturating_sub(at.0) <= PEER_WINDOW.0
+}
+
 /// This node's clock against its peers', from the Raft heartbeats of the last second.
+///
+/// A sample is the true offset plus the time its frame took to arrive and be read, which is never negative. So the
+/// least of a peer's samples in the window is the nearest to the truth, and one late frame, of a machine with too much
+/// to do, says nothing of the clock.
 #[derive(Clone, Debug, Default)]
 pub struct PeerClocks {
-    samples: BTreeMap<NodeId, (i64, Nanos)>,
+    /// For each peer, the samples of the window that may still be its least: each one is later and greater than the one
+    /// before.
+    samples: BTreeMap<NodeId, VecDeque<(i64, Nanos)>>,
 }
 
 impl PeerClocks {
     /// A frame from voter `peer` at `now`: this node's clock minus the peer's, as
     /// [`ClockGuard::observe`] measures it.
     pub fn observe(&mut self, peer: NodeId, offset_ms: i64, now: Nanos) {
-        self.samples.insert(peer, (offset_ms, now));
+        let of_peer = self.samples.entry(peer).or_default();
+        while of_peer.back().is_some_and(|(o, _)| *o >= offset_ms) {
+            of_peer.pop_back();
+        }
+        while of_peer.front().is_some_and(|(_, at)| !counts(*at, now)) {
+            of_peer.pop_front();
+        }
+        of_peer.push_back((offset_ms, now));
     }
 
     /// This node's offsets from the clocks heard in the last second, and its own zero, sorted:
@@ -38,7 +56,7 @@ impl PeerClocks {
         let mut recent: Vec<i64> = self
             .samples
             .values()
-            .filter(|(_, at)| now.0.saturating_sub(at.0) <= PEER_WINDOW.0)
+            .filter_map(|s| s.iter().find(|(_, at)| counts(*at, now)))
             .map(|(o, _)| *o)
             .collect();
         if !recent.is_empty() {
@@ -112,9 +130,9 @@ impl ClockGuard {
     /// A frame from voter `peer`, sent when its wall clock read `peer_wall_ms`, arrived when this
     /// node's read `wall_ms` (both as of each core's last tick). The sample is the arrival minus
     /// the sending time: the true offset plus the frame's flight, which nothing discounts, since
-    /// one frame carries no round trip. The sample is off by at most that flight plus a tick
-    /// on each side; on the networks the margin assumes (D-004) that is far below
-    /// [`MAX_CLOCK_OFFSET_MS`]. A clock of 0 is not known yet (a core before its first tick) and says
+    /// one frame carries no round trip. The least sample of the last second counts, off by the flight of
+    /// the fastest frame plus a tick on each side; on the networks the margin assumes (D-004) that is far
+    /// below [`MAX_CLOCK_OFFSET_MS`]. A clock of 0 is not known yet (a core before its first tick) and says
     /// nothing.
     pub fn observe(&mut self, peer: NodeId, peer_wall_ms: u64, wall_ms: u64, now: Nanos) {
         if peer_wall_ms == 0 || wall_ms == 0 {
@@ -147,7 +165,7 @@ impl ClockGuard {
     /// alone, so that a cluster whose nodes all hear nobody still elects a leader.
     pub fn vouched(&self, now: Nanos) -> bool {
         let peers = self.peers.median(now).map(|_| self.peers.in_margin(now));
-        let recent = |at: Nanos| now.0.saturating_sub(at.0) <= PEER_WINDOW.0;
+        let recent = |at| counts(at, now);
         let report = self.report.filter(|(_, at)| recent(*at)).map(|(o, _)| may_lead(o));
         match (peers, report) {
             (None, None) => self.vouched,
@@ -164,7 +182,7 @@ impl ClockGuard {
 
     /// Whether this node may lead and assign marks now.
     pub fn in_margin(&self, now: Nanos) -> bool {
-        let recent = |at: Nanos| now.0.saturating_sub(at.0) <= PEER_WINDOW.0;
+        let recent = |at| counts(at, now);
         let jumped = self.jumped.is_some_and(recent);
         let reported_out = self.report.is_some_and(|(o, at)| recent(at) && !may_lead(o));
         // A wall clock that went back stays aside until it passes the highest time it read while

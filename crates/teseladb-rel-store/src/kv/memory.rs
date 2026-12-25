@@ -71,6 +71,8 @@ pub struct MemoryKv {
     blocks: Rc<RefCell<Option<(Vec<Kind>, usize)>>>,
     /// The pages of work given.
     worked: Rc<Cell<usize>>,
+    /// The batches written, and those of locks: each is an entry of the log.
+    batches: Rc<Cell<usize>>,
     derived: Rc<Derived>,
     /// Where the ranges are, once a test says it.
     parts: Rc<RefCell<Vec<KvPart>>>,
@@ -189,6 +191,11 @@ impl MemoryKv {
         self.worked.take()
     }
 
+    /// The batches written so far, those of locks too.
+    pub fn batches(&self) -> usize {
+        self.batches.get()
+    }
+
     /// Gives the rows of a table by columns from now on, in blocks of so many. Its columns are of these kinds.
     pub fn keep_blocks(&self, kinds: Vec<Kind>, rows: usize) {
         *self.blocks.borrow_mut() = Some((kinds, rows));
@@ -280,6 +287,15 @@ impl MemoryKv {
         let (hit, dirtied) = (hit as u64, dirtied as u64);
         let more = BlockUsage { hit, dirtied, ..BlockUsage::default() };
         self.used.set(self.used.get().plus(Usage { shared: more, ..Usage::default() }));
+    }
+
+    /// Whether a transaction has written or locked a key of a batch.
+    fn holds(&self, txn: u64, batch: &WriteBatch) -> bool {
+        let state = self.state.borrow();
+        let held = |k: &Key| {
+            k.writer.iter().map(|w| w.0).chain(k.locks.iter().map(|l| l.0)).any(|t| t == txn)
+        };
+        batch.ops.iter().filter_map(|op| state.keys.get(&op.key)).any(held)
     }
 
     fn is_open(&self, txn: u64) -> bool {
@@ -511,7 +527,17 @@ impl Kv for MemoryKv {
         Ok(Some(Box::new(Pages { kv, at, left: Some(span), program, rows })))
     }
 
-    fn write(&mut self, batch: WriteBatch) -> SqlResult<KvWrite> {
+    fn write(&mut self, mut batch: WriteBatch) -> SqlResult<KvWrite> {
+        self.batches.set(self.batches.get() + 1);
+        if std::mem::take(&mut batch.apart) && !self.holds(batch.at.txn, &batch) {
+            batch.at.txn = self.begin();
+            let (txn, written) = (batch.at.txn, self.write(batch));
+            match &written {
+                Ok(KvWrite::Done(_)) => self.commit(txn),
+                _ => self.rollback(txn, 0),
+            }
+            return written;
+        }
         for (op, write) in batch.ops.iter().enumerate() {
             if !self.acquire(&write.key, batch.at.txn, write.lock, batch.wait)? {
                 return Ok(KvWrite::Blocked { op });
@@ -533,6 +559,7 @@ impl Kv for MemoryKv {
         mode: RowLock,
         wait: WaitPolicy,
     ) -> SqlResult<Vec<LockOutcome>> {
+        self.batches.set(self.batches.get() + 1);
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
             if !self.acquire(key, at.txn, mode, wait)? {
@@ -544,6 +571,15 @@ impl Kv for MemoryKv {
             out.push(LockOutcome::Locked);
         }
         Ok(out)
+    }
+
+    fn unlock(&mut self, key: &[u8], at: ReadAt) -> SqlResult<()> {
+        if let Some(key) = self.state.borrow_mut().keys.get_mut(key)
+            && let Some(last) = key.locks.iter().rposition(|(txn, ..)| *txn == at.txn)
+        {
+            key.locks.remove(last);
+        }
+        Ok(())
     }
 
     fn wait_for(&mut self, _: ReadAt, txn: u64, wait: WaitPolicy) -> SqlResult<bool> {
@@ -578,7 +614,7 @@ impl Kv for MemoryKv {
     fn stats(&mut self, span: &Span) -> SqlResult<SpanStats> {
         let rows = self.dump(span);
         let bytes = rows.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum();
-        Ok(SpanStats { leaders: vec![1], keys: rows.len() as u64, bytes })
+        Ok(SpanStats { leaders: vec![1], here: 1, keys: rows.len() as u64, bytes })
     }
 
     fn parts(&mut self, _: &Span) -> SqlResult<Vec<KvPart>> {

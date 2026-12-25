@@ -36,7 +36,7 @@ use self::format::{Format, Output};
 use self::node::{Writer, children, plan_of, planned};
 use self::serialize::{Metrics, Serializer};
 use self::state::{Options, Serialize, options};
-use self::subplans::subplans;
+use self::subplans::{Ready, subplans};
 use self::usage::{buffers, has_buffers, memory, millis};
 
 /// What it took to make a plan.
@@ -408,7 +408,7 @@ impl Explain<'_> {
         let missing = || SqlError::internal("a statement to explain has no plan");
         let mut root = stmt.plan_tree.as_ref().ok_or_else(missing)?;
         let mut used = Bitmapset::new();
-        mark_used(s, stmt, report, root, self.o.analyze, &mut used)?;
+        mark_used(s, stmt, report, root, Ready::new(&self.o, stmt), &mut used)?;
         let open = s.slot::<Explaining>().texts;
         let texts = open(s, stmt, &used)?;
         // The table of the groups is not one that has columns of its own.
@@ -470,7 +470,7 @@ fn mark_used(
     stmt: &PlannedStmt,
     report: &Report,
     node: &Node,
-    runs: bool,
+    ready: Ready<'_>,
     used: &mut Bitmapset,
 ) -> SqlResult<()> {
     s.check_stack()?;
@@ -522,11 +522,11 @@ fn mark_used(
     let nothing = Default::default();
     let did = report.nodes.get(&plan.plan_node_id).unwrap_or(&nothing);
     for (_, child) in children(node, did) {
-        mark_used(s, stmt, report, child, runs, used)?;
+        mark_used(s, stmt, report, child, ready, used)?;
     }
-    for sub in plan.init_plan.iter().chain(&subplans(node, runs)) {
+    for sub in plan.init_plan.iter().chain(&subplans(node, ready)) {
         if let Node::SubPlan(sub) = sub {
-            mark_used(s, stmt, report, planned(stmt, sub)?, runs, used)?;
+            mark_used(s, stmt, report, planned(stmt, sub)?, ready, used)?;
         }
     }
     Ok(())

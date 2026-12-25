@@ -10,10 +10,10 @@ use teseladb_range::host::{RangeError, TxnOp};
 use teseladb_rel_core::{SqlError, SqlResult, states};
 
 use crate::authz_lease::DEADLINE_SKEW;
-use crate::backend::NodeHandle;
 use crate::data::{DataReply, DataReq};
 use crate::data_wire::{RemoteReply, RemoteReq};
 use crate::logic::NodeMsg;
+use crate::node_handle::NodeHandle;
 
 /// How long a request may take, with those that take its place.
 pub(super) const DEADLINE: Duration = Duration::from_secs(30);

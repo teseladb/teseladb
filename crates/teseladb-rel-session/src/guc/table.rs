@@ -61,6 +61,17 @@ pub enum Context {
 }
 
 impl Context {
+    /// All of them.
+    pub(super) const ALL: [Context; 7] = [
+        Context::Internal,
+        Context::Postmaster,
+        Context::Sighup,
+        Context::SuBackend,
+        Context::Backend,
+        Context::Suset,
+        Context::Userset,
+    ];
+
     /// Its name in the view of the settings.
     pub fn name(self) -> &'static str {
         match self {
@@ -76,16 +87,7 @@ impl Context {
 
     /// The context with a name.
     pub fn named(name: &str) -> Option<Context> {
-        let all = [
-            Context::Internal,
-            Context::Postmaster,
-            Context::Sighup,
-            Context::SuBackend,
-            Context::Backend,
-            Context::Suset,
-            Context::Userset,
-        ];
-        all.into_iter().find(|c| c.name() == name)
+        Context::ALL.into_iter().find(|c| c.name() == name)
     }
 }
 
@@ -124,6 +126,24 @@ pub enum Source {
 }
 
 impl Source {
+    /// All of them.
+    pub(super) const ALL: [Source; 14] = [
+        Source::Default,
+        Source::DynamicDefault,
+        Source::EnvVar,
+        Source::File,
+        Source::Argv,
+        Source::Global,
+        Source::Database,
+        Source::User,
+        Source::DatabaseUser,
+        Source::Client,
+        Source::Override,
+        Source::Interactive,
+        Source::Test,
+        Source::Session,
+    ];
+
     /// Its name in the view of the settings.
     pub fn name(self) -> &'static str {
         match self {

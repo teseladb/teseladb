@@ -15,11 +15,11 @@ failed=0
 fixture() {
   local dir=$WORK/$1
   mkdir -p "$dir/scripts" "$dir/crates/teseladb-sqlplan/src/expr" "$dir/crates/teseladb-sqlplan/tests" \
-    "$dir/crates/teseladb-sql/src"
+    "$dir/crates/teseladb-sqlwire/src"
   cp "$SCRIPT" "$dir/scripts/check-sql-import.sh"
   printf 'pub mod expr;\n' > "$dir/crates/teseladb-sqlplan/src/lib.rs"
   printf 'pub fn f() {}\n' > "$dir/crates/teseladb-sqlplan/src/expr/mod.rs"
-  printf 'pub fn own() {}\n' > "$dir/crates/teseladb-sql/src/lib.rs"
+  printf 'pub fn own() {}\n' > "$dir/crates/teseladb-sqlwire/src/lib.rs"
   printf 'brought\tcrates/teseladb-sqlplan/src/lib.rs\nbrought\tcrates/teseladb-sqlplan/src/expr/mod.rs\n' \
     > "$dir/scripts/sql-import-files.txt"
   printf 'plan 0123456789abcdef0123456789abcdef01234567 1.0.0\n' > "$dir/scripts/sql-import.txt"
@@ -66,7 +66,7 @@ printf 'plan 0123 1.0.0\n' > "$d/scripts/sql-import.txt"
 expect "a pin that is not a commit" "$d" 1 "sql-import.txt:1: "
 
 d=$(fixture other)
-printf 'pub fn i() {}\n' > "$d/crates/teseladb-sql/src/more.rs"
+printf 'pub fn i() {}\n' > "$d/crates/teseladb-sqlwire/src/more.rs"
 expect "a crate of its own is not listed" "$d" 0 "^check-sql-import: OK$"
 
 echo "check_sql_import_test: $passed passed, $failed failed"

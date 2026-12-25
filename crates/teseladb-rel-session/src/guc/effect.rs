@@ -9,7 +9,7 @@ use crate::encoding::Encoding;
 use crate::{channel, prepare};
 
 /// The severity a level has by its name.
-fn severity(name: &str) -> Severity {
+pub(crate) fn severity(name: &str) -> Severity {
     match name {
         "debug1" => Severity::Debug(1),
         "debug2" | "debug" => Severity::Debug(2),

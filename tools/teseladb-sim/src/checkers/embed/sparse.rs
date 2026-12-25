@@ -12,19 +12,15 @@
 //! 1/4 and 2, so each product and each sum is exact in `f64` and the order of the adds gives the
 //! same bits.
 
-use std::collections::BTreeMap;
-
 use teseladb_embed::derived::TermPassage;
 use teseladb_hlc::Hlc;
 
-use super::graph::{CLS, SEP, VOCABULARY, value_bits, word_tokens};
+use super::graph::{CLS, SEP, VOCABULARY, word_tokens};
 use super::{NAME, Write, visible_at};
 use crate::checkers::Violation;
 
 /// The first token of the vocabulary that is a word: the ones before are special.
 const FIRST_WORD: u32 = 4;
-/// The constant of the reciprocal rank of `$rankFusion`.
-const RANK_CONSTANT: f64 = 60.0;
 
 /// The logit the sparse model gives term `term` for token `token`: a word weighs its own term and,
 /// less, the next one; every other pair, and every special token, is below 0.
@@ -104,8 +100,7 @@ pub fn oracle_score(weights: &[(String, f32)], terms: &[(String, f32)]) -> Optio
     (!products.is_empty()).then(|| products.iter().sum::<f64>() as f32)
 }
 
-/// A search of the sparse index: its `sparse` answer, the vector search beside it and the
-/// `$rankFusion` of both.
+/// A search of the sparse index: its `sparse` answer and the vector search beside it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SparseLog {
     /// The mark it read at.
@@ -116,28 +111,6 @@ pub struct SparseLog {
     pub found: Vec<(Vec<u8>, u32)>,
     /// What the vector search found, best first, with the bits of each score.
     pub vector: Vec<(Vec<u8>, u32)>,
-    /// What `$rankFusion` of the two gave, with the bits of each score.
-    pub fused: Vec<(Vec<u8>, u64)>,
-}
-
-/// The `_id` the documents of a fusion carry: the byte of their key past the collection's.
-pub fn fusion_id(key: &[u8]) -> i32 {
-    key.get(1).copied().map_or(0, i32::from)
-}
-
-/// What `$rankFusion` gives over two rankings, each document by `fusion_id`: the sum over the
-/// rankings that give it of `1 / (60 + rank)`, rank counted from 1; the highest first, equal ones
-/// by `_id`.
-pub fn expected_fusion(rankings: &[&[(Vec<u8>, u32)]]) -> Vec<(Vec<u8>, u64)> {
-    let mut sums: BTreeMap<Vec<u8>, f64> = BTreeMap::new();
-    for ranking in rankings {
-        for (i, (key, _)) in ranking.iter().enumerate() {
-            *sums.entry(key.clone()).or_default() += 1.0 / (RANK_CONSTANT + (i + 1) as f64);
-        }
-    }
-    let mut out: Vec<(Vec<u8>, f64)> = sums.into_iter().collect();
-    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| fusion_id(&a.0).cmp(&fusion_id(&b.0))));
-    out.into_iter().map(|(k, s)| (k, value_bits(s))).collect()
 }
 
 /// The documents of `writes` visible at `mark` the oracle finds for `query`, by score and then by
@@ -153,9 +126,8 @@ pub fn expected_found(writes: &[Write], mark: Hlc, query: &str) -> Vec<(Vec<u8>,
 }
 
 /// Checks each search of the sparse index against the oracle over the committed `writes`: the
-/// `sparse` answer has the oracle's documents and scores (documents of equal score in any order),
-/// the vector search `vector` gives the oracle's answer of the vector index at the mark, and the
-/// fusion is the oracle's over both rankings in the order they came.
+/// `sparse` answer has the oracle's documents and scores (documents of equal score in any order)
+/// and the vector search `vector` gives the oracle's answer of the vector index at the mark.
 pub fn check_sparse_searches(
     writes: &[Write],
     logs: &[SparseLog],
@@ -165,7 +137,6 @@ pub fn check_sparse_searches(
         let want = expected_found(writes, log.mark, &log.query);
         let mut got = log.found.clone();
         got.sort_by(|a, b| f32::from_bits(b.1).total_cmp(&f32::from_bits(a.1)).then(a.0.cmp(&b.0)));
-        let fused = expected_fusion(&[&log.found, &log.vector]);
         let want_vector = vector(log);
         let wrong = match () {
             () if got != want => {
@@ -173,9 +144,6 @@ pub fn check_sparse_searches(
             }
             () if log.vector != want_vector => {
                 format!("its vector search {:x?}; the oracle's {want_vector:x?}", log.vector)
-            }
-            () if log.fused != fused => {
-                format!("its $rankFusion {:x?}; the oracle's {fused:x?}", log.fused)
             }
             () => continue,
         };
@@ -282,12 +250,11 @@ mod tests {
     fn log_of(writes: &[Write], query: &str) -> SparseLog {
         let found = expected_found(writes, at(9), query);
         let vector = vec![(vec![1, 28], 7), (vec![1, 12], 3)];
-        let fused = expected_fusion(&[&found, &vector]);
-        SparseLog { mark: at(9), query: query.into(), found, vector, fused }
+        SparseLog { mark: at(9), query: query.into(), found, vector }
     }
 
     #[test]
-    fn a_sparse_search_is_checked_against_the_oracles_terms_scores_and_fusion() {
+    fn a_sparse_search_is_checked_against_the_oracles_terms_and_scores() {
         let writes = vec![
             Write { key: vec![1, 12], ts: at(5), text: Some("w1 rio".into()) },
             Write { key: vec![1, 28], ts: at(6), text: Some("w2 rio".into()) },
@@ -298,35 +265,19 @@ mod tests {
         let vector = |_: &SparseLog| vec![(vec![1, 28], 7), (vec![1, 12], 3)];
         assert_eq!(log.found.len(), 2, "the third has no term of rio; the fourth is late");
         assert_eq!(check_sparse_searches(&writes, std::slice::from_ref(&log), vector), Ok(()));
-        // Two documents of equal score in the other order, with the fusion of that order.
+        // Two documents of equal score in the other order.
         let mut swapped = log.clone();
         swapped.found.swap(0, 1);
-        swapped.fused = expected_fusion(&[&swapped.found, &swapped.vector]);
         assert_eq!(check_sparse_searches(&writes, &[swapped], vector), Ok(()));
-        // Another score, a missing document, another fusion or another vector answer.
+        // Another score, a missing document or another vector answer.
         let mut other = log.clone();
         other.found[0].1 ^= 1;
         assert!(check_sparse_searches(&writes, &[other], vector).is_err());
         let mut short = log.clone();
         short.found.pop();
-        short.fused = expected_fusion(&[&short.found, &short.vector]);
         assert!(check_sparse_searches(&writes, &[short], vector).is_err());
-        let mut fused = log.clone();
-        fused.fused.swap(0, 1);
-        assert!(check_sparse_searches(&writes, &[fused], vector).is_err());
         let v = check_sparse_searches(&writes, std::slice::from_ref(&log), |_| Vec::new());
         assert!(v.expect_err("another vector answer").detail.contains("vector search"));
-    }
-
-    #[test]
-    fn the_fusion_adds_the_reciprocal_ranks_and_ties_go_by_id() {
-        let a: Vec<(Vec<u8>, u32)> = vec![(vec![1, 12], 0), (vec![1, 28], 0)];
-        let b: Vec<(Vec<u8>, u32)> = vec![(vec![1, 28], 0), (vec![1, 12], 0), (vec![1, 44], 0)];
-        let f = expected_fusion(&[&a, &b]);
-        let keys: Vec<i32> = f.iter().map(|(k, _)| fusion_id(k)).collect();
-        assert_eq!(keys, vec![12, 28, 44]);
-        assert_eq!(f[0].1, value_bits(1.0 / 61.0 + 1.0 / 62.0));
-        assert_eq!(f[2].1, value_bits(1.0 / 63.0));
     }
 
     #[test]

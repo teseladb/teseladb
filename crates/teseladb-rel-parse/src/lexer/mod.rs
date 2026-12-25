@@ -3,12 +3,14 @@
 
 mod filter;
 mod number;
+mod redact;
 mod unicode;
 
 #[cfg(test)]
 mod tests;
 
 pub use filter::Filter;
+pub use redact::{HIDDEN, without_values};
 
 pub use crate::grammar::generated::tables::token as kind;
 
@@ -229,6 +231,15 @@ impl<'a> Scanner<'a> {
 
     /// The next token.
     pub fn next(&mut self, s: &Session) -> SqlResult<Token> {
+        self.read(Some(s))
+    }
+
+    /// The next token of a text that no session runs: nobody is told of the names that are cut, and `\'` is a quote.
+    fn next_alone(&mut self) -> SqlResult<Token> {
+        self.read(None)
+    }
+
+    fn read(&mut self, s: Option<&Session>) -> SqlResult<Token> {
         loop {
             self.skip_blank();
             if !self.rest().starts_with("/*") {
@@ -269,12 +280,16 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn name(&mut self, s: &Session) -> SqlResult<Token> {
+    fn name(&mut self, s: Option<&Session>) -> SqlResult<Token> {
         let start = self.pos;
         let text = self.advance(self.name_length(0));
         match keyword(self.words, text) {
             Some(word) => self.token(word.1, Lexeme::Keyword(word.0), start),
-            None => self.token(token::IDENT, Lexeme::Str(downcase_truncate(s, text)), start),
+            None => self.token(
+                token::IDENT,
+                Lexeme::Str(s.map_or_else(|| text.to_owned(), |s| downcase_truncate(s, text))),
+                start,
+            ),
         }
     }
 
@@ -336,7 +351,7 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn delimited(&mut self, s: &Session, open: usize, unicode: bool) -> SqlResult<Token> {
+    fn delimited(&mut self, s: Option<&Session>, open: usize, unicode: bool) -> SqlResult<Token> {
         let start = self.pos;
         self.pos += open;
         let mut name = String::new();
@@ -361,10 +376,14 @@ impl<'a> Scanner<'a> {
         if unicode {
             return self.token(token::UIDENT, Lexeme::Str(name), start);
         }
-        self.token(token::IDENT, Lexeme::Str(truncate_identifier(s, name)), start)
+        let name = match s {
+            Some(s) => truncate_identifier(s, name),
+            None => name,
+        };
+        self.token(token::IDENT, Lexeme::Str(name), start)
     }
 
-    fn quoted(&mut self, s: &Session, open: usize, kind: Quoted) -> SqlResult<Token> {
+    fn quoted(&mut self, s: Option<&Session>, open: usize, kind: Quoted) -> SqlResult<Token> {
         let start = self.pos;
         self.pos += open;
         let mut out: Vec<u8> = match kind {
@@ -414,7 +433,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// An escape with a backslash inside a literal.
-    fn escape(&mut self, s: &Session, out: &mut Vec<u8>) -> SqlResult<()> {
+    fn escape(&mut self, s: Option<&Session>, out: &mut Vec<u8>) -> SqlResult<()> {
         let Some(c) = self.byte(1) else {
             out.push(b'\\');
             self.pos += 1;
@@ -471,7 +490,8 @@ fn single(c: u8) -> u16 {
     }
 }
 
-fn quote_escape_is_safe(s: &Session) -> SqlResult<bool> {
+fn quote_escape_is_safe(s: Option<&Session>) -> SqlResult<bool> {
+    let Some(s) = s else { return Ok(true) };
     Ok(match s.guc.text("backslash_quote")? {
         "safe_encoding" => {
             let encoding = s.guc.get("client_encoding").unwrap_or("utf8").to_ascii_lowercase();

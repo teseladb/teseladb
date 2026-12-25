@@ -68,6 +68,9 @@ impl NodeLoad {
     }
 }
 
+/// How many heartbeats of a node say what its clock reads: those of two seconds.
+const CLOCK_SAMPLES: usize = 4;
+
 /// A node's entry in the leader's table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeLiveness {
@@ -77,8 +80,25 @@ pub struct NodeLiveness {
     pub state: LiveState,
     /// NodeLoad of its latest heartbeat.
     pub load: NodeLoad,
-    /// Clock sample of its latest heartbeat.
-    pub clock: Option<ClockSample>,
+    /// The clock samples of its latest heartbeats, by turns.
+    clocks: [Option<ClockSample>; CLOCK_SAMPLES],
+    /// The turn of the next one.
+    turn: usize,
+}
+
+impl NodeLiveness {
+    /// The sample nearest to its clock: a heartbeat that comes late makes the clock look behind, never ahead, so it is
+    /// the one that says it is furthest ahead.
+    #[must_use]
+    pub fn clock(&self) -> Option<ClockSample> {
+        self.clocks.iter().flatten().copied().max_by_key(ClockSample::skew_ms)
+    }
+
+    /// Takes the sample of a heartbeat in the place of the oldest one.
+    fn sampled(&mut self, clock: ClockSample) {
+        self.clocks[self.turn] = Some(clock);
+        self.turn = (self.turn + 1) % CLOCK_SAMPLES;
+    }
 }
 
 /// Messages between nodes about liveness (peer protocol `0x40`, `0x44`, `0x45`).
@@ -172,8 +192,12 @@ impl Liveness {
     ) -> bool {
         let e = self.nodes.entry(node).or_insert_with(|| fresh(now));
         let back = e.state != LiveState::Alive;
-        *e =
-            NodeLiveness { last_heartbeat: now, state: LiveState::Alive, load, clock: Some(clock) };
+        if now.saturating_since(e.last_heartbeat) >= SUSPECT_AFTER {
+            // What it said before its silence is of another time.
+            e.clocks = [None; CLOCK_SAMPLES];
+        }
+        (e.last_heartbeat, e.state, e.load) = (now, LiveState::Alive, load);
+        e.sampled(clock);
         back
     }
 
@@ -219,7 +243,8 @@ impl Liveness {
     /// Each sampled node's offset from the median of `voters`' clocks, with the
     /// leader's own clock as one more voter.
     pub fn clock_reports(&self, leader: NodeId, voters: &[NodeId]) -> Vec<(NodeId, i64)> {
-        let samples: Vec<ClockSample> = self.nodes.values().filter_map(|e| e.clock).collect();
+        let samples: Vec<ClockSample> =
+            self.nodes.values().filter_map(NodeLiveness::clock).collect();
         offsets(leader, voters, &samples)
     }
 }
@@ -229,7 +254,8 @@ fn fresh(now: Nanos) -> NodeLiveness {
         last_heartbeat: now,
         state: LiveState::Alive,
         load: NodeLoad::default(),
-        clock: None,
+        clocks: [None; CLOCK_SAMPLES],
+        turn: 0,
     }
 }
 

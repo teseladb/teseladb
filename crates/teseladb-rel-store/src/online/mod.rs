@@ -4,7 +4,8 @@
 //! The index goes through states that its row of `pg_index` tells, each in a transaction of its own, and the next one
 //! waits until every node has the last. The rows that were there get their entries by batches: a batch locks its rows,
 //! reads them as they are and writes their entries with a note of how far it went, so whoever starts again goes on from
-//! there. These functions run outside any transaction, as the commands with `CONCURRENTLY` do.
+//! there. Whoever fills an index never waits while it holds rows of others, so it is in no deadlock with who changes them.
+//! These functions run outside any transaction, as the commands with `CONCURRENTLY` do.
 
 #[cfg(test)]
 mod tests;
@@ -23,7 +24,7 @@ use crate::build::{duplicated, holder, renew_index, verify, write_version};
 use crate::heap::{Reader, decode};
 use crate::index::{brin, distance, size, tree};
 use crate::key::corrupted;
-use crate::kv::{Expect, KvWrite, ScanOpts, See, Span, WriteBatch};
+use crate::kv::{Expect, KvWrite, LockOutcome, ScanOpts, See, Span, WriteBatch};
 use crate::store::RelStore;
 use crate::table::{Entry, Index, Method, entry_row, forget};
 use teseladb_rel_ddl::index::note_built;
@@ -94,17 +95,12 @@ pub fn alone<T>(s: &mut Session, run: impl FnOnce(&mut Session) -> SqlResult<T>)
     }
     txn.begin(s, Isolation::ReadCommitted, false, false)?;
     let done = RelStore::of(s).and_then(|store| store.counted(s, |s| at_a_snapshot(s, run)));
-    match done {
-        Ok(done) => {
-            txn.commit(s)?;
-            Ok(done)
-        }
-        Err(error) => {
-            // The first error is the one that counts.
-            let _ = txn.rollback(s);
-            Err(error)
-        }
+    let ended = done.and_then(|done| txn.commit(s).map(|()| done));
+    if ended.is_err() {
+        // What did not commit is still open, and the first error is the one that counts.
+        let _ = txn.rollback(s);
     }
+    ended
 }
 
 /// The same, as the owner of the table of an index: the functions of the index are not to run as who makes it.
@@ -242,8 +238,13 @@ fn complete(s: &mut Session, index: Oid, state: State) -> SqlResult<()> {
     loop {
         let filled = alone_as_owner(s, index, |s| batch(s, index, built))?;
         built = filled.built;
-        if !filled.goes_on {
-            break;
+        match filled.then {
+            Then::Next => {}
+            Then::After(key) => {
+                alone_as_owner(s, index, |s| wait_for_entry(s, index, key))?;
+                continue;
+            }
+            Then::Nothing => break,
         }
         alone_as_owner(s, index, |s| gather(s, index, None))?;
     }
@@ -297,12 +298,41 @@ pub(crate) fn gather(s: &mut Session, index: Oid, least: Option<usize>) -> SqlRe
     Ok(())
 }
 
+/// What comes after a batch.
+enum Then {
+    /// The next one.
+    Next,
+    /// The same rows again, once nobody holds the key of this entry: nothing was written.
+    After(Vec<u8>),
+    /// There are no more rows.
+    Nothing,
+}
+
 /// What a batch has done.
 struct Filled {
-    /// Whether there may be more rows.
-    goes_on: bool,
+    /// What to do now.
+    then: Then,
     /// What there is with it since the first row; `None` when others were done before by who did not end.
     built: Option<Built>,
+}
+
+/// Waits until nobody holds the key of an entry. Its transaction has nothing else that others may want.
+fn wait_for_entry(s: &mut Session, index: Oid, key: Vec<u8>) -> SqlResult<()> {
+    let (reader, _) = open(s, index)?;
+    reader.kv.borrow_mut().lock(&[key], reader.at, RowLock::Update, WaitPolicy::Block)?;
+    Ok(())
+}
+
+/// Locks the first rows of some, and leaves out from the first one that another transaction holds. It waits only for the
+/// first of all, when it holds none yet.
+fn lock_first(reader: &Reader, keys: &mut Vec<Vec<u8>>) -> SqlResult<()> {
+    let mut kv = reader.kv.borrow_mut();
+    let Some((first, rest)) = keys.split_first() else { return Ok(()) };
+    kv.lock(std::slice::from_ref(first), reader.at, RowLock::Share, WaitPolicy::Block)?;
+    let locked = kv.lock(rest, reader.at, RowLock::Share, WaitPolicy::Skip)?;
+    let free = locked.iter().take_while(|l| matches!(l, LockOutcome::Locked)).count();
+    keys.truncate(1 + free);
+    Ok(())
 }
 
 /// Writes the entries of the next rows, after those that were `built`.
@@ -326,12 +356,13 @@ fn batch(s: &mut Session, index: Oid, mut built: Option<Built>) -> SqlResult<Fil
         keys.push(key);
     }
     drop(cursor);
-    let Some(last) = keys.last() else { return Ok(Filled { goes_on: false, built }) };
+    lock_first(&reader, &mut keys)?;
+    let Some(last) = keys.last() else { return Ok(Filled { then: Then::Nothing, built }) };
     let next = [&[tag::RECORD][..], last, &[0]].concat();
-    reader.kv.borrow_mut().lock(&keys, at, RowLock::Share, WaitPolicy::Block)?;
     let values = reader.kv.borrow_mut().get_many(&keys, at)?;
     let mut now = built.unwrap_or_default();
-    let mut writes = Writes { batch: WriteBatch { at, ..WriteBatch::default() }, rows: Vec::new() };
+    let empty = WriteBatch { at, wait: WaitPolicy::Skip, ..WriteBatch::default() };
+    let mut writes = Writes { batch: empty, rows: Vec::new() };
     for (key, value) in keys.iter().zip(values) {
         s.check()?;
         let Some(value) = value else { continue };
@@ -349,8 +380,10 @@ fn batch(s: &mut Session, index: Oid, mut built: Option<Built>) -> SqlResult<Fil
         }
     }
     writes.batch.put(note, next);
-    writes.make(s, &reader, &index)?;
-    Ok(Filled { goes_on: true, built: built.map(|_| now) })
+    Ok(match writes.make(s, &reader, &index)? {
+        None => Filled { then: Then::Next, built: built.map(|_| now) },
+        Some(held) => Filled { then: Then::After(held), built },
+    })
 }
 
 /// The writes of a batch with the row of each one.
@@ -373,11 +406,17 @@ impl Writes {
         None
     }
 
-    fn make(mut self, s: &mut Session, reader: &Reader, index: &Index) -> SqlResult<()> {
+    /// Writes them all, or none when another transaction holds the key of one, which it gives.
+    fn make(
+        mut self,
+        s: &mut Session,
+        reader: &Reader,
+        index: &Index,
+    ) -> SqlResult<Option<Vec<u8>>> {
         loop {
             let written = reader.kv.borrow_mut().write(self.batch.clone())?;
             match written {
-                KvWrite::Done(_) => return Ok(()),
+                KvWrite::Done(_) => return Ok(None),
                 // Who changed the row since the index is written in has already left its entry.
                 KvWrite::Exists { op, value } => {
                     let (suffix, row) = self.rows.get(op).ok_or_else(|| corrupted("an index"))?;
@@ -390,9 +429,7 @@ impl Writes {
                     self.batch.ops[op].expect = Expect::Version(value.version);
                 }
                 KvWrite::Changed { op, .. } => self.batch.ops[op].expect = Expect::Absent,
-                KvWrite::Blocked { .. } => {
-                    return Err(SqlError::internal("a write that waits was not made"));
-                }
+                KvWrite::Blocked { op } => return Ok(Some(self.batch.ops.swap_remove(op).key)),
             }
         }
     }

@@ -95,14 +95,25 @@ pub struct Launches {
     pub launched: u64,
 }
 
+/// The most new rows that wait to be written together (`MAX_BUFFERED_TUPLES`).
+pub const MOST_WAITING: usize = 1000;
+
 /// Rows that come from outside a statement, as those of `COPY`, on their way to a table: with its triggers, its constraints,
 /// its generated columns, its partitions and its indexes.
 pub trait RowSink {
     /// Takes a row over all the columns of the table. `false` when a trigger left it out.
     fn row(&mut self, s: &mut Session, row: &Row) -> SqlResult<bool>;
-    /// Whether each row is written before the next one is taken, and not some of them together.
-    fn is_one_by_one(&self) -> bool;
-    /// Writes what is left and fires what waits for the end of the statement.
+    /// Asks for each row to be written before the next one is taken: something that is worked out for them looks at the table.
+    fn write_each(&mut self) {}
+    /// After an error, how many rows came after the one it is of, when that one waited to be written with others.
+    fn behind(&self) -> Option<u64> {
+        None
+    }
+    /// Writes the rows that wait: [`MOST_WAITING`] at most.
+    fn write_waiting(&mut self, _: &mut Session) -> SqlResult<()> {
+        Ok(())
+    }
+    /// Fires what waits for the end of the statement, once no row waits.
     fn finish(&mut self, s: &mut Session) -> SqlResult<()>;
 }
 

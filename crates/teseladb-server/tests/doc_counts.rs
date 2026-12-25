@@ -1,101 +1,51 @@
-//! `count` without a filter from the counts the ranges keep (007 FR-039, H-004): exact after
-//! inserts and deletes, and without reading the documents once the leader counted them.
+//! `count(*)` over a table in several ranges adds up what each one has (007 FR-039, H-004): exact after inserts and deletes
+//! that are committed, and without those that are not.
 #![cfg(target_os = "linux")]
 
 mod common;
+#[path = "common/ranges.rs"]
+mod ranges;
+#[path = "common/rel_client.rs"]
+mod rel_client;
 
-use common::{Client, READY, batch, config, docs, ok, until};
-use teseladb_bson::{Document, Value};
+use common::{READY, config, local, until};
+use rel_client::Client;
 use teseladb_io::engine::disk::DiskPlace;
-use teseladb_server::node::Node;
+use teseladb_server::node::{Node, NodeConfig};
 
-fn count(c: &mut Client) -> i64 {
-    let r = c.run("app", Document::new().with("count", "c"));
-    assert!(ok(&r), "{r:?}");
-    match r.get("n") {
-        Some(Value::Int32(n)) => i64::from(*n),
-        other => panic!("{other:?}"),
-    }
-}
-
-/// The collection scans `serverStatus` has counted.
-fn scans(c: &mut Client) -> i64 {
-    let r = c.run("admin", Document::new().with("serverStatus", 1));
-    let Some(Value::Document(m)) = r.get("metrics") else { panic!("{r:?}") };
-    let Some(Value::Document(q)) = m.get("queryExecutor") else { panic!("{m:?}") };
-    let Some(Value::Document(s)) = q.get("collectionScans") else { panic!("{q:?}") };
-    match s.get("total") {
-        Some(Value::Int64(n)) => *n,
-        Some(Value::Int32(n)) => i64::from(*n),
-        other => panic!("{other:?}"),
-    }
-}
+const COUNT: &str = "select count(*) from c";
 
 #[test]
-fn a_count_without_a_filter_adds_up_the_ranges_counts() {
-    let node = Node::start(config(Vec::new()), DiskPlace::Memory, None).unwrap();
+fn a_count_adds_up_the_rows_of_every_range_of_the_table() {
+    let with_admin = NodeConfig { admin_listen: Some(local()), ..config(Vec::new()) };
+    let node = Node::start(with_admin, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
-    let mut c = Client::new(&node);
-    let insert = Document::new().with("insert", "c").with("documents", docs(0..300));
-    assert!(ok(&c.run("app", insert)));
-    let gone = Document::new()
-        .with("q", Document::new().with("_id", Document::new().with("$lt", 30)))
-        .with("limit", 0);
-    let delete =
-        Document::new().with("delete", "c").with("deletes", Value::Array(vec![gone.into()]));
-    assert!(ok(&c.run("app", delete)));
-    assert_eq!(count(&mut c), 270);
-    // Once the counts are exact, a count reads no document.
-    until("a count without a scan", || {
-        let before = scans(&mut c);
-        let n = count(&mut c);
-        (scans(&mut c) == before).then_some(n)
-    });
-    let more = Document::new().with("insert", "c").with("documents", docs(1_000..1_050));
-    assert!(ok(&c.run("app", more)));
-    let before = scans(&mut c);
-    assert_eq!(count(&mut c), 320);
-    assert_eq!(scans(&mut c), before, "counted without reading the documents");
-    // The documents the count gives are there.
-    let find = Document::new().with("find", "c").with("batchSize", 1_000);
-    assert_eq!(batch(&c.run("app", find), "firstBatch").len(), 320);
-    node.stop();
-}
-
-/// A collection split in three ranges: the count adds up each one's, asked of all of them at
-/// once (H-004 of the native tests).
-#[test]
-fn a_count_adds_up_the_counts_of_every_range_of_the_collection() {
-    let node = Node::start(config(Vec::new()), DiskPlace::Memory, None).unwrap();
-    assert!(node.wait_ready(READY));
-    let mut c = Client::new(&node);
-    let insert = Document::new().with("insert", "c").with("documents", docs(0..300));
-    assert!(ok(&c.run("app", insert)));
-    let shard = Document::new()
-        .with("shardCollection", "app.c")
-        .with("key", Document::new().with("_id", 1));
-    let r = c.run("admin", shard);
-    assert!(ok(&r), "{r:?}");
-    for at in [100, 200] {
-        let split =
-            Document::new().with("split", "app.c").with("middle", Document::new().with("_id", at));
-        // A split of a range still splitting answers `ConflictingOperationInProgress`, which a
-        // client tries again.
-        until("the split", || ok(&c.run("admin", split.clone())).then_some(()));
+    let at = node.admin_addr().unwrap().to_string();
+    let (mut c, mut other) = (Client::of(&node), Client::of(&node));
+    c.run("create table c (id int primary key)");
+    c.run("insert into c select generate_series(0, 299)");
+    c.run("delete from c where id < 30");
+    assert_eq!(c.one(COUNT), "270");
+    for cut in ["(100)", "(200)"] {
+        // A range that is still splitting answers that it is busy, which a client tries again.
+        until("the split", || {
+            let r = ranges::admin(
+                &at,
+                &["range", "split", "--table", &ranges::whole("c"), "--at", cut],
+            );
+            (r.0 == 0).then_some(())
+        });
     }
-    let ranges = |c: &mut Client| {
-        let r = c.run("config", Document::new().with("find", "chunks").with("batchSize", 100));
-        batch(&r, "firstBatch").len()
-    };
-    until("three ranges", || (ranges(&mut c) >= 3).then_some(()));
-    let n = until("a count without a scan", || {
-        let before = scans(&mut c);
-        let n = count(&mut c);
-        (scans(&mut c) == before).then_some(n)
-    });
-    assert_eq!(n, 300);
-    let more = Document::new().with("insert", "c").with("documents", docs(1_000..1_050));
-    assert!(ok(&c.run("app", more)));
-    assert_eq!(count(&mut c), 350);
+    until("three ranges", || (ranges::of_table(&at, "c").ok()?.len() >= 3).then_some(()));
+    assert_eq!(c.one(COUNT), "270");
+    other.run("begin");
+    other.run("insert into c select generate_series(1000, 1049)");
+    other.run("delete from c where id in (99, 100, 250)");
+    assert_eq!((other.one(COUNT), c.one(COUNT)), ("317".into(), "270".into()));
+    other.run("commit");
+    assert_eq!((other.one(COUNT), c.one(COUNT)), ("317".into(), "317".into()));
+    // The rows that it counts are there.
+    assert_eq!(c.rows("select id from c").len(), 317);
+    drop((c, other));
     node.stop();
 }

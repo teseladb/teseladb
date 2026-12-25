@@ -513,3 +513,26 @@ fn samples_taken_before_a_jump_vouch_for_nothing_after_it() {
     assert!(!g.vouched(later), "and nothing vouches for it");
     assert_eq!(g.peak_ms(), 4_000, "its peak stays below the jump");
 }
+
+/// A machine with too much to do reads some frames late: the clock did not move, so the node goes on leading.
+#[test]
+fn a_frame_that_comes_late_does_not_set_the_node_aside() {
+    use teseladb_hlc::PeerClocks;
+    use teseladb_types::{Nanos, NodeId};
+
+    let at = |ms: u64| Nanos::from_millis(1_000 + ms);
+    let mut p = PeerClocks::default();
+    for (ms, offset) in [(0, 1), (100, 400), (200, 380)] {
+        p.observe(NodeId(2), offset, at(ms));
+        p.observe(NodeId(3), offset + 1, at(ms));
+        assert!(p.in_margin(at(ms)), "the frame of {ms} ms");
+    }
+    assert_eq!(p.median(at(1_000)), Some(1));
+    // Once the last one that was on time is out of the window, all the others say the same: it is the clock.
+    assert_eq!(p.median(at(1_001)), Some(380));
+    assert!(!p.in_margin(at(1_001)));
+    // And one on time is enough to know that it is not.
+    p.observe(NodeId(2), 2, at(1_100));
+    p.observe(NodeId(3), 2, at(1_100));
+    assert!(p.in_margin(at(1_100)));
+}

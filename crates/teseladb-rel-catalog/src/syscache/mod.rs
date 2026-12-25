@@ -14,7 +14,9 @@ use teseladb_rel_core::ids::{
     pg_attribute as att, pg_class, pg_index, pg_language, pg_proc, pg_type,
 };
 use teseladb_rel_core::relation::{Relation, TypeInfo};
-use teseladb_rel_core::services::{Direction, RowId, ScanKey, ScanSpec, WaitPolicy, WriteOutcome};
+use teseladb_rel_core::services::{
+    Direction, RowChange, RowId, RowLock, ScanKey, ScanSpec, WaitPolicy, WriteOutcome,
+};
 use teseladb_rel_core::{
     CacheId, Catalog, Datum, HashMap, Oid, Row, Session, SqlError, SqlResult, states,
 };
@@ -75,6 +77,10 @@ pub fn object_row(s: &mut Session, catalog: Oid, object: Oid) -> SqlResult<Optio
         // The identifier is the first column of all of them.
         None => Ok(service.scan(s, catalog, &[(1, object.into())])?.into_iter().next()),
     }
+}
+
+fn missing(catalog: Oid) -> SqlError {
+    SqlError::internal(format!("there is no such row in the catalog {catalog}"))
 }
 
 impl RelCatalog {
@@ -256,8 +262,7 @@ impl RelCatalog {
             .collect::<SqlResult<Vec<_>>>()?;
         let found: Vec<_> = self.read(s, catalog, &filter)?.into_iter().map(|r| r.id).collect();
         if found.is_empty() {
-            let text = format!("there is no such row in the catalog {catalog}");
-            return Err(SqlError::internal(text));
+            return Err(missing(catalog));
         }
         Ok(found)
     }
@@ -379,6 +384,22 @@ impl Catalog for RelCatalog {
         Ok(rows.into_iter().map(|r| r.row).collect())
     }
 
+    fn known(
+        &self,
+        s: &mut Session,
+        catalog: Oid,
+        filter: &[(i16, Datum)],
+    ) -> SqlResult<Rc<[Rc<Row>]>> {
+        let (columns, values): (Vec<_>, Vec<_>) = filter.iter().cloned().unzip();
+        let key = (catalog, columns, key_bytes(&values));
+        if let Some(rows) = self.with_cache(s, |c| c.scans.get(&key).cloned())? {
+            return Ok(rows);
+        }
+        let rows: Rc<[Rc<Row>]> = self.scan(s, catalog, filter)?.into();
+        self.with_cache(s, |c| c.scans.insert(key, rows.clone()))?;
+        Ok(rows)
+    }
+
     fn touched(&self, s: &mut Session, catalog: Oid) -> SqlResult<()> {
         // What this catalog writes is already noted.
         if s.slot::<Local>().reading > 0 { Ok(()) } else { self.wrote(s, catalog) }
@@ -406,6 +427,56 @@ impl Catalog for RelCatalog {
         let outcome = store.update(s, &rel, &id, &row, WaitPolicy::Block);
         s.slot::<Local>().reading -= 1;
         self.written(outcome?, &row)
+    }
+
+    fn update_in_place(
+        &self,
+        s: &mut Session,
+        catalog: Oid,
+        filter: &[(i16, Datum)],
+        change: RowChange<'_>,
+    ) -> SqlResult<()> {
+        let rel = self.nailed(catalog)?.clone();
+        loop {
+            s.check()?;
+            let found = self.read(s, catalog, filter)?.into_iter().next();
+            let found = found.ok_or_else(|| missing(catalog))?;
+            let Some(row) = change(&found.row)? else { return Ok(()) };
+            self.wrote(s, catalog)?;
+            s.slot::<Local>().reading += 1;
+            let store = s.store();
+            let outcome = store.update_in_place(s, &rel, &found.id, &row);
+            s.slot::<Local>().reading -= 1;
+            match outcome? {
+                // Another one came first: the change is made again over what it left.
+                WriteOutcome::Updated(_) => {}
+                outcome => return self.written(outcome, &row),
+            }
+        }
+    }
+
+    fn locked(
+        &self,
+        s: &mut Session,
+        catalog: Oid,
+        filter: &[(i16, Datum)],
+    ) -> SqlResult<Option<Rc<Row>>> {
+        let rel = self.nailed(catalog)?.clone();
+        loop {
+            s.check()?;
+            let Some(found) = self.read(s, catalog, filter)?.into_iter().next() else {
+                return Ok(None);
+            };
+            s.slot::<Local>().reading += 1;
+            let store = s.store();
+            let outcome = store.lock(s, &rel, &found.id, RowLock::NoKeyUpdate, WaitPolicy::Block);
+            s.slot::<Local>().reading -= 1;
+            match outcome? {
+                // It is read again: what the other one did stays, and nothing is there if it was removed.
+                WriteOutcome::Updated(_) | WriteOutcome::Deleted => {}
+                outcome => return self.written(outcome, &found.row).map(|()| Some(found.row)),
+            }
+        }
     }
 
     fn delete(&self, s: &mut Session, catalog: Oid, row: &Row) -> SqlResult<()> {

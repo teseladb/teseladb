@@ -4,6 +4,8 @@
 
 use teseladb_rel_core::{Session, SqlResult};
 use teseladb_rel_nodes::instrument::HashReport;
+use teseladb_rel_nodes::{Hash, Node};
+use teseladb_sqlexec::operator::Took;
 
 use crate::rows::{Reader, RowFile, hash_mem};
 use crate::state::{Slot, SlotData};
@@ -40,6 +42,17 @@ struct Size {
 }
 
 impl Size {
+    /// The report of a table made of this size that ended with the size `came` and whose memory was `peak` at most.
+    fn report(self, came: Size, peak: usize) -> HashReport {
+        HashReport {
+            buckets: self.buckets.max(came.buckets) as u64,
+            first_buckets: self.buckets as u64,
+            batches: came.batches as u64,
+            first_batches: self.batches as u64,
+            peak: peak as u64,
+        }
+    }
+
     fn choose(memory: usize, rows: f64, width: i32, common: bool) -> Size {
         let rows = if rows <= 0.0 { 1000.0 } else { rows };
         let row = OVERHEAD + HEADER + (width.max(0) as usize).next_multiple_of(8);
@@ -69,6 +82,42 @@ impl Size {
             batches /= 2;
         }
         Size { buckets, batches, allowed }
+    }
+}
+
+/// What the planner thinks of the side of a join that goes to the table.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Estimate {
+    pub rows: f64,
+    pub width: i32,
+    /// Whether it knows its most common values.
+    pub common: bool,
+}
+
+impl Estimate {
+    pub fn new(hash: &Hash) -> Estimate {
+        let common = hash.skew_table.is_valid();
+        let Some(side) = hash.plan.lefttree.as_ref().and_then(Node::plan) else {
+            return Estimate { common, ..Estimate::default() };
+        };
+        // The side of a table that all the sessions share is a part of it for each one, and here each one takes it whole.
+        let rows = if hash.plan.parallel_aware { hash.rows_total } else { side.plan_rows };
+        Estimate { rows, width: side.plan_width, common }
+    }
+
+    /// What a table of columns says of itself. Its memory is the one it took, and it has one batch if none of it went to
+    /// disk. If some did, its batches are those of a table of rows for what came, which tell how far the planner was.
+    pub fn report(self, memory: usize, came: u64, took: &Took) -> HashReport {
+        let size = |rows| Size::choose(memory, rows, self.width, self.common);
+        let first = size(self.rows);
+        let mut then = if came as f64 > self.rows { size(came as f64) } else { first };
+        if took.runs.get() == 0 {
+            then.batches = 1;
+        } else if took.parts.get() == 1 {
+            // Rows with the same hash stay together: it tries once.
+            then.batches = then.batches.min(first.batches * 2);
+        }
+        first.report(then, took.peak.get())
     }
 }
 
@@ -113,6 +162,8 @@ pub(crate) struct JoinTable {
     outer: Vec<Option<RowFile>>,
     reader: Reader,
     grows: bool,
+    /// In how many batches the only one is parted: two for each session that reads the side.
+    splits: usize,
     total: u64,
     used: usize,
     allowed: usize,
@@ -135,10 +186,10 @@ fn files(count: usize) -> Vec<Option<RowFile>> {
 }
 
 impl JoinTable {
-    /// A table for about `rows` rows of `width` bytes; `common` when the planner knows the most common values.
-    pub fn new(s: &Session, rows: f64, width: i32, common: bool) -> JoinTable {
-        let memory = hash_mem(s);
-        let size = Size::choose(memory, rows, width, common);
+    /// A table for the rows the planner thinks there are, of a side that `sessions` read between them.
+    pub fn new(s: &Session, estimate: Estimate, sessions: usize) -> JoinTable {
+        let Estimate { rows, width, common } = estimate;
+        let size = Size::choose(hash_mem(s), rows, width, common);
         JoinTable {
             buckets: vec![END; size.buckets],
             rows: Vec::new(),
@@ -151,6 +202,7 @@ impl JoinTable {
             outer: files(size.batches),
             reader: Reader::default(),
             grows: true,
+            splits: if sessions > 1 { (sessions * 2).next_power_of_two() } else { 2 },
             total: 0,
             used: 0,
             allowed: size.allowed,
@@ -225,7 +277,7 @@ impl JoinTable {
             self.allowed *= 2;
             return Ok(());
         }
-        self.batches *= 2;
+        self.batches *= if self.batches == 1 { self.splits } else { 2 };
         self.inner.resize_with(self.batches, || None);
         self.outer.resize_with(self.batches, || None);
         let rows = std::mem::take(&mut self.rows);
@@ -387,9 +439,44 @@ impl JoinTable {
 #[cfg(test)]
 mod tests {
     use teseladb_rel_core::Row;
+    use teseladb_rel_nodes::{Plan, ResultPlan};
     use teseladb_rel_testkit::Kit;
 
     use super::*;
+
+    const TEN: Estimate = Estimate { rows: 10.0, width: 4, common: false };
+
+    #[test]
+    fn a_table_of_columns_says_what_the_rows_that_came_need() {
+        let memory = 128 << 10;
+        let took = Took::default();
+        took.held(7);
+        let of = |rows, came| Estimate { rows, ..TEN }.report(memory, came, &took);
+        let sizes = |r: HashReport| (r.first_batches, r.batches, r.peak);
+        assert_eq!(sizes(of(100.0, 100)), (1, 1, 7));
+        // It took less than a table of rows.
+        assert_eq!(sizes(of(100.0, 20_000)), (1, 1, 7));
+        took.runs.set(3);
+        let as_many = of(20_000.0, 20_000);
+        assert!(as_many.batches > 1 && as_many.batches == as_many.first_batches, "{as_many:?}");
+        // The planner thought of fewer rows than came, and of more.
+        assert_eq!(sizes(of(100.0, 20_000)), (1, as_many.batches, 7));
+        assert_eq!(of(20_000.0, 100), as_many);
+        // With the same key in all of them, more batches do not part them.
+        took.parts.set(1);
+        assert_eq!(sizes(of(100.0, 20_000)), (1, 2, 7));
+    }
+
+    #[test]
+    fn a_table_that_each_session_takes_whole_is_for_all_its_rows() {
+        let side = Plan { plan_rows: 8_333.0, plan_width: 4, ..Plan::default() };
+        let mut hash = Hash { rows_total: 20_000.0, ..Hash::default() };
+        hash.plan.lefttree = Some(ResultPlan { plan: side, ..ResultPlan::default() }.into());
+        assert_eq!(Estimate::new(&hash).rows, 8_333.0);
+        hash.plan.parallel_aware = true;
+        let estimate = Estimate::new(&hash);
+        assert_eq!((estimate.rows, estimate.width, estimate.common), (20_000.0, 4, false));
+    }
 
     #[test]
     fn the_first_size_is_that_of_the_reference() {
@@ -414,7 +501,7 @@ mod tests {
         let mut kit = Kit::new(&[]);
         let s = &mut kit.session;
         s.guc.set("work_mem", "64");
-        let mut table = JoinTable::new(s, 10.0, 4, false);
+        let mut table = JoinTable::new(s, TEN, 1);
         assert_eq!(table.batches(), 1);
         let count = 20_000;
         for i in 0..count {
@@ -470,7 +557,7 @@ mod tests {
         let mut kit = Kit::new(&[]);
         let s = &mut kit.session;
         s.guc.set("work_mem", "64");
-        let mut table = JoinTable::new(s, 10.0, 4, false);
+        let mut table = JoinTable::new(s, TEN, 1);
         for i in 0..20_000 {
             table.insert(s, 5, row(i)).unwrap();
         }
@@ -489,7 +576,7 @@ mod tests {
     fn a_table_of_one_batch_is_read_again() {
         let mut kit = Kit::new(&[]);
         let s = &mut kit.session;
-        let mut table = JoinTable::new(s, 10.0, 4, false);
+        let mut table = JoinTable::new(s, TEN, 1);
         table.insert(s, 5, row(5)).unwrap();
         table.finish();
         for _ in 0..2 {

@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use teseladb_rel_core::{FnTable, PgFn, Services, Session, SqlError, SqlResult};
+use teseladb_rel_core::{FnTable, PgFn, Services, Session, SqlError, SqlResult, SqlState};
 use teseladb_rel_testkit::Kit;
 use teseladb_sqlwire::rel::frame::Message;
 
@@ -33,6 +33,11 @@ pub struct TestPort {
     pub backend: Cell<i32>,
     pub zone: RefCell<Option<String>>,
     pub most: Cell<Option<usize>>,
+    /// Whether the statements are audited, and those that were.
+    pub audits: Cell<bool>,
+    pub audited: RefCell<Vec<(String, Option<SqlState>)>>,
+    /// The statements that went to the log with their error.
+    pub statements: RefCell<Vec<String>>,
     /// The stack in use, for a test that says it.
     pub used: Cell<Option<usize>>,
     /// Whether the node stops.
@@ -94,6 +99,19 @@ impl Port for TestPort {
 
     fn log(&self, message: &SqlError) {
         self.logged.borrow_mut().push(message.clone());
+    }
+
+    fn log_statement(&self, message: &SqlError, statement: &str) {
+        self.log(message);
+        self.statements.borrow_mut().push(statement.to_owned());
+    }
+
+    fn audits(&self) -> bool {
+        self.audits.get()
+    }
+
+    fn audit(&self, statement: &str, failed: Option<SqlState>) {
+        self.audited.borrow_mut().push((statement.to_owned(), failed));
     }
 
     fn settings(&self, at: Moment) -> Vec<(String, String)> {

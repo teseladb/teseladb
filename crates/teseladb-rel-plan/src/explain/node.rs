@@ -8,7 +8,7 @@ use teseladb_rel_nodes::{Node, Plan, PlannedStmt, SubLinkType, SubPlan};
 
 use super::format::Output;
 use super::state::Options;
-use super::subplans::subplans;
+use super::subplans::{Ready, subplans};
 use super::title::title;
 use super::usage::{buffers, log, millis};
 use super::workers::Workers;
@@ -314,7 +314,7 @@ impl Writer<'_> {
             }
         }
         let below = children(spot.node, spot.did);
-        let subs = subplans(spot.node, self.o.analyze);
+        let subs = subplans(spot.node, Ready::new(&self.o, self.stmt));
         let init = &spot.plan.init_plan;
         let has_members = members.is_some();
         if below.is_empty() && subs.is_empty() && init.is_empty() && !has_members {

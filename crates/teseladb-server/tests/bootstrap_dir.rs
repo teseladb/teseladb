@@ -1,8 +1,7 @@
-//! 013 T050 (FR-035, SC-007): `teseladb start --bootstrap-dir <dir>` takes the cluster's CA and
-//! the `root` password from `<dir>` on the first start. The node's certificate is signed by that
-//! CA, `root` signs in with that password, a client certificate of `$external` signed by that CA
-//! enters the administration port with `clusterAdmin`, files that are not 0600 stop the start, and
-//! a later start with another directory changes nothing.
+//! 013 T050 (FR-035, SC-007): `teseladb start --bootstrap-dir <dir>` takes the cluster's CA and the password of the first
+//! role from `<dir>` on the first start. The node's certificate is signed by that CA, the first role signs in with that
+//! password, a client certificate signed by that CA whose name is a superuser enters the administration port, files that
+//! are not 0600 stop the start, and a later start with another directory changes nothing.
 #![cfg(target_os = "linux")]
 
 mod started;
@@ -11,11 +10,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use started::{Client, credentials, dir, ok, root_client, run_once, start_with};
-use teseladb_bson::{Document, Value};
+use started::rel_client::Client;
+use started::{Started, credentials, dir, run_once, start_with};
 use teseladb_crypto::ec::NamedCurve;
 use teseladb_server::admin_http::{Method, request_with};
-use teseladb_server::pki::{CA_CERT, NODE_CERT};
+use teseladb_server::pki::{CA_CERT, FIRST_ROLE, NODE_CERT};
 use teseladb_tls::{CertifiedKey, Trust};
 use teseladb_x509::generate::{self, CertificateParams};
 use teseladb_x509::{Certificate, Name, PrivateKey, oid, pem};
@@ -65,7 +64,7 @@ fn disk_cert(data: &Path, file: &str) -> Certificate {
     Certificate::from_pem_all(&std::fs::read_to_string(data.join(file)).unwrap()).unwrap().remove(0)
 }
 
-/// A client certificate of `$external` signed by `ca`.
+/// The client certificate of the role `worker`, signed by `ca`.
 fn operator(ca: &Ca) -> CertifiedKey {
     let key = PrivateKey::generate_ec(NamedCurve::P256, &[9; 40]).unwrap();
     let subject = Name::build(&[
@@ -78,11 +77,11 @@ fn operator(ca: &Ca) -> CertifiedKey {
     CertifiedKey { chain: vec![cert], key }
 }
 
-/// `root` of the node whose data is in `data`: its credentials file holds the bootstrap
-/// password, which signs in.
-fn root(port: u16, ca: &Certificate, data: &Path) -> Client {
-    assert_eq!(credentials(data), ("root".to_owned(), ROOT_PASSWORD.to_owned()));
-    root_client(port, ca, data)
+/// The first role of the node whose data is in `data`: its credentials file holds the password of the bootstrap directory,
+/// which signs in.
+fn root(node: &Started, data: &Path) -> Client {
+    assert_eq!(credentials(data), (FIRST_ROLE.to_owned(), ROOT_PASSWORD.to_owned()));
+    node.owner(data)
 }
 
 #[test]
@@ -96,8 +95,7 @@ fn a_first_start_takes_the_ca_and_the_root_password_of_the_bootstrap_directory()
     bootstrap(&boot, &given, 0o644);
     let data_arg = data.to_str().unwrap();
     let boot_arg = boot.to_str().unwrap();
-    let (code, err) =
-        run_once(&["start", "--dbpath", data_arg, "--bootstrap-dir", boot_arg, "--port", "0"]);
+    let (code, err) = run_once(&["start", "--dbpath", data_arg, "--bootstrap-dir", boot_arg]);
     assert_ne!(code, 0);
     assert!(err.contains("0600"), "{err}");
     assert!(!data.join(CA_CERT).exists());
@@ -109,17 +107,8 @@ fn a_first_start_takes_the_ca_and_the_root_password_of_the_bootstrap_directory()
     assert!(leaf.verify_signed_by(&given.cert.public_key).is_ok());
     let log_text = std::fs::read_to_string(&log).unwrap();
     assert!(!log_text.contains(ROOT_PASSWORD), "the password stays out of the log");
-    // `root` signs in with the given password and makes the deployer an operator.
-    let mut c = root(node.port, &given.cert, &data);
-    let roles = Value::Array(
-        ["clusterAdmin", "clusterMonitor"]
-            .iter()
-            .map(|r| Value::Document(Document::new().with("role", *r).with("db", "admin")))
-            .collect(),
-    );
-    let user = "CN=worker,OU=deployers,O=teseladb";
-    let r = c.command("$external", Document::new().with("createUser", user).with("roles", roles));
-    assert!(ok(&r), "{r:?}");
+    // The first role signs in with the given password and makes the deployer an operator.
+    root(&node, &data).run("create role worker login superuser");
     // The deployer's certificate, signed by its own CA, enters the administration port.
     let mut client = teseladb_tls::ClientConfig::new(Trust::anchors(vec![given.cert.clone()]));
     client.identity = Some(operator(&given));
@@ -137,7 +126,7 @@ fn a_first_start_takes_the_ca_and_the_root_password_of_the_bootstrap_directory()
     bootstrap(&other, &ca(4, "Another CA"), 0o600);
     let node = start_with(&data, &log, &["--bootstrap-dir", other.to_str().unwrap()]);
     assert_eq!(disk_cert(&data, CA_CERT).der(), given.cert.der());
-    root(node.port, &given.cert, &data);
+    root(&node, &data);
 }
 
 #[test]

@@ -7,6 +7,7 @@ pub mod activity;
 pub mod alone;
 pub mod databases;
 pub mod found;
+pub mod freeing;
 pub mod leases;
 mod lock_message;
 pub(crate) mod message;
@@ -21,6 +22,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use teseladb_hlc::Hlc;
+use teseladb_rel_catalog::lease::{MAX_SKEW, Notices, TTL};
+use teseladb_rel_catalog::namespace::Round;
+use teseladb_rel_core::services::SchemaSeen;
 use teseladb_rel_core::{HashMap, Oid, Session, SqlError, SqlResult};
 use teseladb_rel_ext::stat_statements::Reset;
 pub use teseladb_rel_ext::stat_statements::Statements;
@@ -32,6 +36,7 @@ use teseladb_rel_txn::xid::table::{XidReport, XidTable};
 use teseladb_sqlwire::rel::cancel::{BackendId, CancelKey};
 
 use crate::channel::Stop;
+use crate::crew::Terms;
 pub use crate::logical::sender::status::{Sending, Stage};
 pub use crate::logical::workers::{Applying, Work};
 use crate::start::Of;
@@ -111,8 +116,12 @@ pub struct Activity {
     pub transactions: u32,
     /// Whether it may go on reading at the snapshot it has.
     pub reads: bool,
+    /// The mark of the first snapshot of its transaction, as far back as it can read; [`activity::TAKING`] while it takes it.
+    pub reads_from: Option<Hlc>,
     /// What it is: a client, or a sender of changes.
     pub kind: Kind,
+    /// The session whose statement it works for, 0 for none.
+    pub leader: i32,
     /// How far the command it runs is, for those that say it.
     pub progress: Option<Progress>,
     /// How far a sender is.
@@ -165,6 +174,8 @@ pub enum Kind {
     Sender = 2,
     /// It applies the changes of a subscription.
     Applier = 3,
+    /// It works for the statement of another session.
+    Parallel = 4,
 }
 
 impl Kind {
@@ -175,6 +186,7 @@ impl Kind {
             Kind::Client => "client backend",
             Kind::Sender => "walsender",
             Kind::Applier => "logical replication apply worker",
+            Kind::Parallel => "parallel worker",
         }
     }
 }
@@ -185,6 +197,10 @@ pub trait Reach {
     fn stop(&self, why: Stop);
     /// One of those it waits for ended or released a lock: it looks again now and not when its pause is over.
     fn look_again(&self) {}
+    /// Where it tells the versions of the schemas it works at. By default it does not.
+    fn schema(&self) -> Option<Rc<dyn SchemaSeen>> {
+        None
+    }
 }
 
 /// What a node asks of another.
@@ -198,8 +214,10 @@ pub enum Ask {
     Running(Hlc),
     /// A snapshot one of its sessions left.
     Exported(String),
-    /// To doubt its leases of the schema of a database: its version is about to change.
-    Changing(Oid),
+    /// To doubt its leases of the schema of a database that are older than a version, which is about to be the committed one.
+    Changing(Oid, u64),
+    /// What it was told of so. A node of this number asks it, which is there again.
+    Told(u64),
     /// To look at the notifications of a database: its queue ends at a place.
     Notified(Oid, u64),
     /// Which of its sessions listens to the notifications of a database from further back.
@@ -234,6 +252,17 @@ pub enum Ask {
     Watch(Vec<Blocker>),
     /// To wake its sessions that wait for some that ended.
     Over(Vec<Blocker>),
+    /// To start sessions that work for the statement of one of another node, up to a number of them.
+    Hire(Terms, usize),
+    /// To leave in its boxes what comes from a shard of another node: the numbers of the lane and of the piece, and its bytes.
+    Boxes {
+        /// The node and the shard.
+        from: (u64, u32),
+        /// The lane and the piece.
+        at: (u64, u64),
+        /// What it has.
+        bytes: Vec<u8>,
+    },
 }
 
 /// What a node answers.
@@ -267,6 +296,10 @@ pub enum Answer {
     Clock(Hlc),
     /// The number of the transaction and its mark, if there is one since the node started.
     LastCommit(Option<(u64, Hlc)>),
+    /// The boxes of the sessions it started, or those that are not there.
+    Boxes(Vec<u64>),
+    /// Whether it heard of every change of a schema, and the newest version it was told of for each database.
+    Told(bool, Vec<(Oid, u64)>),
 }
 
 /// The other nodes, as a session asks them.
@@ -279,8 +312,8 @@ pub trait Peers {
     fn ask(&self, ask: &Ask) -> SqlResult<Vec<Answer>>;
     /// Tells every node, this one before it returns, something nobody waits for.
     fn tell(&self, ask: &Ask);
-    /// How many times this node was told that the schema of a database is about to change.
-    fn changes(&self, database: Oid) -> u64;
+    /// What this node was told of the changes of the schema of a database.
+    fn changes(&self, database: Oid) -> Notices;
     /// The furthest place of the queue of the notifications of a database that this node was told of.
     fn notified(&self, database: Oid) -> u64;
     /// Notes in this node that a session listens to the notifications of a database from a place on, or that it does no
@@ -288,6 +321,12 @@ pub trait Peers {
     fn hear(&self, database: Oid, backend: i32, from: Option<u64>);
     /// Changes what a session of this node tells of itself.
     fn note(&self, backend: i32, change: &mut dyn FnMut(&mut Activity));
+    /// What tells the sessions of this node from those of another with the same numbers ([`BackendId::round`]).
+    fn round(&self) -> u64;
+    /// Where a session of this node tells the versions of the schemas it works at. By default nobody reads them.
+    fn schema_of(&self, _backend: i32) -> Option<Rc<dyn SchemaSeen>> {
+        None
+    }
     /// How many times this node was told to look at the subscriptions, and those whose worker can start at once since it
     /// had been told so many times. By default nobody tells.
     fn woken(&self, _since: u64) -> (u64, Vec<Oid>) {
@@ -305,6 +344,7 @@ struct Slot(Option<Rc<dyn Peers>>);
 
 /// Gives a session its nodes.
 pub fn attach(s: &mut Session, peers: Rc<dyn Peers>) {
+    s.slot::<Round>().0 = peers.round();
     s.slot::<Slot>().0 = Some(peers);
 }
 
@@ -349,7 +389,11 @@ pub struct Sessions<R> {
     meters: Meters,
     exported: BTreeMap<String, (i32, Exported)>,
     exports: u64,
-    changing: HashMap<Oid, u64>,
+    changing: HashMap<Oid, Notices>,
+    /// Since when it hears of every change of a schema, if it does.
+    hears: Option<i64>,
+    /// Since when it asks the others which ones it missed.
+    asks: Option<i64>,
     notified: HashMap<Oid, u64>,
     listening: BTreeMap<(Oid, i32), u64>,
     reloads: u64,
@@ -380,6 +424,8 @@ impl<R: Reach> Sessions<R> {
             exported: BTreeMap::new(),
             exports: 0,
             changing: HashMap::default(),
+            hears: Some(0),
+            asks: None,
             notified: HashMap::default(),
             listening: BTreeMap::new(),
             reloads: 0,
@@ -404,15 +450,27 @@ impl<R: Reach> Sessions<R> {
         let number = ((self.node & NODE_MASK) << NUMBER_BITS) | (number & ((1 << NUMBER_BITS) - 1));
         let key = CancelKey::new(backend, protocol, random);
         let activity = Activity { backend: backend.0, ..Activity::default() };
-        self.entries
-            .insert(backend.0, Entry { key: key.clone(), number, activity, waits: None, reach });
+        let entry = Entry { key: key.clone(), number, activity, waits: None, reach };
+        self.entries.insert(backend.0, entry);
         key
+    }
+
+    /// What tells its sessions from those of another node with the same numbers ([`BackendId::round`]).
+    #[must_use]
+    pub fn round(&self) -> u64 {
+        BackendId::round(self.node)
     }
 
     /// The number of a session that no other of the cluster has or had.
     #[must_use]
     pub fn number(&self, backend: i32) -> Option<u64> {
         self.entries.get(&backend).map(|e| e.number)
+    }
+
+    /// Where a session of this node tells the versions of the schemas it works at.
+    #[must_use]
+    pub fn schema_of(&self, backend: i32) -> Option<Rc<dyn SchemaSeen>> {
+        self.entries.get(&backend).and_then(|e| e.reach.schema())
     }
 
     /// How to reach a session of this node.
@@ -597,10 +655,48 @@ impl<R: Reach> Sessions<R> {
         self.exported.remove(name);
     }
 
-    /// How many times the node was told that the schema of a database is about to change.
+    /// What the node was told of the changes of the schema of a database.
     #[must_use]
-    pub fn changes(&self, database: Oid) -> u64 {
-        self.changing.get(&database).copied().unwrap_or(0)
+    pub fn changes(&self, database: Oid) -> Notices {
+        let told = self.changing.get(&database).copied().unwrap_or_default();
+        Notices { since: self.hears, ..told }
+    }
+
+    /// The others may have changed a schema without telling this node.
+    pub fn misses(&mut self) {
+        (self.hears, self.asks) = (None, None);
+    }
+
+    /// Whether it hears of every change of a schema.
+    #[must_use]
+    pub fn hears(&self) -> bool {
+        self.hears.is_some()
+    }
+
+    /// Takes what the others were told of, once they find this node when they look for whom to tell, and gives what it did
+    /// not know. From then on it hears of every change, if one of them does or there is none. Otherwise who told of a
+    /// change can be gone while its commit is on its way, and the node waits for longer than any commit lasts: since
+    /// `gone`, when the last of those that are not there was for the last time, or since it asks if others start too.
+    pub fn learn(&mut self, others: Vec<Answer>, gone: Option<i64>, now: i64) -> Vec<(Oid, u64)> {
+        let asks = *self.asks.get_or_insert(now);
+        let last = if others.is_empty() { gone } else { Some(asks) };
+        let mut hears = last.is_none_or(|last| now >= last + TTL + MAX_SKEW);
+        let mut new = Vec::new();
+        for answer in others {
+            let Answer::Told(all, changes) = answer else { continue };
+            hears |= all;
+            for (database, version) in changes {
+                let told = self.changing.entry(database).or_default();
+                if told.version < version {
+                    told.add(version);
+                    new.push((database, version));
+                }
+            }
+        }
+        if hears {
+            (self.hears, self.asks) = (Some(now), None);
+        }
+        new
     }
 
     /// How many times the node was asked to read the settings of the cluster again.
@@ -643,6 +739,7 @@ impl<R: Reach> Sessions<R> {
             virtual_xid: (a.backend, a.transactions),
             in_transaction: a.transaction != 0,
             wait: entry.waits.clone(),
+            schema: entry.reach.schema().map_or_else(Vec::new, |at| at.versions()),
         }
     }
 
@@ -660,9 +757,13 @@ impl<R: Reach> Sessions<R> {
             Ask::Exported(name) => {
                 Answer::Exported(self.exported.get(name).map(|(_, snapshot)| snapshot.clone()))
             }
-            Ask::Changing(database) => {
-                *self.changing.entry(*database).or_default() += 1;
+            Ask::Changing(database, version) => {
+                self.changing.entry(*database).or_default().add(*version);
                 Answer::Found(true)
+            }
+            Ask::Told(_) => {
+                let all = self.changing.iter().map(|(database, told)| (*database, told.version));
+                Answer::Told(self.hears(), all.collect())
             }
             Ask::Notified(database, at) => {
                 let last = self.notified.entry(*database).or_insert(*at);
@@ -678,7 +779,9 @@ impl<R: Reach> Sessions<R> {
                     Of::Role(role) => a.user == *role,
                     Of::Database(database) => a.database == *database,
                 };
-                let count = self.entries.values().filter(|e| of_it(&e.activity)).count();
+                let is_client = |a: &Activity| matches!(a.kind, Kind::Client | Kind::Sender);
+                let all = self.entries.values().map(|e| &e.activity);
+                let count = all.filter(|a| is_client(a) && of_it(a)).count();
                 Answer::Count(count as i64)
             }
             Ask::Activity(backend) => {
@@ -711,6 +814,8 @@ impl<R: Reach> Sessions<R> {
                 Answer::Statements(self.statements.clone())
             }
             Ask::Clock => Answer::Clock(Hlc { physical: now_ms, logical: 0 }),
+            // Whoever has the sessions and the boxes answers these.
+            Ask::Hire(..) | Ask::Boxes { .. } => Answer::Found(false),
             Ask::LastCommit => Answer::LastCommit(self.last_commit),
             Ask::Subscriptions(at_once) => {
                 self.woken += 1;

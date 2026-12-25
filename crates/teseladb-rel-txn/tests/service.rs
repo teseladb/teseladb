@@ -828,7 +828,7 @@ fn a_span_holds_what_was_committed_in_it() {
     assert!(before.bytes > 0, "{before:?}");
     assert_eq!(
         stats(&mut one, b"\x01b", b"\x01c"),
-        SpanStats { leaders: vec![1], keys: 0, bytes: 0 }
+        SpanStats { leaders: vec![1], here: 1, keys: 0, bytes: 0 }
     );
     one.write(b"\x01b", &"b".repeat(1_000));
     one.commit().unwrap();

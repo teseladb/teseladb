@@ -5,13 +5,14 @@ use std::net::IpAddr;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
+use crate::ldap_client::LdapLogin;
 use teseladb_auth::oidc::Token;
-use teseladb_rel_core::{Oid, Severity, SqlError, SqlResult, states};
+use teseladb_rel_core::{Oid, Session, Severity, SqlError, SqlResult, states};
+use teseladb_rel_nodes::explain::MemoryUse;
 use teseladb_rel_session::node::{Answer, Ask, Peers};
 use teseladb_rel_session::start::{Of, Site};
 use teseladb_rel_session::stat::server::Facts;
 use teseladb_sqlwire::rel::hba::Rule;
-use teseladb_wire::commands::LdapLogin;
 
 use super::conn::Conn;
 use super::peers::NodePeers;
@@ -22,10 +23,19 @@ use crate::ldap_client::{LdapOpts, LdapServer};
 use crate::log::json_string;
 use crate::sql_thread;
 
+/// The memory of the core: a session runs in one, and the plans are made without giving it to others. It is counted by pages, so
+/// what is in use and what was taken are the same.
+pub(super) fn memory_use(_: &mut Session) -> SqlResult<MemoryUse> {
+    let bytes = teseladb::engine::core::memory::stats().allocated_memory() as u64;
+    Ok(MemoryUse { used: bytes, allocated: bytes })
+}
+
 /// The node, for a connection.
 pub(super) struct NodeSite {
     pub(super) side: Rc<Side>,
     pub(super) conn: Rc<Conn>,
+    /// What a token has to be for, when it is not for the port of SQL.
+    pub(super) resource: Option<String>,
 }
 
 /// What the node says of itself to the functions of SQL.
@@ -152,15 +162,10 @@ fn directory(rule: &Rule, user: &str) -> Result<Directory, String> {
 }
 
 impl NodeSite {
-    /// Whether an issuer that the node knows gave a token to a user.
-    fn takes_token(&self, rule: &Rule, user: &str, jwt: &str) -> Result<bool, String> {
+    /// The name in a token of an issuer that the node knows.
+    pub(super) fn named(&self, jwt: &str) -> Result<String, String> {
         let oidc = self.side.node.oidc.as_ref().ok_or("the node knows no issuer of tokens")?;
         let token = Token::parse(jwt).map_err(|e| e.0)?;
-        let of_rule = rule.option("issuer").unwrap_or_default();
-        let of_rule = of_rule.split("/.well-known/").next().unwrap_or_default();
-        if token.issuer != of_rule {
-            return Err("the token is of another issuer".into());
-        }
         let provider = oidc.providers.by_issuer(&token.issuer).ok_or("an unknown issuer")?;
         let now = i64::try_from(crate::clock::wall_ms() / 1_000).unwrap_or(i64::MAX);
         let keys = |refresh| {
@@ -170,9 +175,21 @@ impl NodeSite {
         // The issuer may have changed its keys since they were read.
         let known =
             if known.0.iter().any(|(kid, _)| *kid == token.kid) { known } else { keys(true)? };
-        let identity = token.verify(&oidc.providers, &known, now).map_err(|e| e.0)?;
+        let resource = self.resource.as_deref();
+        let identity = token.verify_for(&oidc.providers, &known, now, resource).map_err(|e| e.0)?;
         let name = identity.user.user;
-        let name = name.strip_prefix(&format!("{}/", provider.prefix)).unwrap_or(&name);
+        Ok(name.strip_prefix(&format!("{}/", provider.prefix)).unwrap_or(&name).to_owned())
+    }
+
+    /// Whether the issuer of a rule gave a token to a user.
+    fn takes_token(&self, rule: &Rule, user: &str, jwt: &str) -> Result<bool, String> {
+        let token = Token::parse(jwt).map_err(|e| e.0)?;
+        let of_rule = rule.option("issuer").unwrap_or_default();
+        let of_rule = of_rule.split("/.well-known/").next().unwrap_or_default();
+        if token.issuer != of_rule {
+            return Err("the token is of another issuer".into());
+        }
+        let name = self.named(jwt)?;
         if rule.has_map() || name != user {
             let who = format!("provided user name ({user}) and authenticated user name ({name})");
             return Err(format!("{who} do not match"));

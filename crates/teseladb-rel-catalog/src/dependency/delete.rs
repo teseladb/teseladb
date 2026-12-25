@@ -2,7 +2,6 @@
 
 use teseladb_rel_core::error::Severity;
 use teseladb_rel_core::ids::*;
-use teseladb_rel_core::services::WaitPolicy;
 use teseladb_rel_core::{Datum, HashMap, Oid, Session, SqlError, SqlResult, states};
 
 use super::{
@@ -11,6 +10,7 @@ use super::{
 };
 use crate::describe::description;
 use crate::forms::PgDepend;
+use crate::object::address::{lock_object, unlock_object};
 use crate::object::{ObjectAddress, property};
 use crate::syscache::object_row;
 use crate::{increment, lock};
@@ -116,12 +116,12 @@ pub fn lock_to_drop(s: &mut Session, object: ObjectAddress, how: Deletion) -> Sq
     } else {
         lock::ACCESS_EXCLUSIVE
     };
-    s.txn().lock_table(s, object.object, mode, WaitPolicy::Block).map(|_| ())
+    lock_object(s, object, mode)
 }
 
 /// Releases the lock of an object that is not to go after all.
 pub fn unlock_to_drop(s: &mut Session, object: ObjectAddress) {
-    s.txn().unlock_table(s, object.object, lock::ACCESS_EXCLUSIVE);
+    unlock_object(s, object, lock::ACCESS_EXCLUSIVE);
 }
 
 fn name(s: &mut Session, object: ObjectAddress) -> SqlResult<String> {

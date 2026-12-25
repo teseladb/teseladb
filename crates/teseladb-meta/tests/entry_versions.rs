@@ -67,6 +67,7 @@ fn new_entries() -> Vec<Group0Command> {
         },
         limits(true, true),
         limits(false, false),
+        Group0Command::EnrollNode { id: [1; 16], secret_hash: [2; 32], key_hash: [3; 32] },
         Group0Command::Catalog(CatalogCommand::SetSqlSchema {
             collection: 1,
             expected_version: 0,

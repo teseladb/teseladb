@@ -11,7 +11,7 @@ use crate::lsyscache::{get_op_opfamily_strategy, get_opclass_family, get_opcode}
 /// The constraints of a relation.
 pub fn constraints(s: &mut Session, relation: Oid) -> SqlResult<Vec<PgConstraint>> {
     let filter = [(con::CONRELID, relation.into())];
-    let rows = s.catalog().scan(s, con::CONSTRAINT_RELATION_ID, &filter)?;
+    let rows = s.catalog().known(s, con::CONSTRAINT_RELATION_ID, &filter)?;
     rows.iter().map(|r| PgConstraint::of(r)).collect()
 }
 
@@ -25,7 +25,7 @@ pub fn foreign_keys(s: &mut Session, relation: Oid) -> SqlResult<Vec<PgConstrain
 /// The statistics objects of a relation, in the order of their identifiers.
 pub fn statistics_objects(s: &mut Session, relation: Oid) -> SqlResult<Vec<Oid>> {
     let filter = [(ext::STXRELID, relation.into())];
-    let rows = s.catalog().scan(s, ext::STATISTIC_EXT_RELATION_ID, &filter)?;
+    let rows = s.catalog().known(s, ext::STATISTIC_EXT_RELATION_ID, &filter)?;
     let mut found = rows.iter().map(|r| r.oid(ext::OID)).collect::<SqlResult<Vec<_>>>()?;
     found.sort_unstable();
     Ok(found)
@@ -55,11 +55,11 @@ pub fn index_predicate(index: &IndexInfo) -> SqlResult<Vec<Node>> {
 /// identifier for the one it does not have.
 pub fn key_indexes(s: &mut Session, relation: &Relation) -> SqlResult<(Oid, Oid)> {
     let filter = [(pg_index::INDRELID, relation.oid.into())];
-    let rows = s.catalog().scan(s, pg_index::INDEX_RELATION_ID, &filter)?;
+    let rows = s.catalog().known(s, pg_index::INDEX_RELATION_ID, &filter)?;
     let (mut primary, mut deferrable, mut chosen) = (Oid::INVALID, false, Oid::INVALID);
     let partitioned = relation.kind == pg_class::RELKIND_PARTITIONED_TABLE;
-    for row in rows {
-        let i = PgIndex::of(&row)?;
+    for row in rows.iter() {
+        let i = PgIndex::of(row)?;
         if !i.indislive || !i.indisunique || i.indpred.is_some() {
             continue;
         }
