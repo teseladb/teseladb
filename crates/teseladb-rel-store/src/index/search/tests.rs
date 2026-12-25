@@ -29,9 +29,14 @@ const CLASS: Oid = Oid(50_003);
 const WORD: u16 = 1;
 const SAME: u16 = 2;
 
+/// What the entry of a row has besides its texts.
+const TOLD: &[u8] = b" #";
+
 thread_local! {
     /// How many rows were put in the rows in memory since this was looked at.
     static PUT: Cell<usize> = const { Cell::new(0) };
+    /// How many entries were made with what only another one knows.
+    static ASKED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A search of the tests: a row meets a word when some column has it, and has the score of how many times it does.
@@ -45,7 +50,20 @@ impl SearchIndex for Words {
         self
     }
 
-    fn entry(&self, _: &mut Session, values: &[Option<Datum>]) -> SqlResult<Option<Vec<u8>>> {
+    fn entry(&self, s: &mut Session, values: &[Option<Datum>]) -> SqlResult<Option<Vec<u8>>> {
+        ASKED.set(ASKED.get() + 1);
+        Ok(self.name_of(s, values)?.map(|name| [name.as_slice(), TOLD].concat()))
+    }
+
+    fn name_in(&self, entry: &[u8]) -> SqlResult<Vec<u8>> {
+        Ok(entry.strip_suffix(TOLD).unwrap().to_vec())
+    }
+
+    fn asks(&self) -> bool {
+        true
+    }
+
+    fn name_of(&self, _: &mut Session, values: &[Option<Datum>]) -> SqlResult<Option<Vec<u8>>> {
         assert_eq!(values.len(), self.columns.len());
         let texts = values.iter().flatten().map(Datum::as_str).collect::<SqlResult<Vec<_>>>()?;
         Ok((!texts.is_empty()).then(|| texts.join(" ").into_bytes()))
@@ -230,6 +248,27 @@ fn the_session_remembers_the_scores_until_the_transaction_ends() {
     assert!(s.slot::<Searches>().of(index).is_empty());
     db.commit();
     assert!(db.kit.session.slot::<Searches>().is_empty());
+}
+
+#[test]
+fn the_entry_of_a_row_is_made_once_for_each_text_it_has() {
+    let (mut db, table) = made(&TEXTS);
+    let index = index(&mut db, table);
+    db.begin();
+    let ids: Vec<_> = db.all(table).into_iter().map(|row| row.id).collect();
+    ASKED.set(0);
+    let text = |t: &str| Some(Datum::text(t));
+    // The texts of the row stay.
+    db.update(table, &ids[1], vec![Some(1.into()), text("a dog"), None]);
+    assert_eq!(ASKED.get(), 0);
+    db.update(table, &ids[0], vec![Some(0.into()), text("a bird"), None]);
+    assert_eq!(ASKED.get(), 1, "only for the new text");
+    db.delete(table, &ids[3]);
+    assert_eq!(ASKED.get(), 1);
+    db.next();
+    assert_eq!(db.firsts(table, words(index, &[Some("cat")])), [4]);
+    assert_eq!(db.firsts(table, words(index, &[Some("dog")])), [1]);
+    assert_eq!(db.firsts(table, words(index, &[Some("bird")])), [0]);
 }
 
 #[test]

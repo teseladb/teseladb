@@ -407,7 +407,8 @@ fn best_candidate(v: &View<'_>, replicas: &[NodeId], eligible: &[NodeId]) -> Opt
 }
 
 /// The first movable range that `from` replicates and `to` does not, and whose zone lets it go
-/// to `to`.
+/// to `to`. One with a replica on a node that does not answer stays: its other replicas are the quorum
+/// it has left, and the repair comes first.
 fn range_to_move(v: &View<'_>, zones: &Zones, from: NodeId, to: NodeId) -> Option<GroupId> {
     let may_go = |r: &RangeDesc| match zones.placement(&r.start, &r.end) {
         Placement::Anywhere => true,
@@ -415,6 +416,7 @@ fn range_to_move(v: &View<'_>, zones: &Zones, from: NodeId, to: NodeId) -> Optio
         Placement::CutAt(_) => false,
     };
     v.movable()
+        .filter(|r| r.nodes().iter().all(|n| v.states.get(n) == Some(&LiveState::Alive)))
         .find(|r| r.nodes().contains(&from) && !r.nodes().contains(&to) && may_go(r))
         .map(|r| r.group)
 }

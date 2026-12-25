@@ -1,5 +1,5 @@
 //! Ranges split by size on a running node and their replicas follow the cluster (007 FR-003,
-//! FR-005, FR-007, FR-022): with a small split size, writing a few hundred rows splits the range of
+//! FR-005, FR-007, FR-022): with a small split size, writing some rows splits the range of
 //! their table several times while the writes go on; the pieces cover the space of SQL without a
 //! gap and every row stays readable through the routing table. Two nodes that join then get
 //! replicas of every range, those born from a split as a snapshot (their logs lack the data the
@@ -44,9 +44,12 @@ mod cases {
 
     const READY: Duration = Duration::from_secs(60);
     const ASK: Duration = Duration::from_secs(2);
-    const ROWS: u32 = 600;
-    /// Split size: a few dozen rows.
-    const SPLIT_BYTES: u64 = 24 << 10;
+    const ROWS: u32 = 1500;
+    /// Split size: a few hundred rows. The catalogs of the databases of a new cluster take more than ten megabytes, which
+    /// a smaller one would cut into a hundred ranges before the first session.
+    const SPLIT_BYTES: u64 = 512 << 10;
+    /// Characters of a row's text, under the size from which a row is compressed.
+    const TEXT: usize = 1800;
 
     pub fn main() {
         procs::main(
@@ -63,10 +66,10 @@ mod cases {
             snapshot_entries: 32,
             split_bytes: SPLIT_BYTES,
             lsm: LsmConfig {
-                memtable_bytes: 16 << 10,
+                memtable_bytes: 256 << 10,
                 block_bytes: 4096,
-                target_file_bytes: 64 << 10,
-                l1_bytes: 256 << 10,
+                target_file_bytes: 256 << 10,
+                l1_bytes: 1 << 20,
                 cache_bytes: 1 << 20,
                 ..LsmConfig::default()
             },
@@ -79,7 +82,7 @@ mod cases {
     }
 
     fn value(i: u32) -> String {
-        format!("{i:05}-{}", "w".repeat(300))
+        format!("{i:05}-{}", "w".repeat(TEXT))
     }
 
     fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {

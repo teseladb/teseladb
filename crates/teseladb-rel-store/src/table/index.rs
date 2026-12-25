@@ -421,6 +421,26 @@ impl Index {
         self.is_tree() || self.method == Method::Brin
     }
 
+    /// The entries a row has, to compare them or take them away: those of an index that asks for what it keeps have the
+    /// name of the row in its place.
+    pub fn entries_there(
+        &self,
+        s: &mut Session,
+        space: TableSpace,
+        (row_key, number): (&[u8], u64),
+        row: &Row,
+    ) -> SqlResult<Vec<Entry>> {
+        if !search::asks(self) {
+            return self.entries(s, space, (row_key, number), row);
+        }
+        self.check_order()?;
+        if self.takes(s, row)? {
+            search::named(s, self, space, row_key, row)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     /// The entries of a row, whose key is `row_key` and which has a hidden number.
     pub fn entries(
         &self,

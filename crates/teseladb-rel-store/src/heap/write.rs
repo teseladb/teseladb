@@ -11,13 +11,16 @@ use teseladb_rel_core::{HashSet, Oid, Row, Session, Severity, SqlError, SqlResul
 use super::{
     Counter, KeptRows, Reader, count_changes, decode, forwarded, next_number, row_id, split_id,
 };
-use crate::index::{size, tree, unique};
+use crate::index::{search, size, tree, unique};
 use crate::kv::{
     Expect, KvHandle, KvValue, KvWrite, LockOutcome, ScanOpts, See, Span, Version, WriteBatch,
 };
 use crate::large;
 use crate::row::Encoded;
 use crate::table::{Entry, Index, MOVED, Table, entry_row, is_entry};
+
+/// Entries of a row by their key, each with its index.
+type Entries = BTreeMap<Vec<u8>, (Oid, Entry)>;
 
 /// What changes the rows of a table for a statement.
 pub struct Writer {
@@ -465,21 +468,41 @@ impl Writer {
         }
     }
 
-    /// The entries a row has in the indexes that nobody has dropped.
-    fn entries(
+    /// The entries a row gets in the indexes that are written, in the place of a row that has those of `before`.
+    fn entries_after(
         &self,
         s: &mut Session,
         suffix: (&[u8], u64),
         row: &Row,
-        writes_only: bool,
-    ) -> SqlResult<BTreeMap<Vec<u8>, (Oid, Entry)>> {
+        before: &Entries,
+    ) -> SqlResult<Entries> {
+        let (mut out, space) = (BTreeMap::new(), self.table().space);
+        let is_there = |entry: &Entry| {
+            before.get(&entry.key).is_some_and(|(_, there)| there.value == entry.value)
+        };
+        for index in self.table().indexes.iter().filter(|i| i.writes) {
+            let named = match search::asks(index) {
+                true => Some(index.entries_there(s, space, suffix, row)?),
+                false => None,
+            };
+            let entries = match named.filter(|named| named.iter().all(is_there)) {
+                Some(named) => named,
+                None => new_entries(s, index, space, suffix, row)?,
+            };
+            for entry in entries {
+                out.insert(entry.key.clone(), (index.oid, entry));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The entries a row has in the indexes that nobody has dropped.
+    fn entries(&self, s: &mut Session, suffix: (&[u8], u64), row: &Row) -> SqlResult<Entries> {
         let mut out = BTreeMap::new();
-        for index in self.table().indexes.iter().filter(|i| i.writes || !writes_only) {
+        for index in &self.table().indexes {
             let space = self.table().space;
-            let entries = if writes_only {
-                new_entries(s, index, space, suffix, row)?
-            } else if index.public || !index.computes() {
-                index.entries(s, space, suffix, row)?
+            let entries = if index.public || !index.computes() {
+                index.entries_there(s, space, suffix, row)?
             } else {
                 self.old_entries(s, index, suffix, row)?
             };
@@ -502,7 +525,7 @@ impl Writer {
     ) -> SqlResult<Vec<Entry>> {
         let (txn, space) = (s.txn(), self.table().space);
         txn.sub_begin(s)?;
-        match index.entries(s, space, suffix, row) {
+        match index.entries_there(s, space, suffix, row) {
             Ok(entries) => {
                 txn.sub_commit(s)?;
                 return Ok(entries);
@@ -531,13 +554,8 @@ impl Writer {
 
     /// The entries a row that is taken leaves behind. While a unique index is not read, two rows can have the same key:
     /// the entry is of the one it names, and the other row has none.
-    fn left(
-        &self,
-        s: &mut Session,
-        suffix: &[u8],
-        row: &Row,
-    ) -> SqlResult<BTreeMap<Vec<u8>, (Oid, Entry)>> {
-        let mut out = self.entries(s, (suffix, 0), row, false)?;
+    fn left(&self, s: &mut Session, suffix: &[u8], row: &Row) -> SqlResult<Entries> {
+        let mut out = self.entries(s, (suffix, 0), row)?;
         let latest = self.reader.at.seeing(See::Latest);
         for index in self.table().indexes.iter().filter(|i| i.unique && !i.public) {
             let of =
@@ -663,7 +681,7 @@ impl Writer {
             RowLock::Update
         };
         let before = self.left(s, suffix, &old.row)?;
-        let after = self.entries(s, (&new_suffix, number), row, true)?;
+        let after = self.entries_after(s, (&new_suffix, number), row, &before)?;
         for (oid, entry) in after.values() {
             if let Some(index) = table.indexes.iter().find(|i| i.oid == *oid) {
                 size::check(s, &table, index, row, entry, number)?;

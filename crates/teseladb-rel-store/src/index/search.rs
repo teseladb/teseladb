@@ -69,6 +69,24 @@ pub fn entries(
     Ok(kept.iter().map(|kept| row_entry(index, space, row_key, kept)).collect())
 }
 
+/// Whether the entries of an index are only made when the name of a row is new ([`SearchIndex::asks`]).
+pub fn asks(index: &Index) -> bool {
+    index.search.as_ref().is_some_and(|search| search.index.asks())
+}
+
+/// The entry of a row with its name in the place of what the index keeps of it.
+pub fn named(
+    s: &mut Session,
+    index: &Index,
+    space: TableSpace,
+    row_key: &[u8],
+    row: &Row,
+) -> SqlResult<Vec<Entry>> {
+    let values = index.values(s, row, index.info.columns.len())?;
+    let name = search_of(index)?.index.name_of(s, &values)?;
+    Ok(name.iter().map(|name| row_entry(index, space, row_key, name)).collect())
+}
+
 /// A scan of the rows that meet a search, the best first.
 pub struct FoundRows {
     rows: RankedRows,

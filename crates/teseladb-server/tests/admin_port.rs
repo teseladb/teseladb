@@ -147,8 +147,12 @@ fn every_subcommand_works_against_a_node() {
     assert_eq!((code, err.as_str()), (1, "teseladb admin: no range 77777\n"));
     // Without `--at`, by the middle of the range's data, which the node measures on request: a
     // range with too little data to have a middle is refused.
-    let (code, _, err) = admin(&at, &["range", "split", &one]);
-    assert_eq!(code, 1, "{err}");
+    // The merge answers before the range has settled, and one in the middle of a change says so.
+    let err = until("the merged range settled", || {
+        let (code, _, err) = admin(&at, &["range", "split", &one]);
+        assert_eq!(code, 1, "{err}");
+        (!err.contains("RangeBusy")).then_some(err)
+    });
     assert!(err.contains("no data of the range to cut it by size"), "{err}");
     // Cluster parameters.
     let (code, _, err) =

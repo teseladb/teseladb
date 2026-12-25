@@ -160,6 +160,11 @@ pub trait SearchIndex: Debug {
     fn name_in(&self, entry: &[u8]) -> SqlResult<Vec<u8>> {
         Ok(entry.to_vec())
     }
+    /// Whether [`SearchIndex::entry`] asks somebody for what [`SearchIndex::name_of`] does without, as the vector of a text:
+    /// then the entry of a row is only made when its name is new.
+    fn asks(&self) -> bool {
+        false
+    }
     /// The conditions with all that a session has to work out, so that [`SearchRows::find`] does not need one.
     fn prepare(&self, s: &mut Session, keys: &[ScanKey]) -> SqlResult<Vec<ScanKey>>;
     /// Where the rows are looked for, without any.

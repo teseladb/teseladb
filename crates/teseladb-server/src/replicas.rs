@@ -3,7 +3,7 @@
 //! keeps the range's replicas in its descriptor, and the range's leader brings its Raft
 //! configuration there one change at a time: it adds the new nodes as learners, promotes each
 //! learner once it has the log up to the commit index, removes the nodes that left (never
-//! itself), and then tells Group 0 that the change settled.
+//! itself, and a voter only once every new node votes), and then tells Group 0 that the change settled.
 
 use teseladb_meta::group0::RangeDesc;
 use teseladb_raft::{ConfChange, ConfChangeKind, ConfState};
@@ -56,8 +56,11 @@ pub fn next_step_with(
     if let Some(&n) = conf.learners.iter().find(promotable) {
         return change(ConfChangeKind::PromoteLearner, n);
     }
-    let leaving =
-        conf.voters.iter().chain(&conf.learners).find(|n| !wanted.contains(n) && **n != me);
+    // A voter goes only once every node that comes votes: before, a range that already misses a node would be left
+    // without a quorum, and nothing could be changed in it any more.
+    let coming = wanted.iter().any(|n| !conf.voters.contains(n) && !permanent.contains(n));
+    let mut members = conf.learners.iter().chain(conf.voters.iter().filter(|_| !coming));
+    let leaving = members.find(|n| !wanted.contains(n) && **n != me);
     let demoted = || conf.voters.iter().find(|n| permanent.contains(n) && **n != me);
     if let Some(&n) = leaving.or_else(demoted) {
         return change(ConfChangeKind::Remove, n);
@@ -195,6 +198,27 @@ mod tests {
         // A leader the descriptor still names hands nothing over.
         let stays = desc(&[(1, V), (2, V)], false);
         assert_eq!(successor(&stays, &both, &caught_up, 9, me), None);
+    }
+
+    #[test]
+    fn a_voter_leaves_only_once_the_node_that_takes_its_place_votes() {
+        // Node 3 is down and the replica of node 1 moves to node 4.
+        let d = desc(&[(2, V), (3, V), (4, L)], true);
+        let me = NodeId(2);
+        let three = conf(&[1, 2, 3], &[4]);
+        let behind = [(NodeId(1), 9), (NodeId(3), 4), (NodeId(4), 0)];
+        assert_eq!(next_step(&d, &three, &behind, 9, me), None, "nodes 2 and 3 have no quorum");
+        let caught_up = [(NodeId(1), 9), (NodeId(3), 4), (NodeId(4), 9)];
+        assert_eq!(next_step(&d, &three, &caught_up, 9, me), cc(ConfChangeKind::PromoteLearner, 4));
+        assert_eq!(
+            next_step(&d, &conf(&[1, 2, 3, 4], &[]), &caught_up, 9, me),
+            cc(ConfChangeKind::Remove, 1)
+        );
+        // A learner that left counts for no quorum: it goes at once.
+        assert_eq!(
+            next_step(&d, &conf(&[2, 3], &[1, 4]), &behind, 9, me),
+            cc(ConfChangeKind::Remove, 1)
+        );
     }
 
     #[test]

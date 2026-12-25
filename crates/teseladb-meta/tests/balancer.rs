@@ -401,6 +401,25 @@ fn nothing_moves_while_a_range_changes_or_one_misses_a_replica() {
 }
 
 #[test]
+fn a_range_with_a_replica_on_a_node_that_does_not_answer_is_not_moved_for_balance() {
+    let mut sm = cluster(4);
+    for g in 1..=4 {
+        add_range(&mut sm, g, &[1, 2, 3]);
+    }
+    let mut w = World::new(sm, &[1, 2, 3]);
+    assert_eq!(w.replica_changes().len(), 1, "node 4 takes one");
+    w.states.insert(n(3), LiveState::Suspect);
+    assert_eq!(w.replica_changes(), []);
+    // Once it is dead its replicas are replaced, which is no move for balance.
+    w.states.insert(n(3), LiveState::Dead);
+    assert!(
+        w.replica_changes()
+            .iter()
+            .all(|(_, _, add, gone)| (add, gone) == (&vec![n(4)], &vec![n(3)]))
+    );
+}
+
+#[test]
 fn a_full_node_gives_a_replica_to_the_emptiest_and_takes_none() {
     let mut sm = cluster(4);
     for g in 1..=3 {

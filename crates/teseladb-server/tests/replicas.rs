@@ -63,16 +63,16 @@ mod cases {
         );
     }
 
-    /// Snapshots every 32 entries and a memtable of 16 KiB: the founder's log is compacted well
-    /// before the others join.
+    /// Snapshots every 32 entries and a memtable of 256 KiB, which the catalog of a new cluster fills several times: the
+    /// founder's log is compacted well before the others join.
     fn small(join: Vec<String>) -> NodeConfig {
         NodeConfig {
             snapshot_entries: 32,
             lsm: LsmConfig {
-                memtable_bytes: 16 << 10,
+                memtable_bytes: 256 << 10,
                 block_bytes: 4096,
-                target_file_bytes: 64 << 10,
-                l1_bytes: 256 << 10,
+                target_file_bytes: 256 << 10,
+                l1_bytes: 1 << 20,
                 cache_bytes: 1 << 20,
                 ..LsmConfig::default()
             },

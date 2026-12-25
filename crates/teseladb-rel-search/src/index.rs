@@ -177,6 +177,10 @@ impl SearchIndex for TextIndex {
         self.kept(s, values, self.model.as_deref())
     }
 
+    fn asks(&self) -> bool {
+        self.model.is_some()
+    }
+
     /// The vectors come from the texts, and asking for them again costs as much as the first time.
     fn name_of(&self, s: &mut Session, values: &[Option<Datum>]) -> SqlResult<Option<Vec<u8>>> {
         self.kept(s, values, None)
