@@ -22,7 +22,7 @@ use admin::Admin;
 use common::{DataDir, until};
 use fake_provider::{
     DIMS, MODEL, Mode, NodeLog, RERANK, RERANK_MODEL, documents_asked, rerank_score, set_mode,
-    setup_with, start, start_shaped, test_key,
+    setup_waiting, setup_with, start, start_shaped, test_key,
 };
 use rel_client::Client;
 use teseladb_auth::audit::{Destination, Format};
@@ -171,5 +171,72 @@ fn a_provider_that_fails_makes_its_statement_fail_and_keeps_nothing_of_it() {
     assert_eq!(c.values("select id from pets order by id"), ["1", "2", "3"]);
     set_mode(&control, Mode::Answer);
     c.values("insert into pets values (4, 'bad dog')");
+    node.stop();
+}
+
+/// How long the provider of the cases of a slow one has to answer.
+const PATIENT_MS: i32 = 60_000;
+/// Whoever waits for a transaction undoes it once it says nothing for 5 seconds.
+const SLOW: Duration = Duration::from_secs(8);
+
+/// Waits until the provider holds a request of `c`, whose statement was sent.
+fn is_held(looks: &mut Client, backend: &str) {
+    let asks = format!("select state from pg_stat_activity where pid = {backend}");
+    until("the statement runs", || (looks.values(&asks) == ["active"]).then_some(()));
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+#[test]
+fn a_transaction_goes_on_while_a_slow_provider_answers() {
+    let _log = NodeLog;
+    let (node, mut c, _asked, control) = setup_waiting(start, PATIENT_MS);
+    pets(&mut c);
+    c.values("create table counts (id int primary key, n int)");
+    c.values("insert into counts values (1, 0), (2, 0)");
+    let scored =
+        format!("update counts set n = tesela_rerank('{RERANK_MODEL}', 'cat', 'cat') where id = 2");
+    for (statement, count) in
+        [("insert into pets values (1, 'cat')", "11"), (scored.as_str(), "22")]
+    {
+        c.values("begin");
+        c.values("update counts set n = n + 1 where id = 1");
+        set_mode(&control, Mode::Hold);
+        c.send(statement);
+        // Another transaction waits for the row, and would undo the one that has it if it said nothing.
+        let mut other = Client::new(node.rel_addrs()[0]);
+        other.send("update counts set n = n + 10 where id = 1");
+        std::thread::sleep(SLOW);
+        set_mode(&control, Mode::Answer);
+        let answer = c.answer();
+        assert_eq!(rel_client::state(&answer), None, "{statement}: {answer:?}");
+        c.values("commit");
+        let answer = other.answer();
+        assert_eq!(rel_client::state(&answer), None, "{statement}: {answer:?}");
+        assert_eq!(c.values("select n from counts where id = 1"), [count]);
+    }
+    assert_eq!(c.values("select id from pets"), ["1"]);
+    node.stop();
+}
+
+#[test]
+fn a_statement_that_waits_for_a_provider_is_cancelled() {
+    let _log = NodeLog;
+    let (node, mut c, _asked, control) = setup_waiting(start, PATIENT_MS);
+    pets(&mut c);
+    let backend = c.one("select pg_backend_pid()");
+    let mut other = Client::new(node.rel_addrs()[0]);
+    set_mode(&control, Mode::Hold);
+    let scored = format!("select tesela_rerank('{RERANK_MODEL}', 'cat', 'cat')");
+    for statement in ["insert into pets values (1, 'cat')", &scored] {
+        c.send(statement);
+        is_held(&mut other, &backend);
+        let asked = Instant::now();
+        assert_eq!(other.one(&format!("select pg_cancel_backend({backend})")), "t");
+        let answer = c.answer();
+        assert_eq!(rel_client::state(&answer).as_deref(), Some("57014"), "{statement}: {answer:?}");
+        assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+    }
+    set_mode(&control, Mode::Answer);
+    assert_eq!(c.values("select count(*) from pets"), ["0"]);
     node.stop();
 }

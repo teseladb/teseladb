@@ -16,6 +16,7 @@ use super::random;
 use crate::node_client::NodeClient;
 use crate::node_handle::NodeHandle;
 use crate::statement_models::StatementModels;
+use crate::statement_watch::Watch;
 
 /// The longest a session sleeps before it looks whether its statement has to stop.
 const NAP: Duration = Duration::from_millis(100);
@@ -42,6 +43,8 @@ impl Tokens {
 /// The models of a connection.
 pub(super) struct NodeModels {
     handle: NodeHandle,
+    /// How its statements look at their session while they wait for a model.
+    watch: Rc<Watch>,
     /// What the databases of the node embedded.
     tokens: Arc<Tokens>,
     /// The database of the text that goes next, and how many tokens a second it has, if it has a limit.
@@ -62,8 +65,10 @@ impl NodeModels {
         handle: NodeHandle,
         tokens: Arc<Tokens>,
     ) -> Rc<RefCell<NodeModels>> {
+        let env = s.env();
         let models = Rc::new(RefCell::new(NodeModels {
             handle,
+            watch: Rc::new(Watch::new(move || env.check())),
             tokens,
             pays: None,
             superuser: false,
@@ -93,9 +98,10 @@ impl NodeModels {
         run: impl FnOnce(&mut StatementModels<NodeClient>) -> SqlResult<T>,
     ) -> SqlResult<T> {
         let (handle, until, superuser) = (&self.handle, self.until, self.superuser);
+        let watch = &self.watch;
         let models = self.current.get_or_insert_with(|| {
             let client = NodeClient::new(handle.clone(), u64::from_le_bytes(random()));
-            StatementModels::new(client.ending_at(until), superuser)
+            StatementModels::new(client.ending_at(until), superuser).watched(watch.clone())
         });
         let went = run(models);
         let audited = models.site().take_audited();

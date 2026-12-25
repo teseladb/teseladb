@@ -155,7 +155,7 @@ impl Client {
     /// 40001: something changed.
     pub fn settle(&mut self, mark: &Mark) -> SqlResult<Vec<Span>> {
         self.guard()?;
-        let to = self.floor.max(self.cluster.now());
+        let to = self.floor.max(self.cluster.mark()?);
         if self.unchanged(mark, to, true)?.is_none() {
             return Err(dependencies());
         }
@@ -191,7 +191,7 @@ impl Client {
 
     /// Ends a prepared transaction: `false` when another session did it before, or undid the attempt that this client is.
     pub fn end_prepared(&self, r: &TxnRecord, commit: bool) -> SqlResult<bool> {
-        let ts = self.floor.max(self.cluster.now());
+        let ts = self.floor.max(self.cluster.mark()?);
         let wanted = if commit { TxnStatus::Committed } else { TxnStatus::Aborted };
         let change = match commit {
             true => RecordChange::CommitPrepared { ts, attempt: self.attempt() },

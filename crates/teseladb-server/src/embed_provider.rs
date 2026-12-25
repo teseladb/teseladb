@@ -22,6 +22,7 @@ use teseladb_tls::Trust;
 
 use crate::archive_keys::KeyCell;
 use crate::embed_outbound::{Endpoint, Network, ProviderOutbound, Target};
+use crate::statement_watch::Watch;
 
 /// What every core's client is made with.
 #[derive(Clone, Default)]
@@ -90,6 +91,8 @@ pub struct ProviderAsk<'a> {
     pub dimensions: u32,
     /// What the texts are embedded for: it chooses the key.
     pub mode: Mode,
+    /// What the statement that waits looks at meanwhile, if a statement does.
+    pub watch: Option<&'a Watch>,
 }
 
 /// The client's configuration of `ask`.
@@ -169,14 +172,16 @@ fn key_opener(
     }
 }
 
-/// Runs `job` against `target` on the core's own client, waiting on this engine thread for it to end.
+/// Runs `job` against `target` on the core's own client, waiting on this engine thread for it to end while the
+/// statement of `watch` goes on.
 fn run_job(
+    watch: Option<&Watch>,
     target: Target,
     open: impl Fn(KeyChoice) -> Result<Vec<u8>, String> + Send + 'static,
     job: Job,
 ) -> Outcome {
     // The client is the core's own, taken on the shard that runs the job.
-    crate::outbound::call(move || match outbound() {
+    crate::outbound::call_watched(watch, move || match outbound() {
         Ok(out) => crate::embed_outbound::embed(out, target, open, job),
         Err(why) => make_ready_future(Outcome::Failed(IndexError::NotSent(why))),
     })
@@ -234,7 +239,7 @@ pub(crate) fn rerank_with(
     let owned = texts.iter().map(|t| (*t).to_owned()).collect();
     let job =
         teseladb_embed::provider::rerank::job(client, query.to_owned(), owned, Some(deadline_ms));
-    let (results, tokens) = match run_job(target, open, job) {
+    let (results, tokens) = match run_job(ask.watch, target, open, job) {
         Outcome::Embedded { results, tokens } => (results, tokens),
         Outcome::Failed(e) => return Err(unavailable(describe(&e))),
     };
@@ -279,7 +284,7 @@ pub(crate) fn embed_with(
     let deadline_ms =
         deadline.map(|d| now.saturating_add(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)));
     let job = Job::new(client, ask.mode, texts, deadline_ms);
-    match run_job(target, open, job) {
+    match run_job(ask.watch, target, open, job) {
         Outcome::Embedded { results, .. } => Ok(results),
         Outcome::Failed(e) => Err(e),
     }

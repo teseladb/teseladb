@@ -7,7 +7,7 @@
 //! - The threads serve the two queues by turns and, within each, the tenants by turns: an initial build leaves room to
 //!   the queries, and a tenant to the others.
 //! - With `--inference-threads 0` on every node, a row of an index of level 2 and `tesela_embed` with its model are refused
-//!   with `57P03`; one node with threads is enough.
+//!   with `57P03`; one node with threads and the tag `workload=inference` is enough.
 //! - The CPU quota is kept: at 25 % a thread works a quarter of the time.
 //! - A job of the queue of queries takes up to `--inference-job-threads` of the threads free when it starts, a job of
 //!   indexing one; the threads of a job wait actively between two splits for a bounded time, and with the queues empty
@@ -44,6 +44,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
+use std::cell::Cell;
+#[cfg(target_os = "linux")]
 use teseladb_embed::encoder::input::{Role, TextTokenizer, WithSpecialTokens};
 #[cfg(target_os = "linux")]
 use teseladb_embed::encoder::job::{EmbedRequest, Embedding};
@@ -51,6 +53,8 @@ use teseladb_embed::encoder::job::{EmbedRequest, Embedding};
 use teseladb_embed::tokenizer::stream::Scratch;
 #[cfg(target_os = "linux")]
 use teseladb_infer::exec::{Budget, NoDeadline, NotCancelled};
+#[cfg(target_os = "linux")]
+use teseladb_rel_core::{SqlError, states};
 #[cfg(target_os = "linux")]
 use teseladb_server::embed_infer::{self, InferAsk, InferError};
 #[cfg(target_os = "linux")]
@@ -68,6 +72,8 @@ use teseladb_server::node::NodeConfig;
 use teseladb_server::node_versions::inference;
 #[cfg(target_os = "linux")]
 use teseladb_server::procs::{NodeArgs, start_self};
+#[cfg(target_os = "linux")]
+use teseladb_server::statement_watch::Watch;
 
 #[cfg(target_os = "linux")]
 use admin::{Admin, SETTLE, settle};
@@ -127,16 +133,18 @@ const MODEL: &str = "acme/graph";
 #[cfg(target_os = "linux")]
 const POOL_MEMORY: u64 = 64 << 20;
 
-/// A node with one core and `threads` inference threads.
+/// A node with one core and `threads` inference threads, tagged `workload=inference` when it has any.
 #[cfg(target_os = "linux")]
 fn config(a: &NodeArgs, threads: u32) -> NodeConfig {
     let mut i = inference(&[], MEMORY);
     i.inference_threads = threads;
+    let tag = (threads > 0).then(|| ("workload".to_owned(), "inference".to_owned()));
     NodeConfig {
         cores: Some(1),
         data_dir: a.dir.clone(),
         inference: i,
         inference_pool: PoolOpts { threads: threads as usize, ..PoolOpts::default() },
+        tags: tag.into_iter().collect(),
         ..common::config(a.join.clone())
     }
 }
@@ -583,7 +591,7 @@ fn without_inference_threads_on_every_node_level_two_is_unavailable() {
         assert_eq!(c.failure(text), "57P03", "{text}");
     }
     assert_eq!(c.values("select count(*) from c"), ["0"], "a row without its vector is not kept");
-    // One node with inference threads is enough.
+    // One node with inference threads that embeds for the others is enough.
     let three = start_self("two", &[one.peer_addr().to_string()], None, &[]);
     assert!(three.wait_ready(common::READY));
     settle("a row of level 2 with a node of threads", || {
@@ -609,6 +617,7 @@ fn ask(queue: QueueKind, sha256: [u8; 32], wait: Duration) -> InferAsk<'static> 
         role: Role::Document,
         dimensions: None,
         deadline: Instant::now() + wait,
+        watch: None,
     }
 }
 
@@ -677,12 +686,30 @@ fn the_threads_embed_the_texts_and_a_full_queue_or_a_late_job_is_answered() {
     for _ in 0..2 {
         let _ = open.send(());
     }
+    on.recv_timeout(SETTLE).expect("the job held in the queue of indexing ran");
     // The late job, abandoned, stops before it runs the model and wakes nobody.
-    let end = Instant::now() + SETTLE;
-    while pool.queue_depth(QueueKind::Query) > 0 || pool.busy_threads() > 0 {
-        assert!(Instant::now() < end, "the threads did not go quiet");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let quiet = || {
+        let end = Instant::now() + SETTLE;
+        while pool.queue_depth(QueueKind::Query) > 0 || pool.busy_threads() > 0 {
+            assert!(Instant::now() < end, "the threads did not go quiet");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    quiet();
     assert_eq!(pool.failed(MODEL, teseladb_server::inference_pool::JobFailure::Budget), 1);
+    // A statement that is cancelled while its job waits stops waiting, and so does the job.
+    assert!(pool.submit(held(QueueKind::Indexing)).is_ok());
+    on.recv_timeout(SETTLE).expect("the thread is busy");
+    let looks = Cell::new(0);
+    let watch = Watch::new(move || {
+        looks.set(looks.get() + 1);
+        if looks.get() < 3 { Ok(()) } else { Err(SqlError::new(states::QUERY_CANCELED, "stop")) }
+    });
+    let ask = InferAsk { watch: Some(&watch), ..ask(QueueKind::Query, sha, SETTLE) };
+    assert_eq!(embed_infer::embed(&ask, vec!["gato".into()]), Err(InferError::Ended));
+    assert_eq!(watch.take_error().map(|e| e.code), Some(states::QUERY_CANCELED));
+    let _ = open.send(());
+    quiet();
+    assert_eq!(pool.failed(MODEL, teseladb_server::inference_pool::JobFailure::Budget), 2);
     set_node_pool(None);
 }

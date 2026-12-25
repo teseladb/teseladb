@@ -28,27 +28,31 @@ pub struct Mark {
 impl Mark {
     /// A mark of now. When a write that may be from before it is found and what was already read changed too, a strict one
     /// fails, and another goes on without that write: a statement of READ COMMITTED cannot fail for this.
-    pub fn now(cluster: &dyn Cluster, strict: bool) -> Rc<Mark> {
-        let ts = cluster.now();
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Cluster::mark`].
+    pub fn now(cluster: &dyn Cluster, strict: bool) -> SqlResult<Rc<Mark>> {
+        let ts = cluster.mark()?;
         let uncertain_to = match cluster.uncertain_ms() {
             0 => ts,
             ms => Hlc { physical: ts.physical.saturating_add(ms), logical: u32::MAX },
         };
-        Rc::new(Mark {
+        Ok(Rc::new(Mark {
             name: ts,
             ts: Cell::new(ts),
             uncertain_to: Cell::new(uncertain_to),
             strict,
             reads: RefCell::default(),
             met: RefCell::default(),
-        })
+        }))
     }
 
     /// The mark of a whole transaction. It is above every commit answered before now and does not move: what commits
     /// later is not seen, and whoever finds it in its way knows. Only while a node does not say how its clock is may a
     /// version found be from before the mark, and then it moves as one of now does.
     pub fn fixed(cluster: &dyn Cluster) -> SqlResult<Rc<Mark>> {
-        let mark = Mark::now(cluster, true);
+        let mark = Mark::now(cluster, true)?;
         if mark.uncertain_to.get() <= mark.ts() {
             return Ok(mark);
         }

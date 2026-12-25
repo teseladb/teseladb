@@ -85,8 +85,13 @@ impl Shipper {
         }
     }
 
-    /// The ranges of `node` run on core `core`.
+    /// The ranges of `node` run on core `core`. The snapshots on their way to the core they leave stay behind, as in
+    /// the server, where each core has its own transfers: the new core asks for what it waits for. One that went on
+    /// would never end, since its ingestion is another core's, and what the new core asks for would wait behind it.
     pub(crate) fn set_core(&mut self, node: u32, core: u16) {
+        if self.at(node) != core {
+            self.forget(node);
+        }
         match core == self.core {
             true => self.moved.remove(&node),
             false => self.moved.insert(node, core),
@@ -101,6 +106,10 @@ impl Shipper {
     /// A node crashed: what it waited for goes (it asks again once back); an export it was writing
     /// for another replica is found missing at that replica's next step.
     pub(crate) fn on_crash(&mut self, node: u32) {
+        self.forget(node);
+    }
+
+    fn forget(&mut self, node: u32) {
         self.transfers.retain(|(n, _), _| *n != node);
         self.waiting.retain(|(n, _), _| *n != node);
         self.rejected.retain(|(n, _), _| *n != node);
@@ -486,6 +495,24 @@ mod tests {
         assert_eq!(s.transfers.len(), 1, "its ingestion has not ended");
         s.on_crash(0);
         assert!(s.transfers.is_empty());
+    }
+
+    #[test]
+    fn a_transfer_of_the_core_a_range_left_does_not_hold_back_what_its_new_core_asks_for() {
+        let (mut w, _wl, g, index) = restarted();
+        let mut s = Shipper::new(0);
+        s.transfers.insert((2, g), ingesting(9));
+        s.rejected.insert((2, g), index);
+        s.set_core(2, 0);
+        assert_eq!(s.transfers.len(), 1, "the core it was on");
+        s.set_core(0, CORE);
+        s.set_core(1, CORE);
+        s.set_core(2, CORE);
+        assert!(s.transfers.is_empty() && s.rejected.is_empty());
+        w.snapshot_waits = vec![(2, CORE, g, index)];
+        s.step(&mut w);
+        assert_eq!(s.transfers[&(2, g)].0, index);
+        assert!(matches!(s.transfers[&(2, g)].2, Transfer::Exporting { .. }));
     }
 
     #[test]

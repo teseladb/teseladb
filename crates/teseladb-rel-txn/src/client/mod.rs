@@ -512,7 +512,7 @@ impl Client {
         if reads.is_some() {
             self.guard()?;
         }
-        let mut to = self.floor.max(self.cluster.now());
+        let mut to = self.floor.max(self.cluster.mark()?);
         for _ in 0..TRIES {
             let validated = match reads {
                 Some(mark) => {
@@ -629,7 +629,7 @@ impl Client {
         if !std::mem::take(&mut self.unproved) {
             return Ok(());
         }
-        let to = self.floor.max(self.cluster.now());
+        let to = self.floor.max(self.cluster.mark()?);
         self.validate(mark, to)
     }
 

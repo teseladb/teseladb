@@ -1019,6 +1019,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// Out of margin, the node hands over its leaderships at once.
     pub fn on_clock_report(&mut self, offset_ms: i64, now: Nanos) {
         self.clock_rule.report(offset_ms, now);
+        self.say_clock(now);
         self.apply_clock_rule(now);
     }
 
@@ -3266,8 +3267,21 @@ impl<S: StateMachine> MultiRaftCore<S> {
         // FR-006), so the bound on disk covers that time across a restart: a node whose wall
         // clock went back waits to pass it also after a restart.
         self.cfg.clock.0.update(Hlc { physical: self.clock_rule.peak_ms(), logical: 0 });
+        self.say_clock(now);
         self.apply_clock_rule(now);
         self.keep_lease_clock();
+    }
+
+    /// Leaves what the rule says of the wall clock where the node's other threads find it (005 FR-006).
+    fn say_clock(&self, now: Nanos) {
+        let others = self.groups.values().any(|g| g.raw.conf().voters.len() > 1);
+        let says = self.clock_rule.says(now, others);
+        self.cfg.clock.0.say(self.cfg.core, says, now, self.wall_ms);
+    }
+
+    /// The node's clock.
+    pub fn node_clock(&self) -> &crate::NodeClock {
+        &self.cfg.clock
     }
 
     /// The wall clock read at the start of a turn with work (005 FR-032): what the turn stamps,
@@ -3287,6 +3301,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
         self.clock_rule.tick(now, wall_ms);
         self.cfg.clock.0.update(Hlc { physical: self.clock_rule.peak_ms(), logical: 0 });
         if self.clock_rule.in_margin(now) != was {
+            self.say_clock(now);
             self.apply_clock_rule(now);
         }
     }

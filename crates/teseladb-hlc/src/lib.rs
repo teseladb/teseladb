@@ -14,6 +14,7 @@
 mod clock;
 pub mod guard;
 mod persist;
+mod standing;
 mod timestamp;
 
 pub use clock::{
@@ -22,5 +23,6 @@ pub use clock::{
 };
 pub use guard::{ClockGuard, MAX_CLOCK_OFFSET_MS, PEER_WINDOW, PeerClocks, may_lead};
 pub use persist::{AHEAD_MS, LOG_RENEW_MS, MAX_RECEIVED_AHEAD_MS, RENEW_MS, wait_on_start};
+pub use standing::Says;
 pub use teseladb_keys::Hlc;
 pub use timestamp::{from_timestamp, to_timestamp};

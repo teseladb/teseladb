@@ -18,7 +18,6 @@ use super::conn::Conn;
 use super::crew;
 use super::ranges::{Check, DEADLINE, PAUSE};
 use super::side::Side;
-use crate::clock::wall_ms;
 use crate::logic::NodeMsg;
 
 /// What is told to a node, in order, until it has it.
@@ -171,7 +170,7 @@ pub(super) fn answer_here(side: &Rc<Side>, ask: &Ask) -> Answer {
         }
         _ => {}
     }
-    let mut answer = node.sessions().answer(ask, wall_ms());
+    let mut answer = node.sessions().answer(ask, node.handle.time_ms());
     if let Answer::Told(hears, _) = &mut answer {
         *hears &= node.is_there();
     }

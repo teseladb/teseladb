@@ -608,7 +608,7 @@ impl Side {
         };
         let mut sessions = self.node.sessions();
         for lock in locks {
-            sessions.locks.apply(lock, crate::clock::wall_ms());
+            sessions.locks.apply(lock, self.node.handle.time_ms());
         }
         drop(sessions);
         self.node.knows.store(true, Ordering::Release);
@@ -617,7 +617,7 @@ impl Side {
 
     /// Forgets when the transactions ended that ended before any that goes on began.
     fn forget_ends(self: &Rc<Self>) -> SqlResult<()> {
-        let mut oldest = crate::clock::wall_ms().saturating_sub(RECENT_MS);
+        let mut oldest = self.node.handle.time_ms().saturating_sub(RECENT_MS);
         for answer in self.peers().ask(&Ask::Activity(None))? {
             let Answer::Activity(sessions) = answer else { continue };
             for began in sessions.iter().map(|a| a.transaction).filter(|at| *at != 0) {

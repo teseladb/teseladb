@@ -29,7 +29,6 @@ use super::conn::Conn;
 use super::peers::NodePeers;
 use super::ranges::{DEADLINE, PAUSE};
 use super::side::Side;
-use crate::clock::wall_ms;
 use crate::data_wire::{RemoteReply, RemoteReq};
 use crate::node_client::reply_of;
 use crate::rows_wire::ScanRows;
@@ -186,7 +185,7 @@ impl NodeCluster {
             wait::sleep(PAUSE);
         }
         if !everywhere {
-            let blocked = self.side.node.sessions().lock(ask, wall_ms());
+            let blocked = self.side.node.sessions().lock(ask, self.side.node.handle.time_ms());
             self.side.tell_over();
             return Ok(blocked);
         }
@@ -208,14 +207,30 @@ impl Cluster for NodeCluster {
     }
 
     fn now(&self) -> Hlc {
-        let clock = &self.side.node.handle.clock.0;
-        let until = Instant::now() + CLOCK_WAIT;
+        let handle = &self.side.node.handle;
+        match handle.next_mark() {
+            Some(Next::Mark(mark)) => mark,
+            _ => handle.clock.0.peek().max(Hlc { physical: handle.time_ms(), logical: 0 }),
+        }
+    }
+
+    fn mark(&self) -> SqlResult<Hlc> {
+        let handle = &self.side.node.handle;
+        let mut full = None;
         loop {
-            match clock.now(wall_ms()) {
-                Next::Mark(mark) => return mark,
-                _ if Instant::now() >= until => return clock.peek(),
-                _ => wait::sleep(Duration::from_millis(1)),
+            match handle.next_mark() {
+                Some(Next::Mark(mark)) => return Ok(mark),
+                // The bound on disk is late, and the clock is good.
+                Some(_)
+                    if *full.get_or_insert_with(|| Instant::now() + CLOCK_WAIT)
+                        <= Instant::now() =>
+                {
+                    return Ok(handle.clock.0.peek());
+                }
+                _ => {}
             }
+            self.check()?;
+            wait::sleep(Duration::from_millis(1));
         }
     }
 
@@ -241,14 +256,11 @@ impl Cluster for NodeCluster {
             self.side.node.handle.clock.0.update(at);
             return Ok(());
         }
-        loop {
-            let wall = wall_ms();
-            if wall > at.physical {
-                return Ok(());
-            }
+        while let Some(left) = self.side.node.handle.left_to(at) {
             self.check()?;
-            wait::sleep(Duration::from_millis((at.physical + 1 - wall).min(50)));
+            wait::sleep(Duration::from_millis(left.min(50)));
         }
+        Ok(())
     }
 
     fn range_end(&self, key: &[u8]) -> SqlResult<Vec<u8>> {
@@ -388,7 +400,7 @@ impl Cluster for NodeCluster {
             let last = self.range_end(&from)?;
             let ends = last.is_empty() || (!end.is_empty() && last.as_slice() >= end);
             let to = if ends { end } else { last.as_slice() };
-            let read = Read { ts: self.now(), uncertain_to: None, view: TxnView::default() };
+            let read = Read { ts: self.mark()?, uncertain_to: None, view: TxnView::default() };
             let (rows, next) = match self.scan((&from, to), &read, PAGE, false)? {
                 Ok(page) => page,
                 // A transaction that ended still has to take away what it left, or the range was cut.
@@ -569,7 +581,7 @@ impl Cluster for NodeCluster {
         if everywhere {
             self.peers.tell(&NodeQuestion::Lock(ask));
         } else {
-            self.side.node.sessions().lock(ask, wall_ms());
+            self.side.node.sessions().lock(ask, self.side.node.handle.time_ms());
             self.side.tell_over();
         }
     }
@@ -590,7 +602,7 @@ impl Cluster for NodeCluster {
     fn waiting(&self, wait: Option<Wait>) {
         let mut sessions = self.side.node.sessions();
         let elsewhere = wait.as_ref().map(|w| sessions.elsewhere(w)).unwrap_or_default();
-        sessions.waiting(self.backend, wait, wall_ms());
+        sessions.waiting(self.backend, wait, self.side.node.handle.time_ms());
         drop(sessions);
         if !elsewhere.is_empty() {
             self.peers.tell(&NodeQuestion::Watch(elsewhere));

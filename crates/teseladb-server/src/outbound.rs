@@ -18,7 +18,10 @@ use teseladb::engine::core::coroutine::make_coroutine;
 use teseladb::engine::core::future::{ExceptionPtr, Future, make_ready_future};
 use teseladb::engine::core::reactor::engine_is_ready;
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
+use teseladb_io::engine::answer;
 use teseladb_io::engine::{AioShare, EngineConfig, EnginePost, NodeEngine};
+
+use crate::statement_watch::{Waited, Watch, answered};
 
 /// The error of [`call`] and [`spawn`] when no engine runs in the process.
 pub const NO_ENGINE: &str = "the node's engine is not running";
@@ -26,6 +29,8 @@ pub const NO_ENGINE: &str = "the node's engine is not running";
 pub const ON_SHARD: &str = "a shard cannot wait for engine work: it awaits the future";
 /// The error of [`call`] when the engine stops before the work ends.
 pub const STOPPED: &str = "the node's engine stopped";
+/// The error of [`call_watched`] when the statement that waits does not go on.
+pub const ENDED: &str = "the statement was interrupted";
 
 /// Where the work runs: the foreground of the node (a login, the start-up) or its background
 /// (a periodic check), each in the engine's scheduling group for that class.
@@ -122,13 +127,26 @@ pub fn text(e: &ExceptionPtr) -> String {
 pub fn call<T: Send + 'static>(
     f: impl FnOnce() -> Future<T> + Send + 'static,
 ) -> Result<T, String> {
+    call_watched(None, f)
+}
+
+/// [`call`] of a statement, which looks at its session with `watch` while it waits. The work goes on without it when
+/// the statement does not, and its result is dropped.
+///
+/// # Errors
+///
+/// Those of [`call`], and [`ENDED`].
+pub fn call_watched<T: Send + 'static>(
+    watch: Option<&Watch>,
+    f: impl FnOnce() -> Future<T> + Send + 'static,
+) -> Result<T, String> {
     if teseladb_io::engine::wait::in_engine_thread() {
-        return call_here(f());
+        return call_here(watch, f());
     }
     if engine_is_ready() {
         return Err(ON_SHARD.to_owned());
     }
-    let (tx, rx) = mpsc::sync_channel::<Result<T, ExceptionPtr>>(1);
+    let (tx, rx) = answer::channel::<Result<T, ExceptionPtr>>();
     let task = Box::new(move || {
         let _ = f().then_wrapped(move |r: Future<T>| {
             let _ = tx.send(r.get());
@@ -138,22 +156,28 @@ pub fn call<T: Send + 'static>(
     if !runner()?.post(task, Class::Foreground) {
         return Err(STOPPED.to_owned());
     }
-    match rx.recv() {
-        Ok(r) => r.map_err(|e| text(&e)),
-        Err(_) => Err(STOPPED.to_owned()),
-    }
+    result(watch, &rx)
 }
 
 /// Waits in an engine thread for `work`, which runs on this shard.
-fn call_here<T: Send + 'static>(work: Future<T>) -> Result<T, String> {
-    let (tx, rx) = teseladb_io::engine::answer::channel::<Result<T, ExceptionPtr>>();
+fn call_here<T: Send + 'static>(watch: Option<&Watch>, work: Future<T>) -> Result<T, String> {
+    let (tx, rx) = answer::channel::<Result<T, ExceptionPtr>>();
     run_in_background(work.then_wrapped(move |r: Future<T>| {
         let _ = tx.send(r.get());
         make_ready_future(())
     }));
-    match rx.recv() {
-        Ok(r) => r.map_err(|e| text(&e)),
-        Err(_) => Err(STOPPED.to_owned()),
+    result(watch, &rx)
+}
+
+/// The result of the work that answers in `rx`.
+fn result<T: Send + 'static>(
+    watch: Option<&Watch>,
+    rx: &answer::Receiver<Result<T, ExceptionPtr>>,
+) -> Result<T, String> {
+    match answered(watch, rx, None) {
+        Waited::Came(Ok(r)) => r.map_err(|e| text(&e)),
+        Waited::Came(Err(_)) | Waited::Late => Err(STOPPED.to_owned()),
+        Waited::Ended => Err(ENDED.to_owned()),
     }
 }
 

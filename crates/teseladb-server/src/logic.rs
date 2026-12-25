@@ -2256,6 +2256,8 @@ impl CoreLogic for NodeLogic {
         // stopped.
         crate::link_log::tell(self.core.node_id(), self.core.core_index(), node, why);
         self.core.report_unreachable(node);
+        // What this core asked it to embed was lost with the link.
+        crate::embed_remote::unreachable(node, self.core.core_index());
     }
 }
 

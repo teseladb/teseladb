@@ -3,7 +3,8 @@
 //! a reactor.
 //!
 //! - The command's thread hands one job to the queue of queries of the pool ([`crate::inference_pool`]) and waits for
-//!   its answer on a channel of its own: the reactors go on with their work meanwhile. A full queue answers `EmbeddingInferenceUnavailable`.
+//!   its answer in stretches ([`crate::statement_watch`]): the reactors go on with their work meanwhile. A full queue
+//!   answers `EmbeddingInferenceUnavailable`.
 //! - The job runs the model's encoder ([`teseladb_embed::encoder::job::Encoder::score`]) within a budget whose deadline
 //!   is the operation's `maxTimeMS` and whose cancellation is the operation's, or the command's thread giving up: the
 //!   work in flight stops between two nodes of the graph. Past `maxTimeMS` the answer is `MaxTimeMSExpired`.
@@ -11,7 +12,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Instant;
 
 use crate::error::{
@@ -22,12 +22,14 @@ use teseladb_embed::encoder::input::TextTokenizer;
 use teseladb_embed::encoder::job::{Embedding, JobError, ScoreRequest, TextOutput};
 use teseladb_embed::tokenizer::stream::Scratch;
 use teseladb_infer::exec::{Budget, Cancellation, Deadline};
+use teseladb_io::engine::answer;
 use teseladb_meta::embedding_models::{
     EmbeddingModels, ModelEntry, ModelKind, ModelLevel, ModelState,
 };
 
 use crate::embed_prepare::{self, PreparedGraph};
 use crate::inference_pool::{InferencePool, JobFailure, QueueKind, Submission, refusal};
+use crate::statement_watch::{Waited, Watch, answered};
 
 /// A tokenizer the inference threads share.
 pub type SharedTokenizer = Arc<dyn TextTokenizer + Send + Sync>;
@@ -194,12 +196,14 @@ impl Cancellation for JobCancel {
 /// What a job sends back.
 type JobAnswer = Result<Vec<TextOutput>, JobError>;
 
-/// Scores `query` against each of `texts` with `model` on the threads of `pool`, for `tenant`, within `limits`.
+/// Scores `query` against each of `texts` with `model` on the threads of `pool`, for `tenant`, within `limits` and while
+/// the statement of `watch` goes on.
 ///
 /// # Errors
 ///
 /// `EmbeddingInferenceUnavailable` when the queue of queries is full, the threads stopped, they did not answer before
-/// `limits.until` or a pair could not be scored; `MaxTimeMSExpired` past `maxTimeMS`.
+/// `limits.until` or a pair could not be scored; `MaxTimeMSExpired` past `maxTimeMS`; `Interrupted` when the statement does
+/// not go on.
 pub fn score(
     pool: &InferencePool,
     tenant: u32,
@@ -207,11 +211,12 @@ pub fn score(
     query: &str,
     texts: &[&str],
     limits: &Limits,
+    watch: Option<&Watch>,
 ) -> Result<Scored, CommandError> {
     if texts.is_empty() {
         return Ok(Scored { scores: Vec::new(), tokens: 0 });
     }
-    let (tx, rx) = mpsc::channel::<JobAnswer>();
+    let (tx, rx) = answer::channel::<JobAnswer>();
     let abandoned = Arc::new(AtomicBool::new(false));
     let job = {
         let (model, abandoned) = (model.clone(), Arc::clone(&abandoned));
@@ -237,7 +242,7 @@ pub fn score(
     };
     let submission = Submission { queue: QueueKind::Query, tenant, model: model.name.clone(), job };
     pool.submit(submission).map_err(|r| refusal(&r))?;
-    let answer = wait(&rx, limits, &model.name);
+    let answer = wait(&rx, limits, watch, &model.name);
     if answer.is_err() {
         abandoned.store(true, Ordering::Release);
     }
@@ -258,15 +263,16 @@ fn job_failure(answer: &JobAnswer) -> Option<JobFailure> {
 
 /// The job's answer, waited for until `limits.until`.
 fn wait(
-    rx: &mpsc::Receiver<JobAnswer>,
+    rx: &answer::Receiver<JobAnswer>,
     limits: &Limits,
+    watch: Option<&Watch>,
     model: &str,
 ) -> Result<JobAnswer, CommandError> {
-    let left = limits.until.saturating_duration_since(Instant::now());
-    match rx.recv_timeout(left) {
-        Ok(answer) => Ok(answer),
-        Err(RecvTimeoutError::Timeout) => Err(out_of_time(limits, model)),
-        Err(RecvTimeoutError::Disconnected) => Err(CommandError::new(
+    match answered(watch, rx, Some(limits.until)) {
+        Waited::Came(Ok(answer)) => Ok(answer),
+        Waited::Late => Err(out_of_time(limits, model)),
+        Waited::Ended => Err(CommandError::new(INTERRUPTED, "the statement was interrupted")),
+        Waited::Came(Err(_)) => Err(CommandError::new(
             EMBEDDING_INFERENCE_UNAVAILABLE,
             format!("the inference threads stopped before they scored with rerank model {model}"),
         )),
@@ -326,14 +332,22 @@ fn scored(answer: JobAnswer, limits: &Limits, model: &str) -> Result<Scored, Com
 mod tests {
     use std::collections::BTreeMap;
 
+    use std::time::Instant;
+
+    use teseladb_io::engine::answer;
+
     use crate::error::{
-        EMBEDDING_MODEL_KIND_MISMATCH, EMBEDDING_MODEL_NOT_FOUND, EMBEDDING_MODEL_NOT_READY,
+        EMBEDDING_INFERENCE_UNAVAILABLE, EMBEDDING_MODEL_KIND_MISMATCH, EMBEDDING_MODEL_NOT_FOUND,
+        EMBEDDING_MODEL_NOT_READY,
     };
     use teseladb_meta::embedding_models::{
         EmbeddingModels, ModelEntry, ModelKind, ModelLevel, ModelSource, ModelState,
     };
 
-    use super::catalog_entry;
+    use super::{JobAnswer, Limits, catalog_entry, wait};
+    use crate::error::INTERRUPTED;
+    use crate::statement_watch::STRETCH;
+    use crate::statement_watch::tests::counting;
 
     const STATIC: &str = teseladb_names::MODEL_STATIC_MULTILINGUAL_1;
     const CROSS: &str = teseladb_names::MODEL_CROSS_ENCODER_EN_1;
@@ -372,6 +386,19 @@ mod tests {
             models.models.insert(e.key(), e.clone());
         }
         models
+    }
+
+    #[test]
+    fn a_statement_looks_at_its_session_while_the_threads_score() {
+        let (_tx, rx) = answer::channel::<JobAnswer>();
+        let within = |time| Limits { max_until: None, until: Instant::now() + time, cancel: None };
+        let (watch, looks) = counting(usize::MAX);
+        let late = wait(&rx, &within(STRETCH * 5 / 2), Some(&watch), CROSS).unwrap_err();
+        assert_eq!((late.code, looks.get()), (EMBEDDING_INFERENCE_UNAVAILABLE, 3));
+        let (watch, _) = counting(1);
+        let ended = wait(&rx, &within(STRETCH * 600), Some(&watch), CROSS).unwrap_err();
+        assert_eq!(ended.code, INTERRUPTED);
+        assert!(watch.take_error().is_some());
     }
 
     /// F003 (`contracts/rerank.md`, «Errores»): `rerank()` and the node's `$rerank` resolve the default model's alias to

@@ -30,7 +30,7 @@ pub fn measure(
     looked: u64,
     taken: impl Fn(&[u8], &[u8]) -> SqlResult<u64>,
 ) -> SqlResult<Held> {
-    let mut read = Read { ts: cluster.now(), uncertain_to: None, view: view.clone() };
+    let mut read = Read { ts: cluster.mark()?, uncertain_to: None, view: view.clone() };
     let (mut keys, mut bytes, mut met) = (0, 0, 0);
     let held = |keys, bytes, is_cut| Held { keys, bytes, is_cut, ..Held::default() };
     let mut at = from.to_vec();

@@ -3,12 +3,14 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use teseladb_hlc::{Hlc, Next};
 use teseladb_io::engine::CoreSenders;
 use teseladb_multiraft::NodeClock;
-use teseladb_types::NodeId;
+use teseladb_types::{Nanos, NodeId};
 
 use crate::audit_log::AuditLog;
 use crate::authz_lease::AuthGate;
+use crate::clock::wall_ms;
 use crate::logic::NodeMsg;
 use crate::routes::SharedRoutes;
 
@@ -39,4 +41,39 @@ pub struct NodeHandle {
     /// The node's data directory, whose files a read outside the cores reads its blocks from;
     /// `None` for a node in memory, whose reads all go to the cores.
     pub data_dir: Option<std::path::PathBuf>,
+}
+
+/// The clock of the node for those who are not a core (005 FR-006). The wall clock is read here and compared at once with
+/// the monotonic one: a core only sees a jump at its next tick.
+impl NodeHandle {
+    fn read_clocks(&self) -> (Nanos, u64) {
+        let now = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        (Nanos(now), wall_ms())
+    }
+
+    /// The next mark; `None` while the wall clock may not give them.
+    #[must_use]
+    pub fn next_mark(&self) -> Option<Next> {
+        let (now, wall) = self.read_clocks();
+        self.clock.0.mark(now, wall)
+    }
+
+    /// The time to measure with: the wall clock, without its jumps.
+    #[must_use]
+    pub fn time_ms(&self) -> u64 {
+        let (now, wall) = self.read_clocks();
+        self.clock.0.time_ms(now, wall)
+    }
+
+    /// How far the wall clock has to go to be past a mark; `None` once it is, and it may give marks. One that may not does
+    /// not say.
+    #[must_use]
+    pub fn left_to(&self, mark: Hlc) -> Option<u64> {
+        let (now, wall) = self.read_clocks();
+        match self.clock.0.is_good(now, wall) {
+            true if wall > mark.physical => None,
+            true => Some(mark.physical + 1 - wall),
+            false => Some(1),
+        }
+    }
 }

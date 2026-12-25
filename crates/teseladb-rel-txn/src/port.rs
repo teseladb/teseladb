@@ -128,8 +128,16 @@ pub fn before(mark: Hlc) -> Hlc {
 /// another ([`crate::locks::node::NodeLocks::strong`]), and what a session that is gone had is taken away. A node that does
 /// not answer counts as one without locks only when its permission to use the catalog has run out (031).
 pub trait Cluster {
-    /// The clock of the node.
+    /// The clock of the node, to measure time with. It gives no mark: see [`Cluster::mark`].
     fn now(&self) -> Hlc;
+    /// The mark of a read or a commit of now. While the wall clock of the node may not give marks (005 FR-006), it waits.
+    ///
+    /// # Errors
+    ///
+    /// The statement ran out of time or was cancelled meanwhile.
+    fn mark(&self) -> SqlResult<Hlc> {
+        Ok(self.now())
+    }
     /// How far above a mark of now a write may be from before it, in milliseconds: 0 while every mark of the cluster comes
     /// from one clock (008 FR-008).
     fn uncertain_ms(&self) -> u64;
@@ -139,7 +147,7 @@ pub trait Cluster {
         Ok(None)
     }
     /// Waits until the wall clock of the node gets to a mark: only then may a commit at it be answered, so that whoever
-    /// begins later sees it (008 FR-008).
+    /// begins later sees it (008 FR-008). A clock that may not give marks does not get to any.
     fn reach(&self, at: Hlc) -> SqlResult<()>;
     /// The end of the range that holds a key, by the routes of the node; empty for the last one.
     fn range_end(&self, key: &[u8]) -> SqlResult<Vec<u8>>;

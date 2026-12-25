@@ -239,7 +239,7 @@ impl Script {
 }
 
 impl driver::Script<Plan, Report> for Script {
-    fn plan(&mut self, w: &mut World, seat: usize, _: bool) -> Plan {
+    fn plan(&mut self, w: &mut World, seat: usize) -> Plan {
         let (doing, plan) = if !self.founded {
             if self.is_doing(|d| *d == Doing::Found) {
                 return Plan::Tend;

@@ -163,9 +163,20 @@ fn without_a_node_to_embed_its_text_a_row_is_refused_until_one_joins() {
     assert_eq!(c.values("select id from c order by id"), ["1", "3"]);
     let second = start_self("infer", &[lead.peer_addr().to_string()], None, &[]);
     assert!(second.wait_ready(common::READY));
-    admin::settle("the row with the node that joined", || {
-        rel_client::state(&c.query(insert)).is_none()
-    });
+    let end = std::time::Instant::now() + admin::SETTLE;
+    let mut told = Vec::new();
+    loop {
+        let answer = c.query(insert);
+        if rel_client::state(&answer).is_none() {
+            break;
+        }
+        let answer = format!("{answer:?}");
+        if told.last() != Some(&answer) {
+            told.push(answer);
+        }
+        assert!(std::time::Instant::now() < end, "the row is refused: {told:#?}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     assert_eq!(c.values(NEAREST).first().map(String::as_str), Some("1"));
     second.stop();
     voter.stop();

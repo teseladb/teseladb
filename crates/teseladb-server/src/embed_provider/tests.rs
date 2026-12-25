@@ -32,7 +32,14 @@ fn config(port: u16) -> ProviderConfig {
 }
 
 fn ask(config: &ProviderConfig) -> ProviderAsk<'_> {
-    ProviderAsk { tenant: 3, config, model: "gen-test", dimensions: 2, mode: Mode::Query }
+    ProviderAsk {
+        tenant: 3,
+        config,
+        model: "gen-test",
+        dimensions: 2,
+        mode: Mode::Query,
+        watch: None,
+    }
 }
 
 #[test]

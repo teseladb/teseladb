@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use crate::error::{CommandError, EMBEDDING_INFERENCE_UNAVAILABLE, EMBEDDING_MODEL_NOT_READY};
+use crate::error::{
+    CommandError, EMBEDDING_INFERENCE_UNAVAILABLE, EMBEDDING_MODEL_NOT_READY, INTERRUPTED,
+};
 use teseladb_embed::encoder::file_tokenizer::{FileTokenizer, merges_of};
 use teseladb_embed::encoder::input::Role;
 use teseladb_embed::encoder::job::{EmbedRequest, JobError, TextOutput};
@@ -30,6 +32,7 @@ use teseladb_io::engine::wait::Waiter;
 
 use crate::embed_prepare::{self, PreparedGraph};
 use crate::inference_pool::{self, JobFailure, JobRun, QueueKind, Refused, Submission};
+use crate::statement_watch::{Waited, Watch, notified};
 
 /// What one job embeds.
 #[derive(Clone, Debug)]
@@ -48,6 +51,8 @@ pub struct InferAsk<'a> {
     pub dimensions: Option<u32>,
     /// Until when the caller waits.
     pub deadline: Instant,
+    /// What the statement that waits looks at meanwhile, if a statement does.
+    pub watch: Option<&'a Watch>,
 }
 
 /// Why a job gave no vectors.
@@ -59,6 +64,8 @@ pub enum InferError {
     QueueFull,
     /// The whole job failed: dimensions the model does not have, or its budget stopped it.
     Job(String),
+    /// The statement does not go on: its watch has why.
+    Ended,
 }
 
 impl InferError {
@@ -71,6 +78,7 @@ impl InferError {
                 unavailable("the queue of indexing of the inference threads is full")
             }
             InferError::Job(why) => unavailable(&why),
+            InferError::Ended => CommandError::new(INTERRUPTED, "the statement was interrupted"),
         }
     }
 }
@@ -145,8 +153,12 @@ pub fn embed_here(ask: &InferAsk<'_>, texts: Vec<String>) -> Result<Vec<TextOutp
         }
         Err(refused) => return Err(InferError::Unavailable(inference_pool::refusal(&refused))),
     }
-    if !slot.waiter.wait(Some(ask.deadline)) {
+    let waited = notified(ask.watch, &slot.waiter, Some(ask.deadline));
+    if waited != Waited::Came(()) {
         slot.abandoned.store(true, Ordering::Release);
+        if waited == Waited::Ended {
+            return Err(InferError::Ended);
+        }
         // The job may have answered between the deadline and the mark.
         if let Some(result) = take(&slot) {
             return result.map_err(InferError::Job);

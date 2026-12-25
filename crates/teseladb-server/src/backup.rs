@@ -398,7 +398,7 @@ fn reads_columns(a: &NodeAdmin, columns: u8) -> Result<(), AdminError> {
 
 /// The highest mark this node knows of.
 fn latest(a: &NodeAdmin) -> Hlc {
-    let now = Hlc { physical: crate::clock::wall_ms(), logical: 0 };
+    let now = Hlc { physical: a.handle.time_ms(), logical: 0 };
     a.handle.clock.0.peek().max(now)
 }
 

@@ -45,7 +45,7 @@ fn seeded() -> Rc<TestCluster> {
 }
 
 fn now(c: &Rc<TestCluster>) -> Rc<Mark> {
-    Mark::now(&**c, true)
+    Mark::now(&**c, true).unwrap()
 }
 
 /// The sum of the numbers under some, as the range adds them up, by pages.

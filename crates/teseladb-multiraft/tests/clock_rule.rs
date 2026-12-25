@@ -282,3 +282,38 @@ fn the_clock_of_a_turn_gives_its_marks_and_a_jump_is_seen_before_the_tick() {
     assert_eq!(core.read_mark(now), None);
     assert_eq!(c.propose(l, b"x"), Err(OpError::Overloaded));
 }
+
+/// Whoever gives marks outside the core reads the wall clock on its own (033 FR-001): the core leaves what it says of it in
+/// the clock of the node at each tick, and between two of them a jump is seen against the monotonic clock.
+#[test]
+fn those_outside_the_core_get_no_mark_from_a_clock_that_the_rule_puts_aside() {
+    for by in [-1_056_i64, 1_056] {
+        let mut c = Cluster::new(3);
+        let l = c.elect();
+        c.ticks(5);
+        let now = c.now;
+        let wall = WALL0 + now.as_millis();
+        let core = &mut c.nodes.get_mut(&l).unwrap().core;
+        core.on_wake(now, wall);
+        let clock = core.node_clock().clone();
+        assert!(clock.0.mark(now, wall).is_some());
+        let jumped = wall.checked_add_signed(by).unwrap();
+        // The core has not seen it yet.
+        assert_eq!(clock.0.mark(now, jumped), None, "{by}");
+        // In a turn, before the tick.
+        core.on_clock(now, jumped);
+        assert_eq!(clock.0.mark(now, jumped), None, "{by}");
+        assert_eq!(clock.0.time_ms(now, jumped), wall, "{by}");
+        assert!(clock.0.peek().physical <= wall, "the jump went into the marks");
+    }
+    // Group 0 puts it aside too.
+    let mut c = Cluster::new(3);
+    let l = c.elect();
+    c.ticks(5);
+    let (now, wall) = (c.now, WALL0 + c.now.as_millis());
+    let core = &mut c.nodes.get_mut(&l).unwrap().core;
+    core.on_clock_report(OUT_OF_MARGIN_MS, now);
+    assert_eq!(core.node_clock().0.mark(now, wall), None);
+    core.on_clock_report(0, now);
+    assert!(core.node_clock().0.mark(now, wall).is_some());
+}

@@ -329,6 +329,10 @@ pub fn documents_asked(asked: &Asked) -> Vec<String> {
 
 /// The configuration of the fake provider at `port` with its keys, with [`MODEL`] and the rerank models `rerank`.
 pub fn configuration(port: u16, keys: &(String, String), rerank: &[&str]) -> Document {
+    timed(port, keys, rerank, PROVIDER_TIMEOUT_MS)
+}
+
+fn timed(port: u16, keys: &(String, String), rerank: &[&str], timeout_ms: i32) -> Document {
     let model =
         Document::new().with("name", MODEL).with("dimensions", i32::try_from(DIMS).unwrap());
     let rerank = Value::Array(rerank.iter().map(|m| Value::from(*m)).collect());
@@ -339,7 +343,7 @@ pub fn configuration(port: u16, keys: &(String, String), rerank: &[&str]) -> Doc
         .with("rerankModels", rerank)
         .with("indexingKey", keys.0.as_str())
         .with("queryKey", keys.1.as_str())
-        .with("timeoutMillis", PROVIDER_TIMEOUT_MS)
+        .with("timeoutMillis", timeout_ms)
 }
 
 /// Where the administration port has the fake provider.
@@ -378,6 +382,14 @@ pub fn trust(ca: teseladb_x509::Certificate) {
 /// The fake provider with the node `start_node` starts, which knows it: a session of the node with the extension of the
 /// search, what the provider was asked and the control of its mode.
 pub fn setup_with(start_node: impl FnOnce() -> Node) -> (Node, Client, Asked, Control) {
+    setup_waiting(start_node, PROVIDER_TIMEOUT_MS)
+}
+
+/// The same, whose requests have `timeout_ms`.
+pub fn setup_waiting(
+    start_node: impl FnOnce() -> Node,
+    timeout_ms: i32,
+) -> (Node, Client, Asked, Control) {
     let (ca, server) = test_pki();
     let control: Control = Arc::new(Mutex::new(Mode::Answer));
     let (port, asked) = controlled_provider(server, control.clone());
@@ -386,7 +398,7 @@ pub fn setup_with(start_node: impl FnOnce() -> Node) -> (Node, Client, Asked, Co
     let mut c = Client::new(node.rel_addrs()[0]);
     let keys = (test_key(1), test_key(2));
     let admin = Admin::of(node.admin_addr());
-    let r = admin.post(&provider_path(), &configuration(port, &keys, &[RERANK_MODEL]));
+    let r = admin.post(&provider_path(), &timed(port, &keys, &[RERANK_MODEL], timeout_ms));
     assert!(admin::ok(&r), "{r:?}");
     c.values("create extension tesela_search");
     (node, c, asked, control)

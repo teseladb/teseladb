@@ -56,11 +56,11 @@ fn what_it_wrote_is_there_while_it_goes_to_a_file() {
     for (how, look) in LOOKS {
         let c = TestCluster::new();
         let mut t = writer(&c, "mine");
-        let before = Mark::now(&*c, true);
+        let before = Mark::now(&*c, true).unwrap();
         c.start_flush();
         assert!(c.is_flushing());
         for step in 0..200 {
-            let mark = if step % 2 == 0 { before.clone() } else { Mark::now(&*c, true) };
+            let mark = if step % 2 == 0 { before.clone() } else { Mark::now(&*c, true).unwrap() };
             assert_eq!(look(&mut t, &mark).unwrap(), [b"mine"], "{how}, step {step}");
         }
         assert!(!c.is_flushing(), "the file is there");
@@ -77,7 +77,7 @@ fn a_read_of_one_that_was_undone_fails() {
         c.pass(ABANDONED_AFTER_MS + 1_000);
         let mut other = Client::new(c.seat());
         assert_eq!(other.lock(&[A.to_vec()], LockMode::Update, NOWAIT).unwrap(), [true], "{how}");
-        let mark = Mark::now(&*c, true);
+        let mark = Mark::now(&*c, true).unwrap();
         // It goes on failing: a block that takes the error does not go on without its writes.
         for _ in 0..2 {
             let e = look(&mut t, &mark).expect_err(how);
@@ -94,7 +94,7 @@ fn a_read_for_one_that_was_undone_fails() {
         let mut t = writer(&c, "lost");
         let xid = t.xid().unwrap();
         let mut reader = Client::reader(c.seat(), xid, t.orders.clone());
-        let mark = Mark::now(&*c, true);
+        let mark = Mark::now(&*c, true).unwrap();
         assert_eq!(look(&mut reader, &mark).unwrap(), [b"lost"], "{how}");
         c.pass(ABANDONED_AFTER_MS + 1_000);
         let mut other = Client::new(c.seat());
@@ -111,7 +111,7 @@ fn one_that_only_reads_says_that_it_goes_on() {
         let mut t = writer(&c, "mine");
         for _ in 0..2 * ABANDONED_AFTER_MS / 500 {
             c.pass(500);
-            let mark = Mark::now(&*c, true);
+            let mark = Mark::now(&*c, true).unwrap();
             assert_eq!(look(&mut t, &mark).unwrap(), [b"mine"], "{how}");
         }
         let mut other = Client::new(c.seat());

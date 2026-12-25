@@ -35,6 +35,7 @@ fn ask(deadline: Duration) -> InferAsk<'static> {
         role: Role::Document,
         dimensions: Some(DIMS),
         deadline: Instant::now() + deadline,
+        watch: None,
     }
 }
 
@@ -113,11 +114,11 @@ impl Link for Nodes {
         match behaviour {
             Some(Behaviour::Answers) => {
                 let from = self.next.fetch_add(r.texts.len(), Ordering::SeqCst);
-                std::thread::spawn(move || calls.deliver(answer(r.req, from, r.texts.len())));
+                std::thread::spawn(move || calls.deliver(to, answer(r.req, from, r.texts.len())));
             }
             Some(Behaviour::LacksTheModel) => {
                 let reply = InferReply::Refused(InferRefusal::NoModel);
-                std::thread::spawn(move || calls.deliver(InferResponse { req: r.req, reply }));
+                std::thread::spawn(move || calls.deliver(to, InferResponse { req: r.req, reply }));
             }
             Some(Behaviour::Silent) | None => {}
         }
@@ -309,7 +310,7 @@ pub fn a_slow_node_gives_way_to_another_node_or_to_the_leaders_threads() {
     assert!(started.elapsed() >= PER_NODE, "{:?}", started.elapsed());
     assert_eq!(first_values(&outputs), vec![0.0]);
     // A late answer of the slow node changes nothing.
-    nodes.calls.deliver(answer(1, 100, 1));
+    nodes.calls.deliver(NodeId(2), answer(1, 100, 1));
     // To the leader's own threads when no other node answers.
     let nodes = Nodes::new(&[(2, Behaviour::Silent)]);
     let remote = Remote {

@@ -6,8 +6,9 @@
 //!   that does not fit alone is embedded on the leader's own threads.
 //! - [`embed_on`] asks the nodes the least loaded first (the requests this node has open with each, [`Calls`]); a node
 //!   that refuses (it lacks the model, or its threads are busy) gives way at once to the next, and one that does not
-//!   answer within its time gives way to the next once that time passed; with no node left, the leader's own threads
-//!   embed the texts, and without them the texts stay pending in their queue (the error of those threads).
+//!   answer within its time, or whose link drops, gives way to the next and is asked after the others for a while
+//!   ([`ASIDE`]) or until it answers; with no node left, the leader's own threads embed the texts, and without them the
+//!   texts stay pending in their queue (the error of those threads).
 //! - [`serve_with`] is the side of the node that receives a request: the job runs on its inference pool and answers
 //!   from the inference thread through a core of the node, so no reactor blocks and none runs the model.
 //! - [`publish`] keeps the nodes a request may go to, from Group 0 ([`crate::node_versions::inference_view`]): tagged
@@ -34,9 +35,12 @@ use teseladb_types::NodeId;
 use crate::embed_infer::{InferAsk, InferError, Until};
 use crate::inference_pool::{self, QueueKind, Submission};
 use crate::logic::NodeMsg;
+use crate::statement_watch::{Waited, notified};
 
 /// How long a leader waits for one node before it turns to the next.
 const REMOTE_WAIT: Duration = Duration::from_secs(10);
+/// How long a node that did not answer, or whose link dropped, is asked after the others.
+const ASIDE: Duration = Duration::from_secs(30);
 /// How long a node that serves a request gives its job.
 const SERVE_WAIT: Duration = Duration::from_secs(30);
 /// The dimensions packing assumes for a model whose dimensions it does not know.
@@ -84,9 +88,17 @@ pub fn pack(texts: &[String], model: &str, dimensions: u32) -> Packing {
     packing
 }
 
-/// One open request: where its answer lands and whom it wakes.
-#[derive(Default)]
+/// The core that sends the frames of the caller: that of its shard, or core 0 from an inference thread, which is no
+/// shard.
+fn sending_core() -> u32 {
+    teseladb_io::engine::wait::this_shard().unwrap_or(0)
+}
+
+/// One open request: whom it asks, where its answer lands and whom it wakes.
 struct Call {
+    node: NodeId,
+    /// The core whose link its frame leaves by.
+    core: u32,
     waiter: Waiter,
     reply: Mutex<Option<InferReply>>,
 }
@@ -95,14 +107,21 @@ struct Call {
 #[derive(Default)]
 pub struct Calls {
     next: AtomicU64,
-    open: Mutex<HashMap<u64, (NodeId, Arc<Call>)>>,
+    open: Mutex<HashMap<u64, Arc<Call>>>,
+    /// The nodes asked after the others, and until when.
+    aside: Mutex<HashMap<NodeId, Instant>>,
 }
 
 impl Calls {
     fn open(&self, node: NodeId) -> (u64, Arc<Call>) {
         let req = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        let call = Arc::new(Call::default());
-        self.table().insert(req, (node, Arc::clone(&call)));
+        let call = Arc::new(Call {
+            node,
+            core: sending_core(),
+            waiter: Waiter::default(),
+            reply: Mutex::default(),
+        });
+        self.table().insert(req, Arc::clone(&call));
         (req, call)
     }
 
@@ -110,20 +129,47 @@ impl Calls {
         self.table().remove(&req);
     }
 
-    fn table(&self) -> std::sync::MutexGuard<'_, HashMap<u64, (NodeId, Arc<Call>)>> {
+    fn table(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<Call>>> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The requests open with `node`: its load as this node sees it.
     #[must_use]
     pub fn in_flight(&self, node: NodeId) -> usize {
-        self.table().values().filter(|(n, _)| *n == node).count()
+        self.table().values().filter(|call| call.node == node).count()
     }
 
-    /// Takes the answer `r`: the request that waits for it wakes. An answer to a request no longer open (it came after
-    /// its time) changes nothing.
-    pub fn deliver(&self, r: InferResponse) {
-        let call = self.table().get(&r.req).map(|(_, c)| Arc::clone(c));
+    fn set_aside(&self) -> std::sync::MutexGuard<'_, HashMap<NodeId, Instant>> {
+        self.aside.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Node `node` did not answer: it is asked after the others for a while.
+    fn silent(&self, node: NodeId) {
+        self.set_aside().insert(node, Instant::now() + ASIDE);
+    }
+
+    fn is_aside(&self, node: NodeId) -> bool {
+        self.set_aside().get(&node).is_some_and(|until| Instant::now() < *until)
+    }
+
+    /// Puts `nodes` in the order they are asked: those set aside last, and the least loaded first.
+    fn arrange(&self, nodes: &mut [NodeId]) {
+        nodes.sort_by_cached_key(|n| (self.is_aside(*n), self.in_flight(*n)));
+    }
+
+    /// The link of core `core` to `node` dropped: what the core asked it gets no answer, and turns to another node now.
+    pub fn lost(&self, node: NodeId, core: u32) {
+        self.silent(node);
+        for call in self.table().values().filter(|c| c.node == node && c.core == core) {
+            call.waiter.notify();
+        }
+    }
+
+    /// Takes the answer `r` of node `from`, which is no longer set aside: the request that waits for it wakes. An answer
+    /// to a request no longer open (it came after its time) wakes nobody.
+    pub fn deliver(&self, from: NodeId, r: InferResponse) {
+        self.set_aside().remove(&from);
+        let call = self.table().get(&r.req).map(Arc::clone);
         if let Some(call) = call {
             *call.reply.lock().unwrap_or_else(PoisonError::into_inner) = Some(r.reply);
             call.waiter.notify();
@@ -159,7 +205,8 @@ pub type Local<'a> = dyn Fn(Vec<String>) -> Result<Vec<TextOutput>, InferError> 
 ///
 /// # Errors
 ///
-/// The error of `local` when the texts it was left fail there.
+/// The error of `local` when the texts it was left fail there, and [`InferError::Ended`] when the statement that waits
+/// does not go on.
 pub fn embed_on(
     remote: &Remote<'_>,
     ask: &InferAsk<'_>,
@@ -176,7 +223,7 @@ pub fn embed_on(
     }
     for indexes in &packing.requests {
         let part: Vec<String> = indexes.iter().map(|i| texts[*i].clone()).collect();
-        let got = match ask_nodes(remote, ask, &part) {
+        let got = match ask_nodes(remote, ask, &part)? {
             Some(got) => got,
             None => local(part)?,
         };
@@ -202,14 +249,18 @@ fn fill(
     Ok(())
 }
 
-/// The outputs of `part` from the first node that embeds them, the least loaded asked first; `None` when none did.
-fn ask_nodes(remote: &Remote<'_>, ask: &InferAsk<'_>, part: &[String]) -> Option<Vec<TextOutput>> {
+/// The outputs of `part` from the first node that embeds them, in the order of [`Calls::arrange`]; `None` when none did.
+fn ask_nodes(
+    remote: &Remote<'_>,
+    ask: &InferAsk<'_>,
+    part: &[String],
+) -> Result<Option<Vec<TextOutput>>, InferError> {
     let mut order = remote.nodes.to_vec();
-    order.sort_by_key(|n| remote.calls.in_flight(*n));
+    remote.calls.arrange(&mut order);
     for node in order {
         let now = Instant::now();
         if now >= ask.deadline {
-            return None;
+            return Ok(None);
         }
         let (req, call) = remote.calls.open(node);
         let request = InferRequest {
@@ -228,16 +279,22 @@ fn ask_nodes(remote: &Remote<'_>, ask: &InferAsk<'_>, part: &[String]) -> Option
             remote.calls.close(req);
             continue;
         }
-        call.waiter.wait(Some((now + remote.per_node).min(ask.deadline)));
+        let until = (now + remote.per_node).min(ask.deadline);
+        let waited = notified(ask.watch, &call.waiter, Some(until));
         remote.calls.close(req);
+        match waited {
+            Waited::Came(()) => {}
+            Waited::Late => remote.calls.silent(node),
+            Waited::Ended => return Err(InferError::Ended),
+        }
         let reply = call.reply.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(InferReply::Texts(texts)) = reply
             && let Some(outputs) = outputs(texts, part.len())
         {
-            return Some(outputs);
+            return Ok(Some(outputs));
         }
     }
-    None
+    Ok(None)
 }
 
 /// The outputs of an answer to `n` texts: each index once; `None` for an answer that does not say each text.
@@ -371,10 +428,10 @@ pub fn set_cores(cores: &[CoreSender<NodeMsg>]) {
     *CORES.lock().unwrap_or_else(PoisonError::into_inner) = cores.to_vec();
 }
 
-/// Sends `msg` to node `to` through the core of the caller's shard (core 0 from an inference thread, which is no
-/// shard), which writes it on its connection; whether a core took it.
+/// Sends `msg` to node `to` through the core of [`sending_core`], which writes it on its connection; whether a core
+/// took it.
 fn send_peer(to: NodeId, msg: PeerMsg) -> bool {
-    let core = teseladb_io::engine::wait::this_shard().unwrap_or(0) as usize;
+    let core = sending_core() as usize;
     let cores = CORES.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(sender) = cores.get(core).or_else(|| cores.first()) else {
         return false;
@@ -427,59 +484,15 @@ pub fn deliver(from: NodeId, frame: InferFrame) {
                 send_peer(from, PeerMsg::Infer(InferFrame::Response(r)));
             }),
         ),
-        InferFrame::Response(r) => CALLS.deliver(r),
+        InferFrame::Response(r) => CALLS.deliver(from, r),
     }
+}
+
+/// The link of core `core` of this node to `node` is down.
+pub fn unreachable(node: NodeId, core: u16) {
+    CALLS.lost(node, u32::from(core));
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_least_loaded_node_is_asked_first() {
-        let calls = Calls::default();
-        let (busy, _call) = calls.open(NodeId(2));
-        assert_eq!((calls.in_flight(NodeId(2)), calls.in_flight(NodeId(3))), (1, 0));
-        let mut order = vec![NodeId(2), NodeId(3)];
-        order.sort_by_key(|n| calls.in_flight(*n));
-        assert_eq!(order, vec![NodeId(3), NodeId(2)]);
-        calls.close(busy);
-        assert_eq!(calls.in_flight(NodeId(2)), 0);
-    }
-
-    #[test]
-    fn an_answer_that_does_not_say_each_text_is_no_answer() {
-        let text = |index| InferText { index, tokens: 1, truncated: false, result: Ok(vec![1.0]) };
-        assert!(outputs(vec![text(0), text(1)], 2).is_some());
-        assert!(outputs(vec![text(0)], 2).is_none(), "a text missing");
-        assert!(outputs(vec![text(0), text(0)], 1).is_none(), "a text twice");
-        assert!(outputs(vec![text(5)], 1).is_none(), "an index past the request");
-    }
-
-    #[test]
-    fn a_job_that_failed_whole_is_refused_and_a_sparse_text_has_no_dense_vector() {
-        assert_eq!(response(4, Err("budget".to_owned())), refused(4, InferRefusal::Busy));
-        let sparse = TextOutput {
-            result: Ok(Embedding::Sparse(vec![(1, 0.5)])),
-            tokens: 2,
-            truncated: true,
-        };
-        let r = response(4, Ok(vec![sparse]));
-        let InferReply::Texts(texts) = r.reply else { panic!("{r:?}") };
-        assert_eq!(texts[0].result, Err(SPARSE.to_owned()));
-        assert!(texts[0].truncated);
-    }
-
-    #[test]
-    fn a_view_is_kept_until_it_changes() {
-        let v = InferenceView {
-            nodes: vec![(NodeId(4), BTreeSet::from([[1; 32]]))],
-            models: BTreeMap::from([([1; 32], (2, 384))]),
-        };
-        publish(v.clone());
-        assert_eq!(*view(), v);
-        assert_eq!(model_of(&[1; 32]), Some((2, 384)));
-        assert_eq!(model_of(&[2; 32]), None);
-    }
-}
+mod tests;

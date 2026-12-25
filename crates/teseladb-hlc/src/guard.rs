@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use crate::Says;
 use teseladb_types::{Nanos, NodeId};
 
 /// Largest offset from the median of the other clocks with which a node may lead a range.
@@ -178,6 +179,16 @@ impl ClockGuard {
     /// first such tick.
     pub fn peak_ms(&self) -> u64 {
         self.peak_ms
+    }
+
+    /// What a core says of the wall clock at its last tick, for those who give marks outside it. `others`: it has groups
+    /// with other voters.
+    pub fn says(&self, now: Nanos, others: bool) -> Says {
+        match self.in_margin(now) {
+            false => Says::Out,
+            true if others && !self.vouched(now) => Says::Unknown,
+            true => Says::Good,
+        }
     }
 
     /// Whether this node may lead and assign marks now.

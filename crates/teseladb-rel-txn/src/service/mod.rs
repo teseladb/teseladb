@@ -327,7 +327,7 @@ impl Txns {
         let cluster = &*self.cluster;
         let tx = tx(s)?;
         if tx.isolation < Isolation::RepeatableRead {
-            return Ok(Mark::now(cluster, false));
+            return Mark::now(cluster, false);
         }
         let mut given = tx.given.borrow_mut();
         given.validated = tx.isolation == Isolation::Serializable;
@@ -489,7 +489,7 @@ impl Txn for Txns {
     }
 
     fn catalog_snapshot(&self, s: &mut Session) -> SqlResult<Snapshot> {
-        let mark = Mark::now(&*self.cluster, false);
+        let mark = Mark::now(&*self.cluster, false)?;
         Ok(Snapshot(tx(s)?.give(mark)))
     }
 

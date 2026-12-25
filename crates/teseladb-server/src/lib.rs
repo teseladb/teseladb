@@ -118,6 +118,7 @@ pub mod spill;
 pub mod sql_group;
 pub mod sql_thread;
 pub mod statement_models;
+pub mod statement_watch;
 #[cfg(test)]
 mod static_model_file;
 pub mod sts_client;

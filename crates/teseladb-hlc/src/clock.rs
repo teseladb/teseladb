@@ -14,8 +14,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use teseladb_keys::Hlc;
+use teseladb_types::Nanos;
 
 use crate::persist::{AHEAD_MS, RENEW_MS};
+use crate::standing::{Says, Standing};
 
 /// Bits of the node number.
 pub const NODE_BITS: u32 = 10;
@@ -86,6 +88,8 @@ pub struct HlcClock {
     /// answers, the entries it proposed and its snapshots ([`HlcClock::hear`]). The node's own
     /// raises do not count.
     heard: AtomicU64,
+    /// What the cores say of the wall clock.
+    standing: Standing,
 }
 
 fn pack(physical: u64, seq: u32, node: u32) -> u64 {
@@ -118,6 +122,7 @@ impl HlcClock {
             wanted: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             heard: AtomicU64::new(0),
+            standing: Standing::default(),
         })
     }
 
@@ -190,6 +195,28 @@ impl HlcClock {
     pub fn reached(&self, mark: Hlc) -> bool {
         let given = (mark.physical.min(MAX_PHYSICAL), seq_of(mark));
         given <= unpack(self.word.load(Ordering::Acquire))
+    }
+
+    /// What core `core` says at its tick of the wall clock it read then (005 FR-006).
+    pub fn say(&self, core: u16, says: Says, now: Nanos, wall_ms: u64) {
+        self.standing.say(core, says, now, wall_ms);
+    }
+
+    /// Whether the wall clock, read just now outside the cores, may go into a mark: no core says that it is out, one says
+    /// that it is good, and it did not jump since.
+    pub fn is_good(&self, now: Nanos, wall_ms: u64) -> bool {
+        self.standing.is_good(now, wall_ms)
+    }
+
+    /// The next mark for someone outside the cores; `None`, and the clock stays as it was, while the wall clock is not good.
+    pub fn mark(&self, now: Nanos, wall_ms: u64) -> Option<Next> {
+        self.is_good(now, wall_ms).then(|| self.now(wall_ms))
+    }
+
+    /// The time to measure with outside the cores: the wall clock, and while it is not good what it would be if it had not
+    /// jumped.
+    pub fn time_ms(&self, now: Nanos, wall_ms: u64) -> u64 {
+        self.standing.time_ms(now, wall_ms)
     }
 
     /// The next mark, with the physical clock at `physical` milliseconds.

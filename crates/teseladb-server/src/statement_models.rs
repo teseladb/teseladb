@@ -9,6 +9,7 @@
 //!   the provider, and each request leaves an `embeddingModelUse` for the audit, which never has the texts.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -40,6 +41,7 @@ use crate::embed_models::{self, LoadedStatic};
 use crate::embed_provider::ProviderAsk;
 use crate::embed_rerank::{self, Limits};
 use crate::node_client::NodeClient;
+use crate::statement_watch::Watch;
 
 /// Why a built-in model cannot embed: the binary carries no table yet (026 T061).
 const NO_TABLE: &str = "this binary does not carry the table of the built-in models yet";
@@ -187,6 +189,8 @@ enum Found {
 /// The models of the statements of a message, each looked up once.
 pub struct StatementModels<S> {
     site: S,
+    /// What a statement looks at while it waits for a model.
+    watch: Option<Rc<Watch>>,
     /// Whether the texts may go to a provider.
     superuser: bool,
     view: Option<EmbedModelsView>,
@@ -202,6 +206,7 @@ impl<S: ModelSite> StatementModels<S> {
     pub fn new(site: S, superuser: bool) -> StatementModels<S> {
         StatementModels {
             site,
+            watch: None,
             superuser,
             view: None,
             found: BTreeMap::new(),
@@ -209,6 +214,18 @@ impl<S: ModelSite> StatementModels<S> {
             words: Scratch::new(),
             tokens: 0,
         }
+    }
+
+    /// The same, whose statements look at their session with `watch` while they wait.
+    #[must_use]
+    pub fn watched(self, watch: Rc<Watch>) -> StatementModels<S> {
+        StatementModels { watch: Some(watch), ..self }
+    }
+
+    /// The error of a model that the statement waited for: that of its session, if that ended the wait.
+    fn failed(&self, e: CommandError) -> SqlError {
+        let own = self.watch.as_ref().and_then(|watch| watch.take_error());
+        own.unwrap_or_else(|| failed(e))
     }
 
     /// The node.
@@ -294,7 +311,7 @@ impl<S: ModelSite> StatementModels<S> {
                 Ok(vector)
             }
             Found::Encoder(entry) => {
-                let vector = self.encoded(&entry, text, what_for).map_err(failed)?;
+                let vector = self.encoded(&entry, text, what_for).map_err(|e| self.failed(e))?;
                 text_embedded(ModelLevel::Encoder, began.elapsed());
                 Ok(vector)
             }
@@ -304,8 +321,9 @@ impl<S: ModelSite> StatementModels<S> {
                     Use::Document => Mode::Document,
                 };
                 let model = teseladb_names::catalog_model_name(asked);
-                let ask = ask_of(&config, model, dimensions, mode);
-                let vector = self.site.embed(&ask, text).map_err(failed)?;
+                let watch = self.watch.clone();
+                let ask = ask_of(&config, model, dimensions, mode, watch.as_deref());
+                let vector = self.site.embed(&ask, text).map_err(|e| self.failed(e))?;
                 text_embedded(ModelLevel::Provider, began.elapsed());
                 self.tokens = estimate_tokens(text);
                 self.used(ModelUseSource::Embed, asked, &config.name);
@@ -346,6 +364,7 @@ impl<S: ModelSite> StatementModels<S> {
             },
             dimensions: None,
             deadline: self.site.limits().until,
+            watch: self.watch.as_deref(),
         };
         let texts = vec![text.to_owned()];
         let mut outputs = crate::embed_infer::embed(&ask, texts).map_err(|e| e.into_command())?;
@@ -378,8 +397,10 @@ impl<S: ModelSite> StatementModels<S> {
         let config = config.filter(|c| c.rerank_models.iter().any(|m| m == asked)).cloned();
         if let Some(config) = config {
             self.may_send(asked)?;
-            let ask = ask_of(&config, asked, 1, Mode::Query);
-            let (score, tokens) = self.site.rerank(&ask, query, text).map_err(failed)?;
+            let watch = self.watch.clone();
+            let ask = ask_of(&config, asked, 1, Mode::Query, watch.as_deref());
+            let scored = self.site.rerank(&ask, query, text);
+            let (score, tokens) = scored.map_err(|e| self.failed(e))?;
             self.tokens = tokens;
             self.used(ModelUseSource::Rerank, asked, &config.name);
             return Ok(score);
@@ -393,8 +414,10 @@ impl<S: ModelSite> StatementModels<S> {
             SqlError::new(states::CANNOT_CONNECT_NOW, text)
         })?;
         let limits = self.site.limits();
-        let scored = embed_rerank::score(&pool, DEFAULT_TENANT, &model, query, &[text], &limits);
-        let scored = scored.map_err(failed)?;
+        let watch = self.watch.as_deref();
+        let scored =
+            embed_rerank::score(&pool, DEFAULT_TENANT, &model, query, &[text], &limits, watch);
+        let scored = scored.map_err(|e| self.failed(e))?;
         self.tokens = scored.tokens;
         scored.scores.first().copied().ok_or_else(|| failed(no_score(asked)))
     }
@@ -411,8 +434,9 @@ fn ask_of<'a>(
     model: &'a str,
     dimensions: u32,
     mode: Mode,
+    watch: Option<&'a Watch>,
 ) -> ProviderAsk<'a> {
-    ProviderAsk { tenant: DEFAULT_TENANT, config, model, dimensions, mode }
+    ProviderAsk { tenant: DEFAULT_TENANT, config, model, dimensions, mode, watch }
 }
 
 /// A model of the catalog that embeds on this node.

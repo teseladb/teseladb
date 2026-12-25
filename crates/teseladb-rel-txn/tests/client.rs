@@ -43,7 +43,7 @@ fn read(t: &mut Client, mark: &Mark, key: &[u8]) -> Option<String> {
 }
 
 fn now(c: &Rc<TestCluster>) -> Rc<Mark> {
-    Mark::now(&**c, true)
+    Mark::now(&**c, true).unwrap()
 }
 
 fn some(v: &str) -> Option<String> {
@@ -619,7 +619,7 @@ fn an_uncertain_version_moves_the_mark_unless_what_was_read_changed() {
     let c = seeded();
     c.many_clocks();
     let (mut writer, mut reader) = (client(&c), client(&c));
-    let (moves, fails, stays) = (now(&c), now(&c), Mark::now(&*c, false));
+    let (moves, fails, stays) = (now(&c), now(&c), Mark::now(&*c, false).unwrap());
     for mark in [&fails, &stays] {
         assert_eq!(read(&mut reader, mark, A), some("a0"));
     }

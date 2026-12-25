@@ -1,10 +1,11 @@
 //! The simulator's side of the sessions of the relational layer: the leaders of the two ranges, the memory each node has of the locks and the
 //! sessions, and which session goes on.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
 
-use teseladb_hlc::Hlc;
-use teseladb_multiraft::{Done, GroupDesc, OpError, OpId};
+use teseladb_hlc::{Hlc, MAX_CLOCK_OFFSET_MS, Next};
+use teseladb_multiraft::{Done, GroupDesc, NodeClock, OpError, OpId};
 use teseladb_range::ack::{W, WriteConcern};
 use teseladb_range::host::{
     DeleteReq, RangeError, RangeHost, ReadSpec, Reply, ReqId, RowsScan, TxnReq,
@@ -25,7 +26,7 @@ use super::remote::{Answered, Question, Remote, Who, aside};
 use crate::node::{NodeOutput, SmKind};
 use crate::sql_session::{SimSession, Step};
 use crate::workloads::data_ship::Shipper;
-use crate::world::{Event, World};
+use crate::world::{Event, SimNode, World};
 
 /// Where the first range begins, and where the second one ends.
 const START: &[u8] = b"\x01";
@@ -50,9 +51,8 @@ enum Kind {
 
 /// What the sessions of a workload do, and what comes of it.
 pub trait Script<P, R> {
-    /// What a session with nothing to do begins in a round, with whether the clocks have been inside the uncertainty
-    /// window until now.
-    fn plan(&mut self, w: &mut World, seat: usize, in_window: bool) -> P;
+    /// What a session with nothing to do begins in a round.
+    fn plan(&mut self, w: &mut World, seat: usize) -> P;
     /// What it does between two rounds, if there is something: its node was told so many times that the schema of its
     /// database is about to change.
     fn aside(&mut self, _w: &mut World, _seat: usize, _changes: &dyn Fn(Oid) -> u64) -> Option<P> {
@@ -90,6 +90,8 @@ enum State {
     Asking(Kind, Vec<Option<Answer>>),
     Sleeping(Nanos),
     Reaching(Hlc),
+    /// The clock of its node may not give marks.
+    Marking,
 }
 
 struct Seat<P, R> {
@@ -128,10 +130,30 @@ pub struct Driver<P, R> {
     xids: XidTable,
     next_xid: u64,
     shipper: Shipper,
-    /// Whether two clocks have been further apart than the uncertainty window.
-    clocks_apart: bool,
     /// A session that panicked.
     pub failed: Option<String>,
+    /// The first mark that a session took from a clock far from the true time while most of them had been good.
+    pub strayed: OnceCell<String>,
+    /// Most clocks were wrong at once at some moment: they vouch for each other, and the rule of the clocks counts on most of
+    /// them being good (005 FR-006).
+    most_wrong: bool,
+}
+
+/// The invariant of the clocks that sessions trust: see [`Driver::strayed`].
+pub const SESSION_CLOCK: &str = "session-clock";
+/// How far from the true time a clock that gives marks may be: twice what separates two clocks in margin, 125 ms each from the middle.
+const MAX_STRAY_MS: u64 = 500;
+
+/// The true time, by the clock of nobody.
+fn real_ms(w: &World, node: u32) -> u64 {
+    w.nodes[node as usize].clock.epoch_ms + w.now().0 / 1_000_000
+}
+
+/// Whether half of the clocks or more are out of margin.
+fn most_are_wrong(w: &World) -> bool {
+    let limit = MAX_CLOCK_OFFSET_MS.unsigned_abs();
+    let off = |n: &&SimNode| n.clock.wall_ms(w.now()).abs_diff(real_ms(w, n.id)) > limit;
+    2 * w.nodes.iter().filter(off).count() >= w.nodes.len()
 }
 
 impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
@@ -154,8 +176,9 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
             xids: XidTable::default(),
             next_xid: 3,
             shipper: Shipper::new(core),
-            clocks_apart: false,
             failed: None,
+            strayed: OnceCell::new(),
+            most_wrong: false,
         }
     }
 
@@ -221,6 +244,44 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
 
     fn times(w: &World, node: u32) -> (Nanos, u64) {
         (w.local(node), w.wall_ms(node))
+    }
+
+    /// The clock of a node as its sessions have it, with what they read of the monotonic one and of that of the wall.
+    fn clock(w: &World, node: u32, core: u16) -> Option<(&NodeClock, Nanos, u64)> {
+        let core = w.nodes[node as usize].cores[core as usize].cluster.as_deref()?;
+        let (now, wall) = Self::times(w, node);
+        Some((core.node_clock(), now, wall))
+    }
+
+    /// The time a session measures with.
+    fn time(&self, w: &World, node: u32) -> Hlc {
+        let wall = Hlc { physical: w.wall_ms(node), logical: 0 };
+        Self::clock(w, node, self.core).map_or(wall, |(clock, now, wall)| {
+            clock.0.peek().max(Hlc { physical: clock.0.time_ms(now, wall), logical: 0 })
+        })
+    }
+
+    /// A mark for a session of a node, if its clock may give them.
+    fn mark(&self, w: &World, node: u32) -> Option<Hlc> {
+        let (clock, now, wall) = Self::clock(w, node, self.core)?;
+        match clock.0.mark(now, wall)? {
+            Next::Mark(mark) => {
+                let real = real_ms(w, node);
+                if !self.most_wrong && wall.abs_diff(real) > MAX_STRAY_MS {
+                    let _ = self.strayed.set(format!(
+                        "n{node} gave {mark:?} with its clock at {wall}: it is {real}"
+                    ));
+                }
+                Some(mark)
+            }
+            Next::WaitUntil(_) | Next::AboveBound => None,
+        }
+    }
+
+    /// Whether the clock of a node is past a mark, and may say so.
+    fn reached(&self, w: &World, node: u32, mark: Hlc) -> bool {
+        let clock = Self::clock(w, node, self.core);
+        clock.is_some_and(|(clock, now, wall)| clock.0.is_good(now, wall) && wall > mark.physical)
     }
 
     fn group(&self, key: &[u8]) -> GroupId {
@@ -307,6 +368,7 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
     /// A round: every session that has nothing to do begins at once, so that they get in the way of each other, and an
     /// empty seat gets a new session. Any other turn is the alarm of someone who sleeps.
     pub fn on_turn(&mut self, w: &mut World, turn: usize, script: &mut dyn Script<P, R>) {
+        self.most_wrong |= most_are_wrong(w);
         if turn == ROUND as usize {
             next_round(w);
             self.learn_changes(w);
@@ -314,8 +376,7 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
                 match self.seats[at].as_ref().map(|s| matches!(s.state, State::Idle)) {
                     None => self.sit(w, at, script),
                     Some(true) => {
-                        self.watch_clocks(w);
-                        let plan = script.plan(w, at, !self.clocks_apart);
+                        let plan = script.plan(w, at);
                         self.answer(w, at, Answered::Plan(plan), script);
                     }
                     Some(false) => {}
@@ -416,12 +477,17 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
                 script.ending(at);
                 Answered::Done
             }
-            Question::Now => Answered::Now(Hlc { physical: wall, logical: 0 }),
+            Question::Now => Answered::Now(self.time(w, node)),
+            Question::Mark => match self.mark(w, node) {
+                Some(mark) => Answered::Now(mark),
+                None => return self.wait(w, at, State::Marking, 1),
+            },
             Question::Reach(mark) => {
-                if wall > mark.physical {
+                if self.reached(w, node, mark) {
                     return Some(Answered::Done);
                 }
-                return self.wait(w, at, State::Reaching(mark), mark.physical - wall + 1);
+                let left = (mark.physical + 1).saturating_sub(wall).max(1);
+                return self.wait(w, at, State::Reaching(mark), left);
             }
             Question::Sleep(ms) => {
                 let until = w.now() + Nanos::from_millis(ms);
@@ -625,7 +691,7 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
 
     /// Delivers the answers of the ranges and wakes those whose time has come.
     pub fn pump(&mut self, w: &mut World, script: &mut dyn Script<P, R>) {
-        self.watch_clocks(w);
+        self.most_wrong |= most_are_wrong(w);
         self.shipper.step(w);
         for node in 0..self.nodes {
             if !w.nodes[node as usize].alive {
@@ -644,13 +710,14 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
             }
         }
         for at in 0..self.seats.len() {
-            let due = self.seats[at].as_ref().is_some_and(|s| match &s.state {
-                State::Sleeping(until) => *until <= w.now(),
-                State::Reaching(mark) => w.wall_ms(s.node) > mark.physical,
-                _ => false,
+            let due = self.seats[at].as_ref().and_then(|s| match &s.state {
+                State::Sleeping(until) => (*until <= w.now()).then_some(Answered::Done),
+                State::Reaching(mark) => self.reached(w, s.node, *mark).then_some(Answered::Done),
+                State::Marking => self.mark(w, s.node).map(Answered::Now),
+                _ => None,
             });
-            if due {
-                self.answer(w, at, Answered::Done, script);
+            if let Some(answer) = due {
+                self.answer(w, at, answer, script);
             }
             self.aside(w, at, script);
         }
@@ -667,16 +734,6 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
         let Some(known) = idle.and_then(|s| self.known.get(&s.node)) else { return };
         if let Some(plan) = script.aside(w, at, &|database| known.changes(database).count) {
             self.answer(w, at, Answered::Plan(plan), script);
-        }
-    }
-
-    /// Notes whether two clocks are further apart than the uncertainty window now.
-    fn watch_clocks(&mut self, w: &World) {
-        let offsets = w.nodes.iter().map(|n| n.clock.offset_ns());
-        let (lo, hi) = offsets.fold((i64::MAX, i64::MIN), |(lo, hi), o| (lo.min(o), hi.max(o)));
-        let window = Nanos::from_millis(UNCERTAINTY_MS).0;
-        if i128::from(hi) - i128::from(lo) > i128::from(window) {
-            self.clocks_apart = true;
         }
     }
 
@@ -708,7 +765,7 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
                 State::Idle => "had nothing to do",
                 State::Asking(..) => "waited for a range",
                 State::Sleeping(_) => "slept",
-                State::Reaching(_) => "waited for its clock",
+                State::Reaching(_) | State::Marking => "waited for its clock",
             };
             let wait =
                 self.views.iter().find(|v| v.session == seat.number).map(|v| (v.xid, &v.wait));

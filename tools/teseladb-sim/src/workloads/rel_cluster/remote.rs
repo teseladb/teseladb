@@ -33,6 +33,8 @@ pub enum Question<R> {
     /// From here on the transaction may commit.
     Ending,
     Now,
+    /// A mark, once its node may give them.
+    Mark,
     Reach(Hlc),
     Send(Vec<Ask>),
     Soon(Ask),
@@ -212,6 +214,12 @@ impl<P, R> Cluster for Remote<P, R> {
         }
         self.last.get()
     }
+    fn mark(&self) -> SqlResult<Hlc> {
+        let mark = ask!(self, Question::Mark, Now).map_err(|_| closed())?;
+        self.last.set(mark);
+        self.is_now.set(true);
+        Ok(mark)
+    }
     fn uncertain_ms(&self) -> u64 {
         self.uncertain_ms
     }
@@ -259,7 +267,7 @@ impl<P, R> Cluster for Remote<P, R> {
             let border = self.range_end(&from)?;
             let ends = border.is_empty() || border.as_slice() >= end;
             let to = if ends { end } else { border.as_slice() };
-            let read = Read { ts: self.now(), uncertain_to: None, view: TxnView::default() };
+            let read = Read { ts: self.mark()?, uncertain_to: None, view: TxnView::default() };
             let Ok((rows, next)) = self.scan((&from, to), &read, PAGE, false)? else {
                 self.sleep_ms(PAUSE_MS)?;
                 continue;
@@ -285,7 +293,7 @@ impl<P, R> Cluster for Remote<P, R> {
             let border = self.range_end(&from)?;
             let ends = border.is_empty() || border.as_slice() >= end;
             let to = if ends { end } else { border.as_slice() };
-            let read = Read { ts: self.now(), uncertain_to: None, view: view.clone() };
+            let read = Read { ts: self.mark()?, uncertain_to: None, view: view.clone() };
             let next = match self.scan((&from, to), &read, PAGE, false)? {
                 Ok((rows, next)) => {
                     held.keys += rows.len() as u64;

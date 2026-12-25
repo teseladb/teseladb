@@ -292,7 +292,7 @@ impl NodeClient {
     /// The mark past which nobody has to do what is asked until `until`.
     fn deadline_mark(&self, until: Instant) -> u64 {
         let left = (until.saturating_duration_since(Instant::now()) + DEADLINE_SKEW).as_millis();
-        let now = self.handle.clock.0.peek().physical.max(crate::clock::wall_ms());
+        let now = self.handle.clock.0.peek().physical.max(self.handle.time_ms());
         now.saturating_add(u64::try_from(left).unwrap_or(u64::MAX))
     }
 

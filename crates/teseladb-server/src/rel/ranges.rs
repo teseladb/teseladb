@@ -87,7 +87,7 @@ impl Ranges {
     /// The mark, in milliseconds, past which nobody has to do a request any more.
     pub(super) fn deadline(&self, until: Instant) -> u64 {
         let left = (until.saturating_duration_since(Instant::now()) + DEADLINE_SKEW).as_millis();
-        let now = self.handle.clock.0.peek().physical.max(crate::clock::wall_ms());
+        let now = self.handle.clock.0.peek().physical.max(self.handle.time_ms());
         now.saturating_add(u64::try_from(left).unwrap_or(u64::MAX))
     }
 

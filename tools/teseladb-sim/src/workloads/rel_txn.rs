@@ -44,7 +44,6 @@ fn new_key(number: usize) -> Vec<u8> {
 struct Running {
     level: Level,
     began: Nanos,
-    in_window: bool,
     works: Vec<Work>,
     gid: Option<String>,
     /// Whether it may have committed.
@@ -109,8 +108,7 @@ impl Script {
     }
 
     fn note(&mut self, ops: Vec<MicroOp>, how: Outcome, of: &Running, acked: Option<Nanos>) {
-        let realtime =
-            of.in_window.then(|| RealTime { began: of.began.0, acked: acked.map(|at| at.0) });
+        let realtime = Some(RealTime { began: of.began.0, acked: acked.map(|at| at.0) });
         let id = self.history.len() as u64;
         self.history.push(Txn { id, ops, outcome: how, realtime });
         self.levels.push(of.level);
@@ -139,8 +137,22 @@ impl Script {
     }
 }
 
+/// What a transaction appends and what it undoes, by its plan: nobody else tells it once its session is lost.
+fn appends(works: &[Work]) -> (Vec<MicroOp>, Vec<MicroOp>) {
+    let (mut ops, mut undone, mut saves) = (Vec::new(), Vec::new(), Vec::new());
+    for work in works {
+        match work {
+            Work::Append(key, value) => ops.push(MicroOp::Append { key: name(key), value: *value }),
+            Work::Save => saves.push(ops.len()),
+            Work::Undo => undone.extend(ops.split_off(saves.pop().unwrap_or(ops.len()))),
+            _ => {}
+        }
+    }
+    (ops, undone)
+}
+
 impl driver::Script<Plan, Report> for Script {
-    fn plan(&mut self, w: &mut World, seat: usize, in_window: bool) -> Plan {
+    fn plan(&mut self, w: &mut World, seat: usize) -> Plan {
         if self.healed && !self.prepared.is_empty() {
             return Plan::FinishAll;
         }
@@ -183,8 +195,7 @@ impl driver::Script<Plan, Report> for Script {
             _ => End::Commit,
         };
         let gid = if let End::Prepare(gid) = &end { Some(gid.clone()) } else { None };
-        let running =
-            Running { level, began: w.now(), in_window, works: works.clone(), gid, ending: false };
+        let running = Running { level, began: w.now(), works: works.clone(), gid, ending: false };
         self.running.insert(seat, running);
         Plan::Run(isolation, works, end)
     }
@@ -223,11 +234,10 @@ impl driver::Script<Plan, Report> for Script {
 
     fn lost(&mut self, seat: usize) {
         let Some(running) = self.running.remove(&seat) else { return };
-        let append = |work: &Work| match work {
-            Work::Append(key, value) => Some(MicroOp::Append { key: name(key), value: *value }),
-            _ => None,
-        };
-        let ops = running.works.iter().filter_map(append).collect();
+        let (ops, undone) = appends(&running.works);
+        if !undone.is_empty() {
+            self.note(undone, Outcome::Aborted, &running, None);
+        }
         if let Some(gid) = running.gid.clone().filter(|_| running.ending) {
             self.prepared.insert(gid, self.history.len());
         }
@@ -302,6 +312,9 @@ impl Workload for RelTxn {
     fn finish(&mut self, w: &mut World) -> Result<(), Violation> {
         if let Some(detail) = self.driver.failed.take() {
             return Err(Violation::safety("rel-txn", detail));
+        }
+        if let Some(detail) = self.driver.strayed.take() {
+            return Err(Violation::safety(driver::SESSION_CLOCK, detail));
         }
         let now = w.now();
         let [statement, snapshot, serial] = self.committed();
