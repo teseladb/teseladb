@@ -1,15 +1,17 @@
 //! The other nodes, as the sessions of the relational layer ask them (036 FR-009), and what this one answers.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use teseladb_io::engine::answer::channel;
 use teseladb_io::engine::wait;
 use teseladb_rel_catalog::lease::{MAX_SKEW, Notices};
-use teseladb_rel_core::services::SchemaSeen;
+use teseladb_rel_core::services::{Env, SchemaSeen};
 use teseladb_rel_core::{Oid, SqlError, SqlResult, states};
+use teseladb_rel_session::channel::Channel;
 use teseladb_rel_session::logical::workers::Job;
 use teseladb_rel_session::node::{Activity, Answer, Ask, Peers, shared};
 use teseladb_types::NodeId;
@@ -30,8 +32,10 @@ pub(super) struct Outbox {
 
 /// The nodes for a session, or for the core itself.
 pub(super) struct NodePeers {
-    pub(super) side: Rc<Side>,
-    pub(super) conn: Option<Rc<Conn>>,
+    side: Rc<Side>,
+    conn: Option<Rc<Conn>>,
+    /// The session without a connection that asks, once it is made.
+    session: OnceCell<Weak<Channel>>,
 }
 
 /// What came of a question to a node.
@@ -67,8 +71,9 @@ fn named(side: &Side, check: Check<'_>) -> SqlResult<Vec<NodeId>> {
 /// Asks the others which changes of the schemas they were told of, for a node that missed some or may have. Those it did
 /// not know are told to its cores.
 pub(super) fn learn_changes(side: &Rc<Side>) -> SqlResult<()> {
+    let lapse = side.node.lapses.load(Ordering::Acquire);
     let named = named(side, &|| Ok(()))?;
-    let peers = NodePeers { side: side.clone(), conn: None };
+    let peers = NodePeers::of_core(side);
     let mut answers = peers.ask(&Ask::Told(side.node.handle.node.0))?;
     // The first one is of this node.
     answers.remove(0);
@@ -82,7 +87,13 @@ pub(super) fn learn_changes(side: &Rc<Side>) -> SqlResult<()> {
         let until = shared::there_until(&side.cluster(), &side.node.root, node.0)?;
         gone = gone.max(until.filter(|until| *until <= now));
     }
-    let new = side.node.sessions().learn(answers, gone, now);
+    let mut sessions = side.node.sessions();
+    if side.node.lapses.load(Ordering::Acquire) != lapse {
+        // Its time was over meanwhile: it may have missed what came after they answered.
+        return Ok(());
+    }
+    let new = sessions.learn(answers, gone, now);
+    drop(sessions);
     for (database, version) in new {
         super::on_every_shard(move |side| side.schema_changes(database, version));
     }
@@ -121,7 +132,11 @@ pub(super) fn ask_until(
             Asked::Nothing => return Ok(None),
             Asked::Unknown if !may_be_there(side, node)? => return Ok(None),
             Asked::Unknown if Instant::now() >= until => return Err(no_answer(node)),
-            Asked::Unknown => wait::sleep(PAUSE),
+            // Of a node that is gone it is known at once: no wait before this one looked at the session.
+            Asked::Unknown => {
+                check()?;
+                wait::sleep(PAUSE);
+            }
         }
     }
 }
@@ -195,8 +210,27 @@ pub(super) fn answer_here(side: &Rc<Side>, ask: &Ask) -> Answer {
 }
 
 impl NodePeers {
+    /// Those of a core.
+    pub(super) fn of_core(side: &Rc<Side>) -> NodePeers {
+        NodePeers { side: side.clone(), conn: None, session: OnceCell::new() }
+    }
+
+    /// Those of a connection.
+    pub(super) fn of(conn: &Rc<Conn>) -> NodePeers {
+        NodePeers { conn: Some(conn.clone()), ..NodePeers::of_core(&conn.side) }
+    }
+
+    /// From here on a session without a connection is looked at while it waits: its transaction says that it goes on.
+    pub(super) fn watch(&self, session: &Rc<Channel>) {
+        let _ = self.session.set(Rc::downgrade(session));
+    }
+
     fn check(&self) -> SqlResult<()> {
-        self.conn.as_ref().map_or(Ok(()), |c| c.check())
+        match (&self.conn, self.session.get().and_then(Weak::upgrade)) {
+            (Some(conn), _) => conn.check(),
+            (None, Some(session)) => session.check(),
+            (None, None) => Ok(()),
+        }
     }
 
     fn outbox(&self, node: NodeId) -> Rc<Outbox> {
@@ -204,11 +238,11 @@ impl NodePeers {
     }
 }
 
-impl Peers for NodePeers {
-    fn ask(&self, ask: &Ask) -> SqlResult<Vec<Answer>> {
-        let check = || self.check();
+impl NodePeers {
+    /// Asks every node, and looks at who asks with `check` while one of them does not answer.
+    pub(super) fn ask_while(&self, ask: &Ask, check: Check<'_>) -> SqlResult<Vec<Answer>> {
         let mut answers = vec![answer_here(&self.side, ask)];
-        let others = others(&self.side, &check)?;
+        let others = others(&self.side, check)?;
         let bytes = ask.encode();
         for node in &others {
             // What was told before comes before: an old release would take away a new lock.
@@ -228,14 +262,20 @@ impl Peers for NodePeers {
             })
             .collect();
         for (node, rx) in sent {
-            let came = self.side.ranges.answer(&rx, Instant::now() + DEADLINE, &check)?.flatten();
+            let came = self.side.ranges.answer(&rx, Instant::now() + DEADLINE, check)?.flatten();
             match came.as_deref() {
                 Some([first, ..]) if first.is_empty() => {}
                 Some([first, ..]) if let Ok(answer) = Answer::decode(first) => answers.push(answer),
-                _ => answers.extend(ask_until(&self.side, node, &bytes, &check)?),
+                _ => answers.extend(ask_until(&self.side, node, &bytes, check)?),
             }
         }
         Ok(answers)
+    }
+}
+
+impl Peers for NodePeers {
+    fn ask(&self, ask: &Ask) -> SqlResult<Vec<Answer>> {
+        self.ask_while(ask, &|| self.check())
     }
 
     fn tell(&self, ask: &Ask) {

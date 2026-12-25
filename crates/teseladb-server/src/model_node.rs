@@ -65,7 +65,7 @@ impl ModelNode for NodeClient {
     }
 
     fn now_ms(&self) -> u64 {
-        crate::clock::wall_ms()
+        self.handle().time_ms()
     }
 
     fn pause(&mut self) -> bool {

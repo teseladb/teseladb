@@ -204,7 +204,7 @@ impl Site for NodeSite {
     }
 
     fn connections(&self, of: Of) -> SqlResult<i64> {
-        let peers = NodePeers { side: self.side.clone(), conn: Some(self.conn.clone()) };
+        let peers = NodePeers::of(&self.conn);
         let counts = peers.ask(&Ask::Count(of))?.into_iter();
         Ok(counts.map(|a| if let Answer::Count(n) = a { n } else { 0 }).sum())
     }
@@ -259,6 +259,10 @@ impl Site for NodeSite {
                 Ok(false)
             }
         }
+    }
+
+    fn asks_nobody(&self) -> bool {
+        self.side.node.access.asks_nobody()
     }
 
     fn check_token(&self, rule: &Rule, user: &str, token: &str) -> SqlResult<bool> {

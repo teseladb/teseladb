@@ -9,6 +9,7 @@ use teseladb_rel_session::ask::{self, Asker};
 use teseladb_rel_session::limits::{Door, holds_nobody_back, tokens_per_second};
 use teseladb_rel_session::start::{Of, Site};
 use teseladb_sqlwire::rel::PROTOCOL_3_0;
+use teseladb_sqlwire::rel::auth::Given;
 use teseladb_sqlwire::rel::cancel::{BackendId, CancelKey};
 use teseladb_sqlwire::rel::hba::{self, Rule};
 
@@ -208,6 +209,36 @@ fn only_who_has_no_rows_locked_waits_for_its_turn() {
 /// A node with some sessions of the database.
 struct Full(i64);
 
+/// A node whose rules ask for a password.
+struct Asks;
+
+impl Site for Asks {
+    fn rules(&self) -> Vec<Rule> {
+        hba::parse("local all all scram-sha-256", "rules").expect("rules")
+    }
+    fn connections(&self, _: Of) -> SqlResult<i64> {
+        Ok(1)
+    }
+    fn count(&self, _: Oid, _: Oid) -> SqlResult<()> {
+        Ok(())
+    }
+    fn places(&self) -> i64 {
+        100
+    }
+    fn is_at(&self, _: IpAddr, _: &str) -> bool {
+        false
+    }
+    fn interfaces(&self) -> Vec<(IpAddr, u8)> {
+        Vec::new()
+    }
+    fn check_directory(&self, _: &Rule, _: &str, _: &str) -> SqlResult<bool> {
+        Ok(false)
+    }
+    fn check_token(&self, _: &Rule, _: &str, _: &str) -> SqlResult<bool> {
+        Ok(false)
+    }
+}
+
 impl Site for Full {
     fn rules(&self) -> Vec<Rule> {
         hba::parse("local all all trust\nhost all all all trust", "rules").expect("rules")
@@ -315,6 +346,27 @@ fn a_database_closes_the_doors_of_the_http_port() {
     as_superuser(&c, &format!("alter database {PRODUCT_LOWER} reset teseladb.rest_enabled"));
     assert_eq!(enter("ana", Some(Door::Mcp)), said("the MCP server"));
     assert_eq!(enter("ana", Some(Door::Rest)), Ok(()));
+}
+
+#[test]
+fn the_doors_of_a_database_are_looked_at_before_the_session_is_in_it() {
+    let c = made();
+    as_superuser(&c, "alter role ana password 'hers'");
+    let proves = || {
+        let mut c = c.another();
+        c.session.database = Oid::INVALID;
+        let (user, database) = ("ana".to_owned(), PRODUCT_LOWER.to_owned());
+        let asker = Asker { user, database, door: Some(Door::Rest), ..Asker::default() };
+        let given = Given::Password("hers".to_owned());
+        let proved = ask::proves(&mut c.session, &Asks, &asker, &given, PRODUCT_LOWER);
+        proved.map(|proof| proof.is_ok()).map_err(|e| (e.code, e.message))
+    };
+    assert_eq!(proves(), Ok(true));
+    as_superuser(&c, &format!("alter database {PRODUCT_LOWER} set teseladb.rest_enabled = on"));
+    assert_eq!(proves(), Ok(true));
+    as_superuser(&c, &format!("alter database {PRODUCT_LOWER} set teseladb.rest_enabled = off"));
+    let shut = format!("database \"{PRODUCT_LOWER}\" does not accept statements from the REST API");
+    assert_eq!(proves(), Err((states::INSUFFICIENT_PRIVILEGE, shut)));
 }
 
 #[test]

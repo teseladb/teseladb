@@ -41,6 +41,9 @@ impl Site for Ruled {
     fn check_token(&self, rule: &Rule, user: &str, token: &str) -> SqlResult<bool> {
         Ok(!rule.has_map() && token == format!("of {user}"))
     }
+    fn asks_nobody(&self) -> bool {
+        self.0.starts_with(INSECURE)
+    }
 }
 
 fn run(c: &mut Client, text: &str, values: &[Option<&str>], wanted: usize) -> SqlResult<Statement> {
@@ -225,6 +228,9 @@ fn password(text: &str) -> Given {
 const HERE: &str = "10.1.2.3";
 const THERE: &str = "192.0.2.1";
 
+/// The rules that begin like this are of a node without security.
+const INSECURE: &str = "# insecure";
+
 /// Whether the rules let somebody in, or why not.
 fn proves(
     c: &mut Client,
@@ -270,6 +276,29 @@ fn a_password_proves_only_a_role_that_can_start_a_session() {
         }
         assert_eq!(proves("shut", "hers"), Err("role \"shut\" is not permitted to log in".into()));
     }
+}
+
+#[test]
+fn a_node_without_security_takes_whoever_says_which_role_it_is() {
+    let mut c = Client::new();
+    c.send("create role ana login password 'hers'");
+    c.send("create role shut nologin");
+    let mut proves = |rules, asker: &Asker, given: &Given| proves(&mut c, rules, asker, given);
+    const OPEN: &str = "# insecure\nhost all all all trust";
+    let ana = asks("ana", PRODUCT_LOWER, HERE);
+    for given in ["hers", "his"] {
+        assert!(proves(OPEN, &ana, &password(given)).is_ok(), "{given}");
+        // With security the same rule and the same password are refused, as they always were.
+        let refused = proves("host all all all trust", &ana, &password(given)).unwrap_err();
+        assert_eq!(refused, "line 1 of pg_hba.conf asks user \"ana\" for another credential");
+    }
+    assert!(proves(OPEN, &ana, &Given::Token("of ana".into())).is_err());
+    let shut = proves(OPEN, &asks("shut", PRODUCT_LOWER, HERE), &password("")).unwrap_err();
+    assert_eq!(shut, "role \"shut\" is not permitted to log in");
+    // A rule that asks for a password still does.
+    const ASKS: &str = "# insecure\nhost all all all scram-sha-256";
+    assert!(proves(ASKS, &ana, &password("his")).is_err());
+    assert!(proves(ASKS, &ana, &password("hers")).is_ok());
 }
 
 #[test]

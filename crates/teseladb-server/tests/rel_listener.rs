@@ -14,12 +14,14 @@ use std::time::{Duration, Instant};
 
 use common::{DataDir, READY, config};
 use rel_client::{Client, MADE, first_values, state};
+use teseladb_hlc::Says;
 use teseladb_io::engine::disk::DiskPlace;
 use teseladb_names::rel::PRODUCT_LOWER;
 use teseladb_server::node::{Node, NodeConfig, lock_dir};
 use teseladb_server::rel::{Access, RelPortConfig};
 use teseladb_server::service_config::ServiceConfig;
 use teseladb_sqlwire::messages::{Backend, Initial};
+use teseladb_types::Nanos;
 
 fn local(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
@@ -93,6 +95,31 @@ fn a_cancellation_stops_the_statement_of_its_key_alone() {
     }
     assert_eq!(state(&client.answer()).as_deref(), Some("57014"));
     assert_eq!(first_values(&client.query("select 1")), ["1"]);
+    node.stop();
+}
+
+/// A statement that waits because the clock of its node may not give marks ends by its time or by a cancellation (033
+/// FR-001a).
+#[test]
+fn a_statement_that_waits_for_the_clock_can_be_stopped() {
+    let node = start(insecure(), 100);
+    let mut client = Client::new(node.rel_addrs()[0]);
+    for text in ["create table t (a int)", "insert into t values (1)"] {
+        assert_eq!(state(&client.query(text)), None, "{text}");
+    }
+    let read = "select count(*) from t";
+    assert_eq!(first_values(&client.query(read)), ["1"]);
+    let mut hurried = Client::new(node.rel_addrs()[0]);
+    hurried.query("set statement_timeout = '300ms'");
+    assert_eq!(first_values(&hurried.query(read)), ["1"]);
+    // A core that the node does not have says that the clock is out, and no other one takes it back.
+    let place = u16::from(u8::MAX);
+    node.clock().0.say(place, Says::Out, Nanos::ZERO, 0);
+    assert_eq!(state(&hurried.query(read)).as_deref(), Some("57014"));
+    client.send(read);
+    std::thread::sleep(Duration::from_millis(300));
+    cancel(&node, client.key);
+    assert_eq!(state(&client.answer()).as_deref(), Some("57014"));
     node.stop();
 }
 

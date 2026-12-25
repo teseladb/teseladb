@@ -153,8 +153,10 @@ pub struct RelNode {
     waits: AtomicBool,
     /// The databases are left to a node that has the password of the first role.
     leaves: AtomicBool,
-    /// Whether the node has the locks that every node has, which it does only while it is there for the others.
-    knows: AtomicBool,
+    /// How many times its time to be there for the others was over, or began, and after which of them it learned the locks
+    /// that every node has: it knows them only while both are the same.
+    lapses: AtomicU64,
+    knows: AtomicU64,
     there_until: AtomicI64,
     /// How many of its shards wait for numbers for their transactions.
     reserving: AtomicUsize,
@@ -230,7 +232,8 @@ impl RelNode {
             begins: AtomicBool::new(false),
             waits: AtomicBool::new(false),
             leaves: AtomicBool::new(false),
-            knows: AtomicBool::new(false),
+            lapses: AtomicU64::new(0),
+            knows: AtomicU64::new(0),
             there_until: AtomicI64::new(i64::MIN),
             reserving: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
@@ -278,7 +281,7 @@ impl RelNode {
 
     fn knows_locks(&self) -> bool {
         // Its time is read first: when it is there again, what it knew was taken from it before.
-        self.is_there() && self.knows.load(Ordering::Acquire)
+        self.is_there() && self.knows.load(Ordering::Acquire) == self.lapses.load(Ordering::Acquire)
     }
 
     /// Whether the others wait for it when they tell something.

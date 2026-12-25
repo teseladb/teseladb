@@ -262,7 +262,7 @@ impl Shard {
                     }
                 }
                 Ok(Step::Cancel(key)) => {
-                    let peers = NodePeers { side: self.side.clone(), conn: None };
+                    let peers = NodePeers::of_core(&self.side);
                     crate::engine_jobs::run(move || peers.tell(&Ask::Cancel(key))).await?;
                     return Ok(None);
                 }

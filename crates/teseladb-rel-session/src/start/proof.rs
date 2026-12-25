@@ -25,7 +25,7 @@ impl Proof {
         let (own, other) = (self.0.method, rule.method);
         *rule == self.0
             || by_secret(own) && by_secret(other)
-            || own == Method::Cert && other == Method::Cert
+            || own == other && matches!(own, Method::Cert | Method::Trust)
     }
 }
 
@@ -97,6 +97,12 @@ fn passes(s: &mut Session, role: &str, database: &str, door: Door) -> SqlResult<
 
 /// Whether what a client gives is what its rule asks for.
 fn is_good(site: &dyn Site, exchange: &mut Exchange, user: &str, given: &Given) -> SqlResult<()> {
+    if exchange.rule().method == Method::Trust
+        && site.asks_nobody()
+        && !matches!(given, Given::Token(_))
+    {
+        return Ok(());
+    }
     let next = exchange.given(given)?;
     let rule = exchange.rule();
     let good = match next {

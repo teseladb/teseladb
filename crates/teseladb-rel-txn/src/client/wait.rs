@@ -242,7 +242,9 @@ impl Client {
         let mut pause = 1;
         loop {
             let ask = NodeAsk::Take { owner, object, mode, wait: waits.block };
-            let blocked = self.cluster.lock(ask, everywhere)?;
+            // The session cannot say it for this one, which is in use until it has its answer.
+            let cluster = self.cluster.clone();
+            let blocked = cluster.lock_alive(ask, everywhere, &mut || self.beat())?;
             if blocked.is_empty() {
                 return Ok(Taken::Yes);
             }

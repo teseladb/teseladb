@@ -1708,6 +1708,11 @@ impl Node {
         }
     }
 
+    /// The clock of the node.
+    pub fn clock(&self) -> &teseladb_multiraft::NodeClock {
+        self.clock.clock()
+    }
+
     /// The last failed write of the clock bound, while writing it keeps failing.
     pub fn clock_error(&self) -> Option<StorageError> {
         self.clock.error()

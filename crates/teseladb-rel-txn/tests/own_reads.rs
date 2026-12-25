@@ -9,8 +9,9 @@ use cluster::TestCluster;
 use teseladb_range::intents::ABANDONED_AFTER_MS;
 use teseladb_range::rows::LockMode;
 use teseladb_rel_core::error::SqlResult;
-use teseladb_rel_core::states;
-use teseladb_rel_txn::client::{Client, Mark, Put, Waits, Wants, Written};
+use teseladb_rel_core::{Oid, states};
+use teseladb_rel_txn::client::{Client, Mark, Put, Taken, Waits, Wants, Written};
+use teseladb_rel_txn::locks::Object;
 
 /// A key of the first range, and the interval with it alone.
 const A: &[u8] = b"\x01a";
@@ -118,4 +119,41 @@ fn one_that_only_reads_says_that_it_goes_on() {
         assert_eq!(other.lock(&[A.to_vec()], LockMode::Update, NOWAIT).unwrap(), [false], "{how}");
         t.commit(None, false).unwrap();
     }
+}
+
+/// The strongest lock of a table, which every node has to answer for.
+const TABLE: (Object, u8) = (Object::Relation { database: Oid(5), relation: Oid(16_384) }, 8);
+
+#[test]
+fn one_that_waits_for_a_node_that_does_not_answer_goes_on() {
+    let c = TestCluster::new();
+    let mut t = writer(&c, "mine");
+    let turn = |_| {
+        let c = c.clone();
+        Box::new(move || c.pass(500)) as Box<dyn FnOnce()>
+    };
+    c.answers_late((0..2 * ABANDONED_AFTER_MS / 500).map(turn).collect());
+    assert!(matches!(t.take(TABLE.0, TABLE.1, true, NOWAIT), Ok(Taken::Yes)));
+    let mut other = Client::new(c.seat());
+    assert_eq!(other.lock(&[A.to_vec()], LockMode::Update, NOWAIT).unwrap(), [false]);
+    t.commit(None, false).unwrap();
+}
+
+#[test]
+fn who_is_undone_while_a_node_does_not_answer_stops_waiting_for_it() {
+    let c = TestCluster::new();
+    let mut t = writer(&c, "lost");
+    let undoes = {
+        let c = c.clone();
+        move || {
+            c.pass(ABANDONED_AFTER_MS + 1_000);
+            let mut other = Client::new(c.seat());
+            assert_eq!(other.lock(&[A.to_vec()], LockMode::Update, NOWAIT).unwrap(), [true]);
+        }
+    };
+    let never = || panic!("it goes on waiting");
+    c.answers_late(vec![Box::new(undoes), Box::new(never)]);
+    let e = t.take(TABLE.0, TABLE.1, true, NOWAIT).map(drop).unwrap_err();
+    assert_eq!(e.code, states::T_R_SERIALIZATION_FAILURE);
+    assert_eq!(e.message, "the transaction was undone because its node did not answer");
 }

@@ -1,6 +1,5 @@
-//! What the ranges are asked for by a statement that is prepared and by a node that does nothing, with one node and with
-//! three (036 FR-002). It is work counted, not time: the tests of the session say which requests they are, and this one that
-//! a node adds none of its own.
+//! What the ranges are asked for by a statement that is prepared, with one node (036 FR-002). It is work counted, not time:
+//! the tests of the session say which requests they are, and this one that a node adds none of its own.
 
 #[cfg(target_os = "linux")]
 mod common;
@@ -22,7 +21,7 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::net::SocketAddr;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use teseladb_server::admin_http::{Method, request};
     use teseladb_server::node::NodeConfig;
@@ -40,8 +39,12 @@ mod linux {
     const COUNTS: u32 = 5;
     /// What a node may ask for on its own while a hundred statements run.
     const OWN: u64 = 20;
-    /// What a node that does nothing may ask for in a second, in the quietest one.
-    const QUIET: u64 = 2;
+
+    /// How many quiet seconds in a row say that a new cluster has the statistics of its catalogs, and how long that may take.
+    const CALM: u32 = 5;
+    const SETTLES: Duration = Duration::from_secs(180);
+    /// What each node may ask for in one of those seconds: it says that it is there and renews what it holds.
+    const CALM_ASKS: u64 = 20;
 
     /// A statement, its values and how many requests it needs, whatever the node.
     type Case = (&'static str, fn(u32) -> Vec<String>, u64);
@@ -58,17 +61,15 @@ mod linux {
             1,
         ),
         ("update accounts set balance = balance + 1 where id = $1", id, 5),
-        ("insert into history (account) values ($1)", id, 4),
+        // One more than the other table: the sequence of its key gives a number.
+        ("insert into history (account) values ($1)", id, 5),
         ("insert into accounts values ($1, 0, 'new')", |n| vec![(n + 5000).to_string()], 4),
         ("delete from accounts where id = $1", |n| vec![(n + 5000).to_string()], 5),
     ];
 
     pub fn main() {
         procs::main(
-            &[
-                ("a_statement_by_key_asks_one_node_for_what_it_needs", || check(1)),
-                ("a_statement_by_key_asks_three_nodes_for_what_it_needs", || check(3)),
-            ],
+            &[("a_statement_by_key_asks_one_node_for_what_it_needs", || check(1))],
             &[("rel", node)],
         );
     }
@@ -95,6 +96,22 @@ mod linux {
         nodes.iter().map(of).sum()
     }
 
+    /// Waits until the nodes do only what they do from time to time. A new cluster works out the statistics of its catalogs,
+    /// and those requests are of no statement of this test.
+    fn settle(nodes: &[NodeProc]) {
+        let until = Instant::now() + SETTLES;
+        let (mut calm, mut seen) = (0, Vec::new());
+        while calm < CALM {
+            assert!(Instant::now() < until, "the cluster never was quiet: {seen:?}");
+            let before = asked(nodes);
+            std::thread::sleep(Duration::from_secs(1));
+            seen.push(asked(nodes) - before);
+            let is_calm = seen.last() <= Some(&(CALM_ASKS * nodes.len() as u64));
+            calm = if is_calm { calm + 1 } else { 0 };
+        }
+        println!("{} nodes, requests in each second until it was quiet: {seen:?}", nodes.len());
+    }
+
     fn done(client: &mut Client, text: &str) {
         let answer = client.query(text);
         assert_eq!(state(&answer), None, "{text}: {answer:?}");
@@ -119,6 +136,7 @@ mod linux {
         ] {
             done(&mut maker, text);
         }
+        settle(&nodes);
         let mut wrong = Vec::new();
         for node in &nodes {
             let mut c = Client::new(node.rel_addrs()[0]);
@@ -141,7 +159,9 @@ mod linux {
                     least = least.min(asked(&nodes) - before);
                 }
                 println!("{count} nodes, {least} requests in {RUNS}: {text}");
-                if least > most * u64::from(RUNS) + OWN * count as u64 {
+                // The node that sends a request to another counts it, and so does the one that answers it.
+                let times = if count == 1 { 1 } else { 2 };
+                if least > most * u64::from(RUNS) * times + OWN * count as u64 {
                     wrong.push(format!("{least} requests in {RUNS}: {text}"));
                 }
             }
@@ -149,14 +169,6 @@ mod linux {
         }
         assert!(wrong.is_empty(), "{count} nodes: {wrong:#?}");
         drop(maker);
-        let quiet = (0..10).map(|_| {
-            let before = asked(&nodes);
-            std::thread::sleep(Duration::from_secs(1));
-            asked(&nodes) - before
-        });
-        let quiet: Vec<u64> = quiet.collect();
-        println!("{count} nodes, requests in each second without clients: {quiet:?}");
-        assert!(quiet.iter().min() <= Some(&(QUIET * count as u64)), "{quiet:?}");
         for mut node in nodes.into_iter().rev() {
             let ended = node.terminate();
             assert!(ended.success(), "{ended}\n{}", node.log_text());

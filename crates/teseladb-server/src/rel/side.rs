@@ -18,13 +18,13 @@ use teseladb_hlc::Hlc;
 use teseladb_io::engine::wait;
 use teseladb_rel_catalog::bootstrap::initial;
 use teseladb_rel_core::{Oid, Session, SqlResult};
-use teseladb_rel_session::background;
 use teseladb_rel_session::logical::apply::{self, launcher::Launcher};
 use teseladb_rel_session::logical::workers::{Applying, Job};
 use teseladb_rel_session::node::shared::Kept;
 use teseladb_rel_session::node::{Activity, Answer, Ask, Kind, Peers, Statements, shared};
 use teseladb_rel_session::stat::statements_are_kept;
 use teseladb_rel_session::wiring::{Core, Place};
+use teseladb_rel_session::{background, channel};
 use teseladb_rel_store::index::derived::Derived;
 use teseladb_rel_store::maintenance::database_span;
 use teseladb_rel_txn::port::Cluster;
@@ -131,6 +131,8 @@ pub(super) struct Side {
     stopped: Cell<bool>,
     /// Whether its work from time to time runs now.
     ticking: Cell<bool>,
+    /// Whether the node is saying that it is there.
+    appearing: Cell<bool>,
     /// Whether the statistics are being worked out, and when they have to be again, in microseconds.
     analyzing: Cell<bool>,
     analyze_at: Cell<i64>,
@@ -161,6 +163,7 @@ impl Side {
             places: Rc::pin(ConditionVariable::new()),
             stopped: Cell::new(false),
             ticking: Cell::new(false),
+            appearing: Cell::new(false),
             analyzing: Cell::new(false),
             analyze_at: Cell::new(now() + background::NAP * 1_000_000),
             launcher: RefCell::new(Some(Launcher::default())),
@@ -173,13 +176,25 @@ impl Side {
         run_in_background(make_coroutine(async move {
             let mut ticks = 0u32;
             while !own.stopped.get() {
-                let side = own.clone();
-                ticks = ticks.wrapping_add(1);
-                own.ticking.set(true);
-                if let Err(e) = crate::engine_jobs::run(move || side.tick(ticks)).await {
-                    defer_failure(Level::Error, "The work of the relational layer failed", &e);
+                // It can wait for other nodes, and the transactions of the sessions have to go on meanwhile.
+                if !own.ticking.replace(true) {
+                    ticks = ticks.wrapping_add(1);
+                    let side = own.clone();
+                    run_in_background(make_coroutine(async move {
+                        let work = side.clone();
+                        if let Err(e) = crate::engine_jobs::run(move || work.tick(ticks)).await {
+                            let what = "The work of the relational layer failed";
+                            defer_failure(Level::Error, what, &e);
+                        }
+                        side.ticking.set(false);
+                        Ok(())
+                    }));
                 }
-                own.ticking.set(false);
+                own.stay();
+                let side = own.clone();
+                if let Err(e) = crate::engine_jobs::run(move || side.keep_alive()).await {
+                    defer_failure(Level::Error, "The sessions did not say that they go on", &e);
+                }
                 sleep_steady(TICK).await?;
             }
             HERE.set(None);
@@ -208,7 +223,7 @@ impl Side {
     }
 
     fn peers(self: &Rc<Self>) -> Rc<NodePeers> {
-        Rc::new(NodePeers { side: self.clone(), conn: None })
+        Rc::new(NodePeers::of_core(self))
     }
 
     /// Tells the other nodes of those that ended and that their sessions wait for.
@@ -250,15 +265,19 @@ impl Side {
     /// A session of the shard itself, for no client.
     pub(super) fn session(self: &Rc<Self>) -> SqlResult<(Rc<Core>, Session)> {
         let core = self.core()?;
-        let port = Rc::new(CorePort { side: self.clone(), is_long: false });
-        let (session, _) = core.session(self.cluster(), port);
+        let session = self.session_for(&core, false)?;
         Ok((core, session))
     }
 
     /// One for work that can be long, which ends when the node stops.
     fn session_of_long_work(self: &Rc<Self>) -> SqlResult<Session> {
-        let port = Rc::new(CorePort { side: self.clone(), is_long: true });
-        let (session, _) = self.core()?.session(self.cluster(), port);
+        self.session_for(&*self.core()?, true)
+    }
+
+    fn session_for(self: &Rc<Self>, core: &Core, is_long: bool) -> SqlResult<Session> {
+        let (port, peers) = (Rc::new(CorePort { side: self.clone(), is_long }), self.peers());
+        let (mut session, _) = core.session_among(self.cluster(), peers.clone(), port);
+        peers.watch(&channel::of(&mut session)?);
         Ok(session)
     }
 
@@ -340,14 +359,16 @@ impl Side {
     }
 
     fn launch(self: &Rc<Self>, launcher: &mut Launcher) -> SqlResult<()> {
-        let (node, root) = (self.node.handle.node.0, &self.node.root);
-        if shared::first_there(&self.cluster(), root, now())? != Some(node) {
-            // The next one that is the first looks at all of them.
-            *launcher = Launcher::default();
+        let mut session = self.session_of_long_work()?;
+        // First what the node knows by itself: with nothing to look at, it asks no range.
+        if !launcher.is_due(&mut session)? {
             return Ok(());
         }
-        let mut session = self.session_of_long_work()?;
-        if launcher.is_due(&mut session)? { launcher.look(&mut session) } else { Ok(()) }
+        let (node, root) = (self.node.handle.node.0, &self.node.root);
+        if shared::first_there(&self.cluster(), root, now())? != Some(node) {
+            return launcher.yields(&mut session);
+        }
+        launcher.look(&mut session)
     }
 
     /// A connection goes, with what it left in every node.
@@ -408,15 +429,22 @@ impl Side {
         }
     }
 
-    fn tick(self: &Rc<Self>, ticks: u32) {
+    /// The transactions of the sessions that wait for their clients say that they go on, and the cursors that nobody reads end.
+    /// A drained node ends them all: their clients would stay with a node that is about to go.
+    fn keep_alive(&self) {
         if self.node.presence.closed() {
-            // A drained node does not come back: it says no more that it is there, so that another does the work of the first,
-            // and ends its sessions, whose clients would stay with a node that is about to go.
             self.end_all();
             return;
         }
         self.conns().iter().for_each(|c| c.beat());
         self.cursors.end(false);
+    }
+
+    fn tick(self: &Rc<Self>, ticks: u32) {
+        if self.node.presence.closed() {
+            // It does not come back: it says no more that it is there, so that another does the work of the first.
+            return;
+        }
         if self.shard == 0
             && let Err(e) = self.tick_node(ticks)
         {
@@ -441,7 +469,13 @@ impl Side {
                 return Ok(());
             }
         }
-        self.appear()?;
+        if !self.node.is_there() {
+            self.appear()?;
+        }
+        if !self.node.is_there() {
+            // Someone else is at it.
+            return Ok(());
+        }
         if !ready && !self.make_ready()? {
             return Ok(());
         }
@@ -514,8 +548,31 @@ impl Side {
         range.as_ref().and_then(leader_of) == Some(self.node.handle.node.0)
     }
 
-    /// Says that the node is there.
+    /// Says that the node is still there, on its own: making the databases or waiting for another node takes longer than it
+    /// lasts, and once it is over the node may have missed something and has to learn it all again.
+    fn stay(self: &Rc<Self>) {
+        if self.shard != 0 || !self.node.is_there() || self.node.presence.closed() {
+            return;
+        }
+        let side = self.clone();
+        crate::engine_jobs::spawn(move || {
+            if let Err(e) = side.appear() {
+                defer_failure(Level::Warn, "The node could not say that it is there", &e);
+            }
+        });
+    }
+
+    /// Says that the node is there, unless it is being said.
     fn appear(self: &Rc<Self>) -> SqlResult<()> {
+        if self.appearing.replace(true) {
+            return Ok(());
+        }
+        let said = self.say_there();
+        self.appearing.set(false);
+        said
+    }
+
+    fn say_there(self: &Rc<Self>) -> SqlResult<()> {
         let (now, until) = (now(), self.node.there_until.load(Ordering::Acquire));
         if until > now + PRESENCE / 2 {
             return Ok(());
@@ -525,7 +582,7 @@ impl Side {
         // Looked at once the others see it: it can take long to write.
         if until <= super::now() {
             // Others may have locked, or changed a schema, without it meanwhile.
-            self.node.knows.store(false, Ordering::Release);
+            self.node.lapses.fetch_add(1, Ordering::AcqRel);
             self.node.sessions().misses();
         }
         self.node.there_until.store(next, Ordering::Release);
@@ -597,6 +654,7 @@ impl Side {
 
     /// Takes the locks that every node has from one that has them, or from the prepared transactions when none does.
     fn learn_locks(self: &Rc<Self>) -> SqlResult<()> {
+        let lapse = self.node.lapses.load(Ordering::Acquire);
         let answers = self.peers().ask(&Ask::Strong)?;
         let found = answers.into_iter().find_map(|a| match a {
             Answer::Strong(locks) => Some(locks),
@@ -611,7 +669,7 @@ impl Side {
             sessions.locks.apply(lock, self.node.handle.time_ms());
         }
         drop(sessions);
-        self.node.knows.store(true, Ordering::Release);
+        self.node.knows.store(lapse, Ordering::Release);
         Ok(())
     }
 

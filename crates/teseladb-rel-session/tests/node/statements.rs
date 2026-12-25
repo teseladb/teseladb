@@ -7,7 +7,7 @@ use std::rc::Rc;
 use teseladb_rel_catalog::bootstrap::initial;
 use teseladb_rel_catalog::lease::{Host, Notices};
 use teseladb_rel_core::session::SystemUser;
-use teseladb_rel_core::{Oid, Session, SqlResult};
+use teseladb_rel_core::{Oid, Session, SqlError, SqlResult, states};
 use teseladb_rel_session::background;
 use teseladb_rel_session::channel::Port;
 use teseladb_rel_session::dispatch::{self, Flow};
@@ -1028,6 +1028,43 @@ impl Peers for Late {
     fn round(&self) -> u64 {
         self.0.round()
     }
+}
+
+/// The nodes as a session sees them whose client goes away while it waits for one that does not answer.
+struct Deserted(Nodes);
+
+impl Peers for Deserted {
+    fn ask(&self, ask: &Ask) -> SqlResult<Vec<Answer>> {
+        match ask {
+            Ask::Changing(..) => Err(SqlError::new(states::QUERY_CANCELED, "nobody waits")),
+            ask => self.0.ask(ask),
+        }
+    }
+    fn tell(&self, ask: &Ask) {
+        self.0.tell(ask);
+    }
+    fn changes(&self, database: Oid) -> Notices {
+        self.0.changes(database)
+    }
+    fn notified(&self, database: Oid) -> u64 {
+        self.0.notified(database)
+    }
+    fn hear(&self, database: Oid, backend: i32, from: Option<u64>) {
+        self.0.hear(database, backend, from);
+    }
+    fn note(&self, backend: i32, change: &mut dyn FnMut(&mut Activity)) {
+        self.0.note(backend, change);
+    }
+    fn round(&self) -> u64 {
+        self.0.round()
+    }
+}
+
+#[test]
+fn a_statement_that_tells_the_nodes_of_a_change_of_the_schema_can_stop() {
+    let mut c = Client::new();
+    node::attach(&mut c.session, Rc::new(Deserted(c.nodes.clone())));
+    assert_eq!(c.send("create table untold (a int)"), "ERROR: nobody waits\n");
 }
 
 #[test]

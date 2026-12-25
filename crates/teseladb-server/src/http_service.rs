@@ -430,7 +430,7 @@ fn run_mcp(
     let mut call = Call {
         exec: &mut *exec,
         options,
-        now_ms: crate::clock::wall_ms(),
+        now_ms: crate::clock::uptime_ms(),
         random: &mut random,
         progress: Vec::new(),
         stream: match stream {

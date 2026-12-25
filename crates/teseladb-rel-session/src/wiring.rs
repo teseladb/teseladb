@@ -265,6 +265,17 @@ impl Core {
     /// start says others.
     #[must_use]
     pub fn session(&self, cluster: Rc<dyn Cluster>, port: Rc<dyn Port>) -> (Session, Rc<Txns>) {
+        self.session_among(cluster, self.place.peers.clone(), port)
+    }
+
+    /// The same with its own way to the nodes, which looks at the session while it waits for them.
+    #[must_use]
+    pub fn session_among(
+        &self,
+        cluster: Rc<dyn Cluster>,
+        peers: Rc<dyn Peers>,
+        port: Rc<dyn Port>,
+    ) -> (Session, Rc<Txns>) {
         let ends: [(_, PreparedEnd); 2] =
             [(PREPARED_CHANGE, leases::end_prepared), (stat::PREPARED, stat::end_prepared)];
         let txns = Rc::new(Txns::new(cluster.clone()).ending(&ends));
@@ -283,7 +294,7 @@ impl Core {
         let s = &mut session;
         channel.attach(s);
         s.slot::<Beats>().0 = Some(txns.clone());
-        node::attach(s, self.place.peers.clone());
+        node::attach(s, peers.clone());
         leases::attach(s, self.leases.clone());
         let host = self.leases.host.clone();
         databases::attach(
@@ -291,8 +302,7 @@ impl Core {
             databases::Place { cluster: cluster.clone(), source: txns.clone(), host },
         );
         logical::node::attach(s, cluster.clone(), self.place.root.clone());
-        let (of, peers, root) =
-            (cluster.clone(), self.place.peers.clone(), self.place.root.clone());
+        let (of, root) = (cluster.clone(), self.place.root.clone());
         let source: Rc<dyn KvSource> = txns.clone();
         let queue = move |database, backend| -> Rc<dyn notify::Bus> {
             let who = (database, backend);

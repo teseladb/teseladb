@@ -241,7 +241,8 @@ impl<S: ModelSite> StatementModels<S> {
 
     fn view(&mut self) -> SqlResult<&EmbedModelsView> {
         if self.view.is_none() {
-            self.view = Some(self.site.view().map_err(failed)?);
+            let view = self.site.view().map_err(|e| self.failed(e))?;
+            self.view = Some(view);
         }
         self.view.as_ref().ok_or_else(|| SqlError::internal("the catalog of models is not there"))
     }

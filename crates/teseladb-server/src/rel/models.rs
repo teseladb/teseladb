@@ -101,7 +101,8 @@ impl NodeModels {
         let watch = &self.watch;
         let models = self.current.get_or_insert_with(|| {
             let client = NodeClient::new(handle.clone(), u64::from_le_bytes(random()));
-            StatementModels::new(client.ending_at(until), superuser).watched(watch.clone())
+            let client = client.ending_at(until).watched(watch.clone());
+            StatementModels::new(client, superuser).watched(watch.clone())
         });
         let went = run(models);
         let audited = models.site().take_audited();

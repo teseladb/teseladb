@@ -542,16 +542,18 @@ fn in_use(e: &ModelEntry) -> CommandError {
     )
 }
 
-/// Deletes the loads whose last portion is older than `abandon_ms` at `now_ms`, with their portions; how many went.
+/// Deletes the loads whose last portion is older than `abandon_ms` at `now_ms`, with their portions; how many went. Without a
+/// time none goes: the one of a clock that jumped ahead would take away a load that goes on.
 ///
 /// # Errors
 ///
 /// The store of the node does not answer.
 pub fn sweep<N: ModelNode + ?Sized>(
     node: &mut N,
-    now_ms: u64,
+    now_ms: Option<u64>,
     abandon_ms: u64,
 ) -> Result<usize, CommandError> {
+    let Some(now_ms) = now_ms else { return Ok(0) };
     let limit = now_ms.saturating_sub(abandon_ms);
     let old: Vec<Load> = node.loads()?.into_iter().filter(|l| l.last_ms < limit).collect();
     for l in &old {

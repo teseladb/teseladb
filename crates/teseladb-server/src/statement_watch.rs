@@ -1,4 +1,5 @@
-//! How a statement waits for a model that answers on another thread, on another node or at a provider: in stretches,
+//! How a statement waits for a model that answers on another thread, on another node or at a provider, and for what
+//! Group 0 has of it: in stretches,
 //! with a look at its session before each one. The look says that the transaction goes on, since whoever waits for one
 //! that says nothing undoes it, and fails when the statement was cancelled, ran out of time or lost its transaction.
 
@@ -40,6 +41,13 @@ impl Watch {
                 false
             }
         }
+    }
+
+    /// Whether a wait ended with an error that nobody took yet: what the statement did next has to end too, since the
+    /// look of a cancelled statement fails only once.
+    #[must_use]
+    pub fn has_ended(&self) -> bool {
+        self.ended.borrow().is_some()
     }
 
     /// The error that ended a wait, once.

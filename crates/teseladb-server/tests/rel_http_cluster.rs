@@ -180,7 +180,7 @@ mod cluster {
         }
         set("database_connection_limit = -1");
         for (on, id) in nodes.iter().zip(&held) {
-            assert_eq!(on.cursor(ROOT, "DELETE", id).0, 200);
+            assert_eq!(on.cursor(ANA, "DELETE", id).0, 200);
         }
         set("database_size_limit = 1");
         // What a core knows of a database is good for half a minute.

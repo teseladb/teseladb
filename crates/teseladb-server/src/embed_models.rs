@@ -517,7 +517,8 @@ impl Keeper {
         if Instant::now() >= self.next_sweep {
             let abandon = u64::try_from(self.keep.abandon.as_millis()).unwrap_or(u64::MAX);
             // One that failed is swept by the next pass, or by another node.
-            let _ = sweep(&mut self.client, crate::clock::wall_ms(), abandon);
+            let now = self.client.handle().good_wall_ms();
+            let _ = sweep(&mut self.client, now, abandon);
             self.next_sweep = Instant::now() + SWEEP_EVERY;
         }
     }

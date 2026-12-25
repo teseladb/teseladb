@@ -77,6 +77,11 @@ pub trait Site {
     fn check_directory(&self, rule: &Rule, user: &str, password: &str) -> SqlResult<bool>;
     /// Whether the issuer of a rule takes a token.
     fn check_token(&self, rule: &Rule, user: &str, token: &str) -> SqlResult<bool>;
+    /// Whether the node was started without security: where a rule lets anybody in, whoever says which role it is comes in
+    /// as that one, whatever else it gives.
+    fn asks_nobody(&self) -> bool {
+        false
+    }
 }
 
 /// Where a connection comes from and what it brings.

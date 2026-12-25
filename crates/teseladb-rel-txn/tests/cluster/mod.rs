@@ -5,6 +5,7 @@
 pub mod conn;
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -81,6 +82,8 @@ struct Node {
     sessions: Vec<SessionView>,
     /// What another session does meanwhile, and when.
     later: Vec<(u64, Box<dyn FnOnce()>)>,
+    /// What happens in each turn while a node does not answer.
+    late: VecDeque<Box<dyn FnOnce()>>,
     /// What nobody waits for, while it is kept from getting there.
     kept: Option<Vec<Ask>>,
     /// How many requests the ranges have been sent.
@@ -241,6 +244,7 @@ impl TestCluster {
             locks: NodeLocks::default(),
             sessions: vec![],
             later: vec![],
+            late: VecDeque::new(),
             kept: None,
             asked: 0,
             reads: vec![],
@@ -407,6 +411,15 @@ impl TestCluster {
     /// Lets time go by.
     pub fn pass(&self, ms: u64) {
         (0..ms).for_each(|_| self.0.borrow_mut().turn());
+    }
+
+    /// A node does not answer the next question about a lock until some turns go by, with what happens in each one.
+    pub fn answers_late(&self, turns: Vec<Box<dyn FnOnce()>>) {
+        self.0.borrow_mut().late = turns.into();
+    }
+
+    fn next_turn(&self) -> Option<Box<dyn FnOnce()>> {
+        self.0.borrow_mut().late.pop_front()
     }
 
     /// A long time goes by at once, in which nobody does anything.
@@ -844,6 +857,19 @@ impl Cluster for TestCluster {
         let mut n = self.0.borrow_mut();
         let now_ms = n.wall();
         Ok(n.locks.apply(ask, now_ms))
+    }
+
+    fn lock_alive(
+        &self,
+        ask: NodeAsk,
+        everywhere: bool,
+        goes_on: &mut dyn FnMut() -> SqlResult<()>,
+    ) -> SqlResult<Vec<Blocked>> {
+        while let Some(turn) = self.next_turn() {
+            turn();
+            goes_on()?;
+        }
+        self.lock(ask, everywhere)
     }
 
     fn unlock(&self, ask: NodeAsk, _: bool) {

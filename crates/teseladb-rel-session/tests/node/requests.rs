@@ -110,6 +110,18 @@ fn a_new_row_is_written_without_reading_any() {
     assert_eq!(asked(&mut c, "new", &row), ["begin", "write", "commit", "release"]);
 }
 
+/// Each number of a sequence is written before it is given, as it has no block of its own unless it says so.
+#[test]
+fn a_new_row_whose_key_is_of_a_sequence_asks_for_its_number_too() {
+    let mut c = with_accounts();
+    c.send(
+        "create table history (id bigint generated always as identity primary key, account bigint)",
+    );
+    prepare(&mut c, "log", "insert into history (account) values ($1)");
+    let expected = ["number", "begin", "write", "commit", "release"];
+    assert_eq!(asked(&mut c, "log", &|n| vec![n.to_string()]), expected);
+}
+
 /// The row that was there comes with the refusal of the new one. It is locked before its conditions are looked at, so it is
 /// read again with the lock.
 #[test]

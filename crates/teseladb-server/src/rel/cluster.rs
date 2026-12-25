@@ -1,5 +1,6 @@
 //! The cluster as a session of the relational layer sees it (033 FR-016), over the ranges and the other nodes.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -11,7 +12,7 @@ use teseladb_range::push::TxnView;
 use teseladb_range::pushdown::{self, Program, Room};
 use teseladb_range::read::ReadConcern;
 use teseladb_range::rows::RowOp;
-use teseladb_rel_core::{SqlError, SqlResult};
+use teseladb_rel_core::{Severity, SqlError, SqlResult, states};
 use teseladb_rel_session::node::{Answer, Ask as NodeQuestion, Peers, leases};
 use teseladb_rel_store::index::derived::Derived;
 use teseladb_rel_txn::deadlock::{SessionView, Wait};
@@ -65,7 +66,7 @@ impl NodeCluster {
         NodeCluster {
             side: side.clone(),
             conn: Some(conn.clone()),
-            peers: NodePeers { side: side.clone(), conn: Some(conn.clone()) },
+            peers: NodePeers::of(conn),
             number,
             backend: conn.backend(),
         }
@@ -76,7 +77,7 @@ impl NodeCluster {
         NodeCluster {
             side: side.clone(),
             conn: None,
-            peers: NodePeers { side: side.clone(), conn: None },
+            peers: NodePeers::of_core(side),
             number: (side.node.handle.node.0 << 48) | (1 << 47) | u64::from(side.shard),
             backend: 0,
         }
@@ -178,10 +179,20 @@ impl NodeCluster {
     }
 
     /// Asks every node, or this one, to do something with its locks, and gives who is in the way.
-    fn with_locks(&self, ask: NodeAsk, everywhere: bool) -> SqlResult<Vec<Blocked>> {
+    fn with_locks(
+        &self,
+        ask: NodeAsk,
+        everywhere: bool,
+        goes_on: &mut dyn FnMut() -> SqlResult<()>,
+    ) -> SqlResult<Vec<Blocked>> {
+        let goes_on = RefCell::new(goes_on);
+        let check = || {
+            self.check()?;
+            (goes_on.borrow_mut())()
+        };
         // Those of the others come first: a node that starts gives none without them.
         while !self.side.node.knows_locks() {
-            self.check()?;
+            check()?;
             wait::sleep(PAUSE);
         }
         if !everywhere {
@@ -190,7 +201,7 @@ impl NodeCluster {
             return Ok(blocked);
         }
         let mut blocked = Vec::new();
-        for answer in self.peers.ask(&NodeQuestion::Lock(ask))? {
+        for answer in self.peers.ask_while(&NodeQuestion::Lock(ask), &check)? {
             if let Answer::Blocked(more) = answer {
                 blocked.extend(more);
             }
@@ -230,6 +241,12 @@ impl Cluster for NodeCluster {
                 _ => {}
             }
             self.check()?;
+            // A task of the node has no session to end, and one that undoes what it did is not stopped again: neither
+            // keeps a node whose clock is out from stopping.
+            if self.side.node.is_stopping() {
+                let message = "terminating connection due to administrator command";
+                return Err(SqlError::message(Severity::Fatal, states::ADMIN_SHUTDOWN, message));
+            }
             wait::sleep(Duration::from_millis(1));
         }
     }
@@ -574,7 +591,16 @@ impl Cluster for NodeCluster {
     }
 
     fn lock(&self, ask: NodeAsk, everywhere: bool) -> SqlResult<Vec<Blocked>> {
-        self.with_locks(ask, everywhere)
+        self.with_locks(ask, everywhere, &mut || Ok(()))
+    }
+
+    fn lock_alive(
+        &self,
+        ask: NodeAsk,
+        everywhere: bool,
+        goes_on: &mut dyn FnMut() -> SqlResult<()>,
+    ) -> SqlResult<Vec<Blocked>> {
+        self.with_locks(ask, everywhere, goes_on)
     }
 
     fn unlock(&self, ask: NodeAsk, everywhere: bool) {

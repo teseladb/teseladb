@@ -19,6 +19,22 @@ fn apply(here: &mut Client) -> Vec<String> {
 const ENDED: &str = "data stream from publisher has ended";
 
 #[test]
+fn who_leaves_the_workers_to_another_looks_again_in_a_while_or_when_it_is_told() {
+    let (_there, mut here) = following("");
+    let mut launcher = Launcher::default();
+    assert!(launcher.is_due(&mut here.session).unwrap());
+    launcher.yields(&mut here.session).unwrap();
+    assert!(!launcher.is_due(&mut here.session).unwrap());
+    here.send("alter subscription s disable");
+    here.send("alter subscription s enable");
+    assert!(launcher.is_due(&mut here.session).unwrap());
+    launcher.yields(&mut here.session).unwrap();
+    assert!(!launcher.is_due(&mut here.session).unwrap());
+    here.port.rest(5_000_000);
+    assert!(launcher.is_due(&mut here.session).unwrap());
+}
+
+#[test]
 fn a_transaction_is_skipped_by_the_place_where_it_ended() {
     let (mut there, mut here) = following(", disable_on_error");
     here.send("insert into t values (1, 'here')");

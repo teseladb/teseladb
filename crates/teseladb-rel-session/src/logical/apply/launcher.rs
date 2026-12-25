@@ -11,6 +11,8 @@ use crate::node::{activity, peers};
 const MILLI: i64 = 1_000;
 /// How long it waits when nothing wakes it.
 const NAP: i64 = 180_000_000;
+/// How long a node that does not start them waits to see whether it has to, when nothing wakes it.
+const TURN: i64 = 5_000_000;
 
 /// How long to wait before a worker that ended starts again, in microseconds.
 pub(super) fn pause(s: &Session) -> i64 {
@@ -67,6 +69,17 @@ impl Launcher {
     /// The session has no nodes.
     pub fn is_due(&self, s: &mut Session) -> SqlResult<bool> {
         Ok(s.env().now() >= self.next || peers(s)?.woken(self.seen).0 != self.seen)
+    }
+
+    /// Leaves the workers to another node, and forgets what this one knew of them.
+    ///
+    /// # Errors
+    ///
+    /// The session has no nodes.
+    pub fn yields(&mut self, s: &mut Session) -> SqlResult<()> {
+        let (seen, _) = peers(s)?.woken(self.seen);
+        *self = Launcher { starts: HashMap::default(), seen, next: s.env().now() + TURN };
+        Ok(())
     }
 
     /// Starts the workers of the subscriptions that have none: a turn of `ApplyLauncherMain`.

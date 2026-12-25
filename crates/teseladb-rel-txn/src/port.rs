@@ -280,6 +280,14 @@ pub trait Cluster {
     fn session(&self) -> u64;
     /// Asks this node, or every one, for a lock and gives those in its way in any of them.
     fn lock(&self, ask: NodeAsk, everywhere: bool) -> SqlResult<Vec<Blocked>>;
+    /// The same for who has something to do while a node does not answer: a cluster that waits for one calls `goes_on` again
+    /// and again, and an error of it ends the wait. One whose nodes always answer has no wait to call it in.
+    fn lock_alive(
+        &self,
+        ask: NodeAsk,
+        everywhere: bool,
+        goes_on: &mut dyn FnMut() -> SqlResult<()>,
+    ) -> SqlResult<Vec<Blocked>>;
     /// Releases locks in this node, or in every one. Nobody waits for it, and it is never lost.
     fn unlock(&self, ask: NodeAsk, everywhere: bool);
     /// Every lock that the nodes have: what, who and how.

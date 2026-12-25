@@ -3,6 +3,7 @@
 
 use teseladb_rel_core::array::Array;
 use teseladb_rel_core::ids::{pg_db_role_setting, pg_type};
+use teseladb_rel_core::relation::ElementLayout;
 use teseladb_rel_core::{Datum, Oid, Session, Severity, SqlError, SqlResult, states};
 use teseladb_rel_nodes::hooks::Settings;
 use teseladb_rel_nodes::{VariableSetKind, VariableSetStmt};
@@ -75,20 +76,24 @@ fn check_item(s: &mut Session, name: &str, value: Option<&str>, skips: bool) -> 
     Ok(true)
 }
 
-fn items(s: &mut Session, array: Option<&Datum>) -> SqlResult<Vec<String>> {
+/// How the array holds its texts: a session that is in no database yet reads it too, and has no types.
+fn layout() -> SqlResult<ElementLayout> {
+    ElementLayout::builtin(pg_type::TEXTOID)
+        .ok_or_else(|| SqlError::internal("a text has no layout"))
+}
+
+fn items(array: Option<&Datum>) -> SqlResult<Vec<String>> {
     let Some(array) = array else { return Ok(Vec::new()) };
-    let layout = s.type_info(pg_type::TEXTOID)?.layout;
-    let values = Array::from_datum(array, layout)?.values;
+    let values = Array::from_datum(array, layout()?)?.values;
     values.iter().flatten().map(|v| Ok(v.as_str()?.to_owned())).collect()
 }
 
-fn array(s: &mut Session, items: Vec<String>) -> SqlResult<Option<Datum>> {
+fn array(items: Vec<String>) -> SqlResult<Option<Datum>> {
     if items.is_empty() {
         return Ok(None);
     }
-    let layout = s.type_info(pg_type::TEXTOID)?.layout;
     let values = items.into_iter().map(|i| Some(Datum::text(i))).collect();
-    Array::vector(pg_type::TEXTOID, values).to_datum(layout).map(Some)
+    Array::vector(pg_type::TEXTOID, values).to_datum(layout()?).map(Some)
 }
 
 /// The name of the table for a name a client gave.
@@ -103,21 +108,21 @@ fn is_of(item: &str, name: &str) -> bool {
 fn add(s: &mut Session, old: Option<&Datum>, name: &str, value: &str) -> SqlResult<Datum> {
     check_item(s, name, Some(value), false)?;
     let name = known_name(s, name);
-    let mut items = items(s, old)?;
+    let mut items = items(old)?;
     let new = format!("{name}={value}");
     match items.iter_mut().find(|i| is_of(i, &name)) {
         Some(item) => *item = new,
         None => items.push(new),
     }
-    array(s, items)?.ok_or_else(|| SqlError::internal("a setting was lost"))
+    array(items)?.ok_or_else(|| SqlError::internal("a setting was lost"))
 }
 
 fn remove(s: &mut Session, old: Option<&Datum>, name: &str) -> SqlResult<Option<Datum>> {
     check_item(s, name, None, false)?;
     let name = known_name(s, name);
-    let mut items = items(s, old)?;
+    let mut items = items(old)?;
     items.retain(|i| !is_of(i, &name));
-    array(s, items)
+    array(items)
 }
 
 fn reset(s: &mut Session, old: Option<&Datum>) -> SqlResult<Option<Datum>> {
@@ -125,19 +130,19 @@ fn reset(s: &mut Session, old: Option<&Datum>) -> SqlResult<Option<Datum>> {
         return Ok(None);
     }
     let mut left = Vec::new();
-    for item in items(s, old)? {
+    for item in items(old)? {
         let name = item.split('=').next().unwrap_or_default();
         if !check_item(s, name, None, true)? {
             left.push(item);
         }
     }
-    array(s, left)
+    array(left)
 }
 
 /// The names and the values of an array.
 fn pairs(s: &mut Session, array: &Datum) -> SqlResult<Vec<(String, String)>> {
     let mut pairs = Vec::new();
-    for item in items(s, Some(array))? {
+    for item in items(Some(array))? {
         match item.split_once('=') {
             Some((name, value)) => pairs.push((name.replace('-', "_"), value.to_owned())),
             None => {

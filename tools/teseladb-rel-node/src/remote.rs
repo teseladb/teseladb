@@ -279,6 +279,15 @@ impl Cluster for Remote {
     fn lock(&self, ask: NodeAsk, everywhere: bool) -> SqlResult<Vec<Blocked>> {
         self.job(move |c| c.lock(ask, everywhere))
     }
+    fn lock_alive(
+        &self,
+        ask: NodeAsk,
+        everywhere: bool,
+        _: &mut dyn FnMut() -> SqlResult<()>,
+    ) -> SqlResult<Vec<Blocked>> {
+        // The only node is this one, which always answers.
+        self.lock(ask, everywhere)
+    }
     fn unlock(&self, ask: NodeAsk, everywhere: bool) {
         self.job(move |c| c.unlock(ask, everywhere));
         self.line.ended.fetch_add(1, Ordering::AcqRel);

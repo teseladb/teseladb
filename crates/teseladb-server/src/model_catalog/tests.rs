@@ -390,7 +390,8 @@ fn a_load_without_portions_for_an_hour_is_swept() {
     let mut m = node(&f);
     m.now = 1_000;
     load(&mut m, &portion("acme/slow", &f, sha(&f), 0, 30)).unwrap();
-    assert_eq!(sweep(&mut m, 1_000 + ABANDON_MS, ABANDON_MS).unwrap(), 0);
-    assert_eq!(sweep(&mut m, 1_001 + ABANDON_MS, ABANDON_MS).unwrap(), 1);
+    assert_eq!(sweep(&mut m, Some(1_000 + ABANDON_MS), ABANDON_MS).unwrap(), 0);
+    assert_eq!(sweep(&mut m, None, ABANDON_MS).unwrap(), 0, "the clock may not give the time");
+    assert_eq!(sweep(&mut m, Some(1_001 + ABANDON_MS), ABANDON_MS).unwrap(), 1);
     assert_eq!(stored(&m), (0, 0));
 }

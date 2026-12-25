@@ -199,7 +199,8 @@ variants!(
     // appends to one list in `rel-txn` leave only the last one: seed 1, and 242 of the first 300 (24-12-2026).
     ("row_check_skipped", "snapshot-isolation", Default, 1000),
     // A session of SQL takes its marks from the wall clock of its node whatever the cores say of it (005 FR-006): one that
-    // went back reads below commits that were answered before.
+    // went back reads below commits that were answered before. `rel-txn` finds the clock that it trusted: seed 1, and 153 of the
+    // first 300 (25-12-2026).
     ("session_trusts_its_clock", "session-clock", Heavy, 1000),
     // A split completed on an end that matches its cut (007 A007-3-1): with a merge that undid an
     // earlier cut at the same key, a replica behind that merge ends there too, Group 0 records a

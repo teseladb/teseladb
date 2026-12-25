@@ -99,6 +99,11 @@ impl Access {
         !self.insecure && self.password.is_none() && node != FIRST_NODE
     }
 
+    /// Whether the node was started without security.
+    pub(super) fn asks_nobody(&self) -> bool {
+        self.insecure
+    }
+
     /// Puts the password in the row of the first role of a new cluster. Only without security may it have none.
     ///
     /// # Errors

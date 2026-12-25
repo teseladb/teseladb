@@ -58,6 +58,13 @@ impl NodeHandle {
         self.clock.0.mark(now, wall)
     }
 
+    /// The wall clock, for what is compared with the time that another node wrote; `None` while it may not give marks.
+    #[must_use]
+    pub fn good_wall_ms(&self) -> Option<u64> {
+        let (now, wall) = self.read_clocks();
+        self.clock.0.is_good(now, wall).then_some(wall)
+    }
+
     /// The time to measure with: the wall clock, without its jumps.
     #[must_use]
     pub fn time_ms(&self) -> u64 {

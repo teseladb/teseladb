@@ -36,6 +36,7 @@ use super::crew::Boxes;
 use super::listener::shut;
 use super::models::NodeModels;
 use super::outside;
+use super::peers::NodePeers;
 use super::side::{RUNNING, Side};
 use super::site::{NodeFacts, NodeSite, memory_use};
 use super::{dial, now, random};
@@ -438,7 +439,8 @@ impl Conn {
 
     /// Makes its session.
     pub(super) fn open(self: &Rc<Self>, core: &Core, cluster: Rc<NodeCluster>) -> SqlResult<()> {
-        let (mut session, txns) = core.session(cluster, self.clone());
+        let peers = Rc::new(NodePeers::of(self));
+        let (mut session, txns) = core.session_among(cluster, peers, self.clone());
         server::attach(&mut session, Rc::new(NodeFacts(self.side.clone())));
         let network = Rc::new(dial::Network::new(self.side.clone(), self.news.clone()));
         *session.slot::<Network>() = Network(Some(Rc::new(remote::Client(network))));

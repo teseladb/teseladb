@@ -452,8 +452,10 @@ impl Host for ClusterLeases {
         Ok(matches!(written, KvWrite::Done(_)))
     }
 
-    fn notify(&self, _: &mut Session, database: Oid, version: u64) -> SqlResult<()> {
-        self.peers.ask(&Ask::Changing(database, version)).map(|_| ())
+    fn notify(&self, s: &mut Session, database: Oid, version: u64) -> SqlResult<()> {
+        // A node that is gone is waited for: meanwhile the transaction says that it goes on, and the statement can stop.
+        let peers = super::peers(s).unwrap_or_else(|_| self.peers.clone());
+        peers.ask(&Ask::Changing(database, version)).map(|_| ())
     }
 
     fn notices(&self, database: Oid) -> Notices {

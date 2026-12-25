@@ -8,9 +8,9 @@
 //! the error for [`ClockKeeper::error`].
 
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use teseladb_hlc::{LOG_RENEW_MS, wait_on_start};
 use teseladb_io::device_log::LogBound;
@@ -26,6 +26,13 @@ const PERIOD: Duration = Duration::from_millis(50);
 
 pub(crate) fn wall_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The time to count what only this process remembers, as the sessions of `/mcp` and the failed sign-ins: it does not jump.
+pub(crate) fn uptime_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let up = START.get_or_init(Instant::now).elapsed();
+    u64::try_from(up.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The bound through the node's shared log (005 FR-003, D-172): a bound in a durable record of the
@@ -61,7 +68,7 @@ pub fn wait_past(clock: &NodeClock, bound: u64) {
 fn renew(clock: &NodeClock, disk: &mut dyn Disk, file: &mut BoundFile) -> Result<(), StorageError> {
     if let Some(bound) = clock.0.renewal() {
         // Timed (012 FR-015): a core whose marks passed the bound sends nothing until it ends.
-        let began = std::time::Instant::now();
+        let began = Instant::now();
         file.write(disk, bound)?;
         let took = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
         teseladb_stages::record(teseladb_stages::Stage::HlcBoundWrite, took);
@@ -105,6 +112,11 @@ impl std::fmt::Debug for ClockKeeper {
 }
 
 impl ClockKeeper {
+    /// The clock it keeps.
+    pub fn clock(&self) -> &NodeClock {
+        &self.clock
+    }
+
     /// What the keeper shares with the node's shared log, for
     /// [`teseladb_io::device_log::DeviceLog`] (D-172).
     pub fn log_bound(&self) -> Arc<LogBound> {

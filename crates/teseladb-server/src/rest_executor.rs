@@ -25,7 +25,7 @@ use teseladb_sqlwire::rel::auth::CertNames;
 use teseladb_types::{DecodeError, Decoder, Encoder, NodeId};
 
 use crate::audit_log::Pending;
-use crate::clock::wall_ms;
+use crate::clock::{uptime_ms, wall_ms};
 use crate::http_listener::Caller;
 use crate::late_answers;
 use crate::logic::NodeMsg;
@@ -170,14 +170,14 @@ impl Door<'_> {
         }
         let address = address_of(&caller.peer);
         let table = || self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
-        if presented && table().refuses(Some(&address), None, wall_ms()) {
+        if presented && table().refuses(Some(&address), None, uptime_ms()) {
             return Err(unauthenticated(true));
         }
         let proved = exec.prove(request);
         if let Err(r) = &proved
             && counts_as_failed(r.status, presented)
         {
-            table().failed(Some(&address), None, wall_ms());
+            table().failed(Some(&address), None, uptime_ms());
         }
         proved.map(|()| exec)
     }
@@ -194,7 +194,7 @@ impl Door<'_> {
         if answer.status == 401 {
             let address = address_of(&exec.caller.peer);
             let mut table = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
-            table.failed(Some(&address), None, wall_ms());
+            table.failed(Some(&address), None, uptime_ms());
         }
         answer
     }

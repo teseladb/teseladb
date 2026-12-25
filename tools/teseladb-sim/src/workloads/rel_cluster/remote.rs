@@ -368,6 +368,15 @@ impl<P, R> Cluster for Remote<P, R> {
     fn lock(&self, ask: NodeAsk, everywhere: bool) -> SqlResult<Vec<Blocked>> {
         ask!(self, Question::Lock(ask, everywhere), Blocked)
     }
+    fn lock_alive(
+        &self,
+        ask: NodeAsk,
+        everywhere: bool,
+        _: &mut dyn FnMut() -> SqlResult<()>,
+    ) -> SqlResult<Vec<Blocked>> {
+        // The simulator answers for all the nodes in the same instant.
+        self.lock(ask, everywhere)
+    }
     fn unlock(&self, ask: NodeAsk, everywhere: bool) {
         let _ = self.tell(Question::Unlock(ask, everywhere));
     }
