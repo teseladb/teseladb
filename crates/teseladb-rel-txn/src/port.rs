@@ -7,11 +7,14 @@ use teseladb_hlc::Hlc;
 use teseladb_range::changed::{ChangedPage, Since};
 use teseladb_range::changes::Versioned;
 use teseladb_range::host::{RangeError, Reply, TxnOp};
+use teseladb_range::intents::TxnId;
 use teseladb_range::push::{Piece, TxnView};
 use teseladb_range::pushdown::{self, Program, Room};
+use teseladb_range::rows::{Left, Undone};
 use teseladb_rel_core::error::{SqlError, SqlResult};
 use teseladb_rel_store::index::derived::Derived;
 
+use crate::client::Pulse;
 use crate::deadlock::{SessionView, Wait};
 use crate::locks::Object;
 use crate::locks::node::{Blocked, NodeAsk, Owner};
@@ -27,6 +30,66 @@ pub struct Ask {
     pub at: Vec<u8>,
     /// The request.
     pub op: TxnOp,
+}
+
+/// What a transaction left in one range, for the part of that range in a commit of several (033 FR-022).
+#[derive(Clone, Debug)]
+pub struct JointAsk {
+    /// A key of the range.
+    pub at: Vec<u8>,
+    /// The transaction.
+    pub txn: TxnId,
+    /// All that it left there.
+    pub left: Vec<Left>,
+    /// The orders it undid.
+    pub undone: Undone,
+    /// No mark below this one.
+    pub floor: Hlc,
+}
+
+impl JointAsk {
+    /// Whether the transaction wrote something in the range: where it only locked rows, the commit writes nothing.
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        self.left.iter().any(|left| left.order.is_some())
+    }
+}
+
+/// How a commit of several ranges ended.
+#[derive(Debug)]
+pub enum Together {
+    /// Every range has its entry, at this mark.
+    Committed(Hlc),
+    /// A range refused before all of them were ready: none has anything of it.
+    Refused,
+    /// Some range did not say how it ended: it may have been made.
+    Unknown(RangeError),
+}
+
+/// The way a transaction committed (033 FR-022).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitWay {
+    /// With one entry, in the only range where it left something.
+    OneRange,
+    /// With an entry in each of its ranges, all at one mark.
+    Joint,
+    /// By its record.
+    Record,
+}
+
+impl CommitWay {
+    /// Every one of them.
+    pub const ALL: [CommitWay; 3] = [CommitWay::OneRange, CommitWay::Joint, CommitWay::Record];
+
+    /// Its name in the metrics.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            CommitWay::OneRange => "one_range",
+            CommitWay::Joint => "joint",
+            CommitWay::Record => "record",
+        }
+    }
 }
 
 /// A read of keys at a mark.
@@ -138,6 +201,9 @@ pub trait Cluster {
     fn mark(&self) -> SqlResult<Hlc> {
         Ok(self.now())
     }
+    /// A transaction of the session begins. Its client is lent while it waits, so it is the cluster that says from time to
+    /// time that it goes on (`Pulses`), as long as someone keeps its pulse: one that says nothing for too long is undone.
+    fn keep_alive(&self, pulse: &Rc<Pulse>);
     /// How far above a mark of now a write may be from before it, in milliseconds: 0 while every mark of the cluster comes
     /// from one clock (008 FR-008).
     fn uncertain_ms(&self) -> u64;
@@ -159,9 +225,25 @@ pub trait Cluster {
     ///
     /// The statement was cancelled while it waited. What was sent may take effect.
     fn send(&self, asks: Vec<Ask>) -> SqlResult<Vec<Result<Reply, RangeError>>>;
-    /// Sends a request that is answered once its leader has it in its log, before others do (`w: 1` without `j`): what it did
-    /// may be lost with the leader (`synchronous_commit = off`).
-    fn send_soon(&self, ask: Ask) -> SqlResult<Result<Reply, RangeError>>;
+    /// Sends requests as [`Cluster::send`] does, each answered once its leader has it in its log, before others do (`w: 1`
+    /// without `j`): what it did may be lost with the leader.
+    ///
+    /// # Errors
+    ///
+    /// As those of [`Cluster::send`].
+    fn send_soon(&self, asks: Vec<Ask>) -> SqlResult<Vec<Result<Reply, RangeError>>>;
+    /// Commits a transaction that left something in several ranges with an entry in each one, all at one mark, when this
+    /// node is the only replica of those ranges (033 FR-022). Without `soon` it answers once every entry is applied; with
+    /// it, once each is in the log of its leader. A cluster that cannot do it says that it was refused.
+    ///
+    /// # Errors
+    ///
+    /// The statement was cancelled while it waited. The commit may have been made.
+    fn commit_together(&self, _parts: Vec<JointAsk>, _soon: bool) -> SqlResult<Together> {
+        Ok(Together::Refused)
+    }
+    /// A transaction of the session committed in this way, for whoever counts them.
+    fn count_commit(&self, _way: CommitWay) {}
     /// Sends a request that is answered by a majority, without anyone waiting, and then what its answer asks for. It may be
     /// lost.
     fn post_after(&self, ask: Ask, then: Then);
@@ -214,6 +296,11 @@ pub trait Cluster {
     /// Removes what an interval that nobody reads any more has, outside any transaction and with a version of its own for
     /// each key: a read at a mark of before still finds it while the ranges keep their history.
     fn clear(&self, span: (&[u8], &[u8])) -> SqlResult<()>;
+    /// Asks for the ranges that are cut inside an interval that [`Cluster::clear`] left without anything to be joined,
+    /// and gives how many of those cuts are still there (007 FR-009). One that is not cut into ranges has none.
+    fn join_ranges(&self, _: (&[u8], &[u8])) -> SqlResult<usize> {
+        Ok(0)
+    }
     /// What an interval holds and where, for who knows this of the transactions: what it has written counts, and what
     /// others have not committed does not.
     fn held(&self, span: (&[u8], &[u8]), view: &TxnView) -> SqlResult<Held>;

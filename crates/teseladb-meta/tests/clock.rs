@@ -1,48 +1,78 @@
-//! The clock rule: offsets from the median of Group 0's voters, half the round
-//! trip discounted; a single skewed clock, even the leader's, only excludes itself.
+//! The clock rule as Group 0 applies it (005 FR-006): the offset of each node from the median of Group 0's voters, when
+//! what its leader heard shows it. A node 400 ms off is set aside and one 100 ms off is not, and a single skewed clock,
+//! even the leader's, only excludes itself.
 
-use teseladb_meta::clock::{ClockSample, MAX_CLOCK_OFFSET_MS, may_lead, offsets};
+use teseladb_meta::clock::{ClockBounds, MAX_CLOCK_OFFSET_MS, may_lead, reports};
 use teseladb_types::NodeId;
 
-fn sample(node: u64, sent_ms: i64, received_ms: i64, rtt_ms: i64) -> ClockSample {
-    ClockSample { node: NodeId(node), sent_ms, received_ms, rtt_ms }
+const N: [NodeId; 4] = [NodeId(1), NodeId(2), NodeId(3), NodeId(4)];
+
+/// The leader hears that `node` is `ahead` ms ahead of it, through frames that take `flight` ms each way.
+fn heard(node: NodeId, ahead: i64, flight: i64) -> (NodeId, ClockBounds) {
+    (node, ClockBounds { least: -ahead - flight, most: -ahead + flight })
+}
+
+/// Who may lead, for the leader N1 and the voters N1, N2 and N3.
+fn lead(heard: &[(NodeId, ClockBounds)]) -> Vec<(NodeId, bool)> {
+    reports(N[0], &N[..3], heard).into_iter().map(|(n, o)| (n, may_lead(o))).collect()
 }
 
 #[test]
-fn offsets_are_measured_from_the_voters_median() {
-    let voters = [NodeId(1), NodeId(2), NodeId(3)];
-    // Node 2 is 20 ms ahead once half its 40 ms round trip is counted; node 3 is 900 ms behind.
-    let s = [sample(2, 1_000, 1_000, 40), sample(3, 100, 1_000, 0)];
-    assert_eq!(s[0].skew_ms(), 20);
-    let o = offsets(NodeId(1), &voters, &s);
-    assert_eq!(o, vec![(NodeId(1), 0), (NodeId(2), 20), (NodeId(3), -900)]);
-    assert!(may_lead(0) && may_lead(20) && !may_lead(-900));
-    // The leader's own clock is the skewed one: the median is the other two's, and only the
-    // leader is out.
-    let s = [sample(2, 2_000, 1_000, 0), sample(3, 2_010, 1_000, 0)];
-    let o = offsets(NodeId(1), &voters, &s);
-    assert_eq!(o, vec![(NodeId(1), -1_000), (NodeId(2), 0), (NodeId(3), 10)]);
-    // A sampled node that is not a voter gets its offset but does not move the median; a voter
-    // without a sample does not count.
-    let s = [sample(2, 1_000, 1_000, 0), sample(9, 5_000, 1_000, 0)];
-    let o = offsets(NodeId(1), &voters, &s);
-    assert_eq!(o, vec![(NodeId(1), 0), (NodeId(2), 0), (NodeId(9), 4_000)]);
-    // With an even count the lower median.
-    let four = [NodeId(1), NodeId(2), NodeId(3), NodeId(4)];
-    let s = [sample(2, 10, 0, 0), sample(3, 20, 0, 0), sample(4, 30, 0, 0)];
-    assert_eq!(offsets(NodeId(1), &four, &s)[0], (NodeId(1), -10));
-    // Nothing known.
-    assert!(offsets(NodeId(1), &[], &[]).is_empty());
-    assert!(may_lead(MAX_CLOCK_OFFSET_MS) && !may_lead(MAX_CLOCK_OFFSET_MS + 1));
+fn a_node_400_ms_off_is_set_aside_and_one_100_ms_off_is_not() {
+    assert_eq!(MAX_CLOCK_OFFSET_MS, 125);
+    let clocks = [heard(N[1], 400, 0), heard(N[2], 100, 0), heard(N[3], -130, 0)];
+    assert_eq!(lead(&clocks), [(N[0], true), (N[1], false), (N[2], true), (N[3], false)]);
+    // The offsets are from the median, here that of N3.
+    let offsets = reports(N[0], &N[..3], &clocks);
+    assert_eq!(offsets, [(N[0], -100), (N[1], 300), (N[2], 0), (N[3], -230)]);
+    // What the frames take opens the bounds, twice between two nodes that only the leader hears: what is shown is the
+    // least that a node out is off, and the most that one within can be.
+    let clocks = [heard(N[1], 400, 5), heard(N[2], 0, 5)];
+    assert_eq!(reports(N[0], &N[..3], &clocks), [(N[0], -5), (N[1], 390), (N[2], -5)]);
+}
+
+#[test]
+fn the_leaders_own_clock_can_be_the_wrong_one() {
+    for off in [-1_000, 1_000] {
+        let clocks = [heard(N[1], off, 0), heard(N[2], off + 10, 0)];
+        assert_eq!(lead(&clocks), [(N[0], false), (N[1], true), (N[2], true)], "{off}");
+    }
+}
+
+#[test]
+fn a_node_that_is_no_voter_is_reported_and_does_not_move_the_median() {
+    let clocks = [heard(N[1], 0, 0), heard(N[3], 4_000, 0)];
+    assert_eq!(reports(N[0], &N[..3], &clocks), [(N[0], 0), (N[1], 0), (N[3], 4_000)]);
+    // With an even count nobody can tell which middle clock is right.
+    let clocks = [heard(N[1], 400, 0)];
+    assert_eq!(lead(&clocks), [(N[0], false), (N[1], false)]);
+    // Alone, a leader has nothing to say, voter or not.
+    assert_eq!(reports(N[0], &N[..3], &[]), []);
+    assert_eq!(reports(N[0], &[], &clocks), []);
+    // One that no longer votes is not its own median: it is as far from the voters as any other.
+    let clocks = [heard(N[1], 400, 0), heard(N[2], 400, 0)];
+    assert_eq!(reports(N[0], &N[1..3], &clocks), [(N[0], -400), (N[1], 0), (N[2], 0)]);
+}
+
+/// A machine with too much to do reads the frames of a node hundreds of milliseconds late: its clock is within the margin
+/// or not, nobody can tell, and it gets no report (one of 306 ms put a good node aside for two seconds, 26-12-2026).
+#[test]
+fn what_late_frames_do_not_show_is_not_reported() {
+    let unknown = |node, most| (node, ClockBounds { least: i64::MIN, most });
+    for late in [heard(N[1], 0, 306), unknown(N[1], 306), unknown(N[1], 3)] {
+        let got = reports(N[0], &N[..3], &[late, heard(N[2], 0, 1)]);
+        let told: Vec<NodeId> = got.iter().map(|(n, _)| *n).collect();
+        assert_eq!(told, [N[0], N[2]], "{late:?}");
+        assert!(got.iter().all(|(_, o)| o.abs() == 1), "{got:?}");
+    }
+    // It is ahead for sure, and how far nobody knows: no delay makes a clock look ahead of the one that reads its frames.
+    let ahead = unknown(N[1], -1_000);
+    let got = reports(N[0], &N[..3], &[ahead, heard(N[2], 0, 1)]);
+    assert_eq!(got, [(N[0], -1), (N[1], 999), (N[2], -1)]);
 }
 
 #[test]
 fn an_absurd_clock_only_skews_its_own_node() {
-    let n = NodeId;
-    let voters = [n(1), n(2), n(3)];
-    let samples = [sample(2, 1_000, 1_000, 0), sample(3, i64::MAX, 1_000, 40)];
-    let out = offsets(n(1), &voters, &samples);
-    // The median is still a sane clock: nodes 1 and 2 are on it, node 3 saturates.
-    assert_eq!(out, vec![(n(1), 0), (n(2), 0), (n(3), i64::MAX - 1_000)]);
-    assert_eq!(sample(3, i64::MIN, i64::MAX, 0).skew_ms(), i64::MIN);
+    let absurd = (N[1], ClockBounds { least: i64::MIN + 1, most: i64::MIN + 1 });
+    assert_eq!(lead(&[absurd, heard(N[2], 0, 0)]), [(N[0], true), (N[1], false), (N[2], true)]);
 }

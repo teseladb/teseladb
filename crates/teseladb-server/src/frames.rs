@@ -39,6 +39,9 @@ pub fn to_wire(f: PeerFrame) -> PeerMsg {
                 })
                 .collect(),
         },
+        PeerFrame::Ping { wall_ms, hlc, seen_ms, asks } => {
+            PeerMsg::Ping { wall_ms, hlc, seen_ms, asks }
+        }
         PeerFrame::SnapshotChunk(c) => PeerMsg::SnapshotChunk {
             group: c.group.0,
             index: c.index,
@@ -89,6 +92,9 @@ pub fn from_wire(m: PeerMsg) -> Option<PeerFrame> {
                 })
                 .collect(),
         },
+        PeerMsg::Ping { wall_ms, hlc, seen_ms, asks } => {
+            PeerFrame::Ping { wall_ms, hlc, seen_ms, asks }
+        }
         PeerMsg::SnapshotChunk { group, index, term, offset, total, data } => {
             PeerFrame::SnapshotChunk(Chunk {
                 group: GroupId(group),
@@ -140,6 +146,12 @@ mod tests {
                 wall_ms: 1_800_000_000_456,
                 hlc: teseladb_hlc::Hlc { physical: 1_800_000_000_457, logical: 2 },
                 resps: vec![GroupHeartbeatResp { group: g, term: 2, ok: true, lease_seq: 4 }],
+            },
+            PeerFrame::Ping {
+                wall_ms: 1_800_000_000_457,
+                hlc: teseladb_hlc::Hlc { physical: 1_800_000_000_458, logical: 1 },
+                seen_ms: Some(-3),
+                asks: true,
             },
             PeerFrame::SnapshotChunk(Chunk {
                 group: g,

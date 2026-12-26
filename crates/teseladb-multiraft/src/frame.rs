@@ -74,6 +74,19 @@ pub enum PeerFrame {
         /// The answers.
         resps: Vec<GroupHeartbeatResp>,
     },
+    /// What a core sends each node it shares a group with every 100 ms, whatever the groups do (005 FR-006, FR-016): that
+    /// it is alive, its clocks and what it sees of the receiver's.
+    Ping {
+        /// Sender's wall clock (Unix ms).
+        wall_ms: u64,
+        /// Sender's HLC (005 FR-003).
+        hlc: Hlc,
+        /// The least sample the sender has of the receiver's frames in the last second: its own wall clock when it read
+        /// one minus the receiver's in it. `None` if it read none.
+        seen_ms: Option<i64>,
+        /// The receiver has not told the sender the same of its frames for a while: the sender wants it in an answer.
+        asks: bool,
+    },
     /// A piece of a snapshot.
     SnapshotChunk(Chunk),
     /// End of a snapshot transfer.
@@ -146,6 +159,7 @@ pub fn route_stray(
         // The core takes every other frame whatever its groups.
         PeerFrame::Heartbeats { .. }
         | PeerFrame::HeartbeatResps { .. }
+        | PeerFrame::Ping { .. }
         | PeerFrame::Forward { .. }
         | PeerFrame::ForwardResp { .. } => Vec::new(),
     }

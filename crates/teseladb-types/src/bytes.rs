@@ -16,6 +16,8 @@ pub struct Bytes {
 /// The bytes a view shares.
 #[derive(Clone)]
 enum Buf {
+    /// No bytes: an empty buffer takes no memory.
+    Empty,
     /// On the heap.
     Heap(Arc<[u8]>),
     /// Kept by their owner, dropped with the last view.
@@ -26,6 +28,7 @@ impl Buf {
     #[inline]
     fn bytes(&self) -> &[u8] {
         match self {
+            Buf::Empty => &[],
             Buf::Heap(b) => b,
             Buf::Owner(o) => (**o).as_ref(),
         }
@@ -44,13 +47,16 @@ impl Buf {
 impl Bytes {
     /// Empty buffer.
     #[must_use]
-    pub fn new() -> Bytes {
-        Bytes::from_vec(Vec::new())
+    pub const fn new() -> Bytes {
+        Bytes { buf: Buf::Empty, start: 0, end: 0 }
     }
 
     /// Takes ownership of a `Vec` (a single copy when turning it into an `Arc<[u8]>`).
     #[must_use]
     pub fn from_vec(v: Vec<u8>) -> Bytes {
+        if v.is_empty() {
+            return Bytes::new();
+        }
         let end = v.len();
         Bytes { buf: Buf::Heap(Arc::from(v)), start: 0, end }
     }
@@ -67,7 +73,10 @@ impl Bytes {
     /// Copies a slice.
     #[must_use]
     pub fn copy_from_slice(s: &[u8]) -> Bytes {
-        Bytes::from_vec(s.to_vec())
+        if s.is_empty() {
+            return Bytes::new();
+        }
+        Bytes { buf: Buf::Heap(Arc::from(s)), start: 0, end: s.len() }
     }
 
     /// Length of the view.

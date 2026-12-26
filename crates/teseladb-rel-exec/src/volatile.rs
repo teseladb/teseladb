@@ -20,6 +20,45 @@ pub(crate) fn is_volatile_or_has_subplans(s: &mut Session, node: &Node) -> SqlRe
     search(s, node, true)
 }
 
+/// Whether the rows of a plan can change between two runs of a statement with the same parameters: it calls a volatile
+/// function, takes a sample, locks what it reads or reads what is elsewhere. `subplans` are those of the statement.
+pub(crate) fn plan_changes(s: &mut Session, subplans: &[Node], plan: &Node) -> SqlResult<bool> {
+    let mut search = Search { s, subplans: false, error: None };
+    let mut below = Below { search: &mut search, plans: subplans };
+    let found = below.node(plan).is_break();
+    search.error.map_or(Ok(found), Err)
+}
+
+/// Looks also at the plans of the subqueries.
+struct Below<'a, 'b> {
+    search: &'a mut Search<'b>,
+    plans: &'a [Node],
+}
+
+impl Visitor for Below<'_, '_> {
+    fn node(&mut self, node: &Node) -> Flow {
+        let known = !matches!(
+            node,
+            Node::LockRows(_) | Node::ModifyTable(_) | Node::SampleScan(_) | Node::ForeignScan(_)
+        );
+        match self.search.stops(node) {
+            Ok(false) if known => {}
+            Ok(_) => return ControlFlow::Break(()),
+            Err(error) => {
+                self.search.error = Some(error);
+                return ControlFlow::Break(());
+            }
+        }
+        if let Node::SubPlan(link) = node {
+            match self.plans.get((link.plan_id as usize).wrapping_sub(1)) {
+                Some(plan) => self.node(plan)?,
+                None => return ControlFlow::Break(()),
+            }
+        }
+        node.visit_children(self)
+    }
+}
+
 fn search(s: &mut Session, node: &Node, subplans: bool) -> SqlResult<bool> {
     let mut search = Search { s, subplans, error: None };
     let found = search.node(node).is_break();

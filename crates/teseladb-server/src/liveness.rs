@@ -1,8 +1,8 @@
 //! Node heartbeats and clock reports on core 0 (005 FR-006, 001 FR-018): every
-//! [`NODE_HEARTBEAT`] each node sends its wall clock and load to Group 0's leader
-//! (`NodeHeartbeat`), and the leader answers every node with its offset from the median clock of
-//! Group 0's voters (`ClockReport`). A node out of margin hands over its leaderships and takes
-//! none until a report brings it back.
+//! [`NODE_HEARTBEAT`] each node sends its load to Group 0's leader (`NodeHeartbeat`), and the
+//! leader tells every node its offset from the median clock of Group 0's voters (`ClockReport`),
+//! as the frames its core hears of them show it. A node out of margin hands over its leaderships
+//! and takes none until a report brings it back.
 //!
 //! The load a heartbeat carries is the node's (007 FR-010): every core publishes its own in
 //! [`SharedLoads`] once per [`NODE_HEARTBEAT`], and core 0 adds them up with the space of the data
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use teseladb_io::peer::PeerMsg;
-use teseladb_meta::clock::ClockSample;
+use teseladb_meta::clock;
 use teseladb_meta::group0::GROUP0;
 use teseladb_meta::liveness::{Liveness, NODE_HEARTBEAT, NodeLoad};
 use teseladb_multiraft::{MultiRaftCore, StateMachine};
@@ -194,13 +194,6 @@ impl NodeRoles {
     }
 }
 
-/// A clock sample of `node`'s heartbeat. No round trip is measured on this path: the heartbeat's
-/// flight counts as offset, as in the rule with Raft's heartbeats.
-fn sample(node: NodeId, sent_ms: u64, received_ms: u64) -> ClockSample {
-    let ms = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-    ClockSample { node, sent_ms: ms(sent_ms), received_ms: ms(received_ms), rtt_ms: 0 }
-}
-
 impl LivenessDriver {
     /// A tick of core 0 of node `me`: the heartbeat to Group 0's leader or, on the leader, the
     /// round of clock reports (its own goes straight to its core). Returns what to send.
@@ -263,9 +256,9 @@ impl LivenessDriver {
             .unwrap_or_default();
         let voters = core.conf(GROUP0).map(|c| c.voters.clone()).unwrap_or_default();
         let table = self.table.get_or_insert_with(|| Liveness::start(nodes, now));
-        table.heartbeat(me, now, load, sample(me, wall_ms, wall_ms));
+        table.heartbeat(me, now, load);
         let mut out = Vec::new();
-        for (node, offset_ms) in table.clock_reports(me, &voters) {
+        for (node, offset_ms) in clock::reports(me, &voters, &core.clocks_heard(now)) {
             if node == me {
                 core.on_clock_report(offset_ms, now);
             } else {
@@ -283,12 +276,11 @@ impl LivenessDriver {
         me: NodeId,
         msg: PeerMsg,
         now: Nanos,
-        wall_ms: u64,
     ) -> Option<PeerMsg> {
         match msg {
             PeerMsg::NodeHeartbeat {
                 node,
-                now_ms,
+                now_ms: _,
                 groups,
                 leaders,
                 bytes,
@@ -298,7 +290,7 @@ impl LivenessDriver {
             } => {
                 if let Some(table) = &mut self.table {
                     let load = NodeLoad { groups, leaders, bytes, free_bytes, total_bytes, ops };
-                    table.heartbeat(node, now, load, sample(node, now_ms, wall_ms));
+                    table.heartbeat(node, now, load);
                 }
                 None
             }
@@ -411,8 +403,7 @@ mod tests {
             }
             for (from, to, m) in out {
                 let n = self.nodes.get_mut(&to).unwrap();
-                let wall = WALL0 + now.as_millis() + n.skew;
-                if let Some(m) = n.driver.on_peer(&mut n.core, to, m, now, wall)
+                if let Some(m) = n.driver.on_peer(&mut n.core, to, m, now)
                     && let Some(f) = from_wire(m)
                 {
                     n.core.on_peer_message(from, f, now);
@@ -471,7 +462,7 @@ mod tests {
         let now = c.now;
         let n = c.nodes.get_mut(&f).unwrap();
         let other = PeerMsg::ClockReport { node: l, offset_ms: 400 };
-        assert!(n.driver.on_peer(&mut n.core, f, other, now, WALL0 + now.as_millis()).is_none());
+        assert!(n.driver.on_peer(&mut n.core, f, other, now).is_none());
         assert!(n.core.status(GROUP0).is_some_and(|s| s.role != Role::Leader));
         c.steps(10);
         assert_eq!(c.leader(), Some(l), "its own clock rule did not take it");
@@ -551,6 +542,6 @@ mod tests {
         // Messages that are not the driver's go on to the core.
         let other = PeerMsg::RangeRetire { group: GROUP0 };
         let n = c.nodes.get_mut(&l).unwrap();
-        assert!(n.driver.on_peer(&mut n.core, l, other, c.now, WALL0).is_some());
+        assert!(n.driver.on_peer(&mut n.core, l, other, c.now).is_some());
     }
 }

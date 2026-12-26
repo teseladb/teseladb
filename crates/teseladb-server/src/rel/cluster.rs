@@ -15,10 +15,14 @@ use teseladb_range::rows::RowOp;
 use teseladb_rel_core::{Severity, SqlError, SqlResult, states};
 use teseladb_rel_session::node::{Answer, Ask as NodeQuestion, Peers, leases};
 use teseladb_rel_store::index::derived::Derived;
+use teseladb_rel_txn::clear::clear;
+use teseladb_rel_txn::client::Pulse;
 use teseladb_rel_txn::deadlock::{SessionView, Wait};
 use teseladb_rel_txn::locks::Object;
 use teseladb_rel_txn::locks::node::{Blocked, NodeAsk, Owner};
-use teseladb_rel_txn::port::{Ask, Cluster, Held, History, Page, Part, Pieces, Read, Then};
+use teseladb_rel_txn::port::{
+    Ask, Cluster, CommitWay, Held, History, JointAsk, Page, Part, Pieces, Read, Then, Together,
+};
 use teseladb_rel_txn::size::{self, Sizes, Writes};
 use teseladb_rel_txn::snapshot::Exported;
 use teseladb_rel_txn::xid::snapshot::PgSnapshot;
@@ -27,6 +31,7 @@ use teseladb_router::table::RouteEntry;
 use teseladb_txn::uncertainty::UNCERTAINTY_MS;
 
 use super::conn::Conn;
+use super::joins;
 use super::peers::NodePeers;
 use super::ranges::{DEADLINE, PAUSE};
 use super::side::Side;
@@ -34,10 +39,9 @@ use crate::data_wire::{RemoteReply, RemoteReq};
 use crate::node_client::reply_of;
 use crate::rows_wire::ScanRows;
 use std::time::{Duration, Instant};
-use teseladb_io::engine::wait;
+use teseladb_io::engine::{CoreSenders, wait};
+use teseladb_meta::group0::Group0Error;
 
-/// The most rows of a page of what is removed or counted.
-const PAGE: usize = 1_000;
 /// How long a mark is waited for while the bound of the clock moves.
 const CLOCK_WAIT: Duration = Duration::from_secs(1);
 
@@ -104,18 +108,39 @@ impl NodeCluster {
         Ok(answer.unwrap_or(Err(RangeError::Unavailable)))
     }
 
+    /// Whether what it is asked for goes on. What the node does on its own has nobody who gives it up: it goes on until the
+    /// node stops and its time passes.
     fn check(&self) -> SqlResult<()> {
-        self.conn.as_ref().map_or(Ok(()), |c| c.check())
+        self.conn.as_ref().map_or(Ok(()), |c| c.check())?;
+        self.side.ranges.stays()
     }
 
     fn ask(
         &self,
         requests: &[(Vec<u8>, RemoteReq)],
     ) -> SqlResult<Vec<Result<RemoteReply, RangeError>>> {
+        requests.iter().for_each(|(_, request)| super::asked::count(request));
         self.side.ranges.ask(requests, &|| self.check())
     }
 
     fn ask_txn(&self, asks: Vec<Ask>, soon: bool) -> SqlResult<Vec<Result<Reply, RangeError>>> {
+        // What nothing is in the way of, it does by itself (033 FR-021).
+        let held: Vec<_> = asks.iter().map(|ask| self.side.ranges.hold_here(ask)).collect();
+        let rest = asks.into_iter().zip(&held).filter(|(_, held)| held.is_none());
+        let rest: Vec<Ask> = rest.map(|(ask, _)| ask).collect();
+        let mut answers = match rest.is_empty() {
+            true => Vec::new(),
+            false => self.ask_ranges(rest, soon)?,
+        }
+        .into_iter();
+        let answer = |held: Option<Reply>| match held {
+            Some(reply) => Ok(reply),
+            None => answers.next().unwrap_or(Err(RangeError::Unavailable)),
+        };
+        Ok(held.into_iter().map(answer).collect())
+    }
+
+    fn ask_ranges(&self, asks: Vec<Ask>, soon: bool) -> SqlResult<Vec<Result<Reply, RangeError>>> {
         self.note_far(&asks);
         let deadline = Some(self.side.ranges.deadline(Instant::now() + DEADLINE));
         let request = |op: TxnOp| {
@@ -168,14 +193,23 @@ impl NodeCluster {
         }
     }
 
-    fn remove(&self, keys: Vec<Vec<u8>>) -> SqlResult<()> {
+    fn remove(&self, keys: Vec<Vec<u8>>) -> SqlResult<Result<(), RangeError>> {
         let at = keys[0].clone();
         let deadline = Some(self.side.ranges.deadline(Instant::now() + DEADLINE));
         let request = RemoteReq::Erase { keys, deadline };
-        match self.ask(&[(at, request)])?.pop() {
-            Some(Ok(_)) => Ok(()),
-            other => Err(failed("what nobody reads could not be removed", &other)),
-        }
+        let answer = self.ask(&[(at, request)])?.pop();
+        Ok(answer.unwrap_or(Err(RangeError::Unavailable)).map(drop))
+    }
+
+    /// The same cluster, for who keeps it.
+    fn same(&self) -> Rc<dyn Cluster> {
+        Rc::new(NodeCluster {
+            peers: self.peers.clone(),
+            side: self.side.clone(),
+            conn: self.conn.clone(),
+            number: self.number,
+            backend: self.backend,
+        })
     }
 
     /// Asks every node, or this one, to do something with its locks, and gives who is in the way.
@@ -225,6 +259,10 @@ impl Cluster for NodeCluster {
         }
     }
 
+    fn keep_alive(&self, pulse: &Rc<Pulse>) {
+        self.side.pulses.keep(pulse);
+    }
+
     fn mark(&self) -> SqlResult<Hlc> {
         let handle = &self.side.node.handle;
         let mut full = None;
@@ -252,7 +290,7 @@ impl Cluster for NodeCluster {
     }
 
     fn uncertain_ms(&self) -> u64 {
-        if self.side.node.handle.routes.nodes() > 1 { UNCERTAINTY_MS } else { 0 }
+        if self.side.node.handle.routes.is_alone() { 0 } else { UNCERTAINTY_MS }
     }
 
     fn highest_clock(&self) -> SqlResult<Option<Hlc>> {
@@ -303,9 +341,16 @@ impl Cluster for NodeCluster {
         self.ask_txn(asks, false)
     }
 
-    fn send_soon(&self, ask: Ask) -> SqlResult<Result<Reply, RangeError>> {
-        let answer = self.ask_txn(vec![ask], true)?.pop();
-        answer.ok_or_else(|| SqlError::internal("a request without an answer"))
+    fn send_soon(&self, asks: Vec<Ask>) -> SqlResult<Vec<Result<Reply, RangeError>>> {
+        self.ask_txn(asks, true)
+    }
+
+    fn commit_together(&self, parts: Vec<JointAsk>, soon: bool) -> SqlResult<Together> {
+        self.side.ranges.commit_together(parts, soon, &|| self.check())
+    }
+
+    fn count_commit(&self, way: CommitWay) {
+        super::commits::count(way);
     }
 
     fn post_after(&self, ask: Ask, then: Then) {
@@ -351,6 +396,9 @@ impl Cluster for NodeCluster {
         limit: usize,
         backward: bool,
     ) -> SqlResult<Result<Page, RangeError>> {
+        if let Some(part) = self.side.ranges.read_here((start, end), read, (limit, backward)) {
+            return Ok(Ok(part));
+        }
         let most = u32::try_from(limit).unwrap_or(u32::MAX);
         let request = read_of(start, Some((end.to_vec(), most)), backward, read);
         let rows = match self.ask(&[(start.to_vec(), request)])?.pop() {
@@ -409,35 +457,27 @@ impl Cluster for NodeCluster {
         })
     }
 
-    fn clear(&self, (start, end): (&[u8], &[u8])) -> SqlResult<()> {
-        let mut from = start.to_vec();
-        let until = Instant::now() + DEADLINE;
-        loop {
-            self.check()?;
-            let last = self.range_end(&from)?;
-            let ends = last.is_empty() || (!end.is_empty() && last.as_slice() >= end);
-            let to = if ends { end } else { last.as_slice() };
-            let read = Read { ts: self.mark()?, uncertain_to: None, view: TxnView::default() };
-            let (rows, next) = match self.scan((&from, to), &read, PAGE, false)? {
-                Ok(page) => page,
-                // A transaction that ended still has to take away what it left, or the range was cut.
-                Err(e) if Instant::now() >= until => {
-                    return Err(failed("what nobody reads could not be read", &e));
-                }
-                Err(_) => {
-                    wait::sleep(PAUSE);
-                    continue;
-                }
-            };
-            if !rows.is_empty() {
-                self.remove(rows.into_iter().map(|(key, _)| key).collect())?;
-            }
-            match next {
-                Some(at) => from = at,
-                None if ends => return Ok(()),
-                None => from = last,
+    fn clear(&self, span: (&[u8], &[u8])) -> SqlResult<()> {
+        clear(&self.same(), span, &|keys| self.remove(keys))
+    }
+
+    fn join_ranges(&self, span: (&[u8], &[u8])) -> SqlResult<usize> {
+        let handle = &self.side.node.handle;
+        let settings = handle.routes.settings();
+        let off = settings.is_some_and(|s| !teseladb_meta::config_settings::automerge(&s));
+        let Some(core0) = handle.senders.first().map(CoreSenders::sender).filter(|_| !off) else {
+            return Ok(0);
+        };
+        let (asks, mut left) = joins::plan(&joins::pieces(&handle.routes, span), span);
+        for ask in asks {
+            let verdict = crate::node::group0_verdict(&core0, ask).map_err(SqlError::internal)?;
+            // Not two ranges that live in the same place after all: the rule of the small and cold ones has them. Another
+            // refusal is of one that is taken or busy, or the routes of this node are behind: the next time says.
+            if verdict == Err(Group0Error::BadReplicas) {
+                left = left.saturating_sub(1);
             }
         }
+        Ok(left)
     }
 
     fn history(&self, span: (&[u8], &[u8]), from: Hlc, to: Hlc) -> SqlResult<History> {

@@ -22,6 +22,7 @@ pub(crate) const FUNCTIONS: &[(&str, PgFn)] = &[
     ("int4gt", |_, call| Ok(Some((call.arg_i32(0)? > call.arg_i32(1)?).into()))),
     ("btint4cmp", |_, call| Ok(Some((call.arg_i32(0)?.cmp(&call.arg_i32(1)?) as i32).into()))),
     ("int48", |_, call| Ok(Some(i64::from(call.arg_i32(0)?).into()))),
+    ("drandom", |_, _| Ok(Some(0.5f64.into()))),
     ("array_cardinality", |s, call| {
         let layout = s.type_info(t::INT4OID)?.layout;
         let array = teseladb_rel_core::array::Array::from_datum(call.arg(0)?, layout)?;

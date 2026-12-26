@@ -29,6 +29,7 @@ use crate::fence::Span;
 mod derived;
 mod opening;
 mod rows;
+pub(crate) use rows::done_name;
 mod txn;
 
 pub use opening::RangeOpening;
@@ -1921,8 +1922,8 @@ impl StateMachine for RangeSm {
                 self.apply_put_intents(txn, &record_key, &intents, ctx)?;
                 RangeOutput::Applied { ts: ctx.ts }
             }
-            Command::Rows { kind: _, changes, live_delta } => {
-                self.apply_rows(&changes, live_delta, ctx)?;
+            Command::Rows { kind, changes, live_delta } => {
+                self.apply_rows(&kind, &changes, live_delta, ctx)?;
                 RangeOutput::Applied { ts: ctx.ts }
             }
             Command::SequenceReserve { key, state } => {

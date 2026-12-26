@@ -3,8 +3,10 @@
 //! module.
 
 use std::ffi::CStr;
+use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use crate::check_rc;
@@ -181,6 +183,50 @@ pub fn thread_cpu_nanos() -> io::Result<u64> {
     Ok(u64::try_from(nanos).unwrap_or(0))
 }
 
+/// What the scheduler has done with a thread since it started, in nanoseconds. The rest of its time it slept, waiting for
+/// something or inside a system call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreadRun {
+    /// On a processor.
+    pub ran: u64,
+    /// Ready to run and waiting for a processor.
+    pub waited: u64,
+}
+
+/// Reads the [`ThreadRun`] of a thread, which it does with one system call.
+pub struct ThreadRuns(File);
+
+impl ThreadRuns {
+    /// That of the calling thread, whoever reads it later.
+    ///
+    /// # Errors
+    ///
+    /// The kernel does not keep it, or `/proc` is not there.
+    pub fn of_this_thread() -> io::Result<ThreadRuns> {
+        let runs = ThreadRuns(File::open("/proc/thread-self/schedstat")?);
+        runs.read().map(|_| runs)
+    }
+
+    /// What it is now.
+    ///
+    /// # Errors
+    ///
+    /// The thread is gone, or the file is not what it should be.
+    pub fn read(&self) -> io::Result<ThreadRun> {
+        let mut buf = [0u8; 64];
+        let len = self.0.read_at(&mut buf, 0)?;
+        thread_run(&buf[..len]).ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+}
+
+/// The times of a `schedstat` file: on a processor, waiting for one, and how many times it got one.
+fn thread_run(text: &[u8]) -> Option<ThreadRun> {
+    let mut fields = std::str::from_utf8(text).ok()?.split_ascii_whitespace();
+    let ran = fields.next()?.parse().ok()?;
+    let waited = fields.next()?.parse().ok()?;
+    Some(ThreadRun { ran, waited })
+}
+
 /// The process's use of the machine since it started.
 pub fn usage() -> io::Result<Usage> {
     // SAFETY: an all-zero `struct rusage` is a valid value of plain integers.
@@ -260,6 +306,33 @@ mod tests {
         let before = thread_cpu_nanos().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(thread_cpu_nanos().unwrap() - before < 20_000_000);
+    }
+
+    #[test]
+    fn a_thread_s_time_on_a_processor_is_told_from_its_sleep() {
+        let runs = ThreadRuns::of_this_thread().unwrap();
+        let busy = std::time::Duration::from_millis(50);
+        let at = std::time::Instant::now();
+        let before = runs.read().unwrap();
+        while at.elapsed() < busy {
+            std::hint::spin_loop();
+        }
+        let after = runs.read().unwrap();
+        // On a processor or waiting for one all the time, except what the scheduler has not counted yet.
+        let awake = (after.ran - before.ran) + (after.waited - before.waited);
+        assert!(awake > 30_000_000, "{before:?} {after:?}");
+
+        std::thread::sleep(busy);
+        let slept = runs.read().unwrap();
+        assert!(slept.ran - after.ran < 20_000_000, "{after:?} {slept:?}");
+    }
+
+    #[test]
+    fn a_schedstat_is_read_by_its_first_two_numbers() {
+        assert_eq!(thread_run(b"12 7 3\n"), Some(ThreadRun { ran: 12, waited: 7 }));
+        assert_eq!(thread_run(b"12\n"), None);
+        assert_eq!(thread_run(b"a b c"), None);
+        assert_eq!(thread_run(b"\xff 1"), None);
     }
 
     #[test]

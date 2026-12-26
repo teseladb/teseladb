@@ -6,7 +6,7 @@ mod common;
 use common::model::{Model, Row};
 use common::{Gen, Op, apply, open, small, ts};
 use teseladb_keys::Hlc;
-use teseladb_lsm::{Commit, Kind, Lsm, LsmConfig, Step, View};
+use teseladb_lsm::{Commit, Kind, Lsm, LsmConfig, Step, Stop, View};
 use teseladb_raftlog::{Disk, MemDisk};
 use teseladb_types::{GroupId, Nanos};
 
@@ -149,6 +149,58 @@ fn only_the_files_that_overlap_the_interval_are_opened() {
     assert_eq!((rows.len(), sources), (0, 0));
 }
 
+/// Who merges a scan with another one asks for the keys up to where that one is: nothing after them is walked, and what is
+/// asked for later goes on from there.
+#[test]
+fn a_scan_goes_no_further_than_the_key_it_is_told() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&small(), &mut disk);
+    let key = |i: u64| format!("k{i:03}").into_bytes();
+    for i in 0..200 {
+        lsm.put(G, i + 1, &key(i % 100), ts(i + 1, 0), b"v").unwrap();
+        if i == 120 {
+            lsm.flush();
+            lsm.run_io(&mut disk, Nanos::ZERO);
+        }
+    }
+    let v = lsm.view();
+    let (all, _) = by_time(&mut lsm, &mut disk, &v, b"", b"z", ts(0, 0), ts(500, 0));
+    let mut s = v.scan_time(b"", b"z", ts(0, 0), ts(500, 0));
+    let mut out: Vec<Row> = Vec::new();
+    for last in [Some(key(9)), Some(b"k0095".to_vec()), Some(key(50)), None] {
+        loop {
+            match s.next_up_to(&mut lsm, u64::MAX, last.as_deref()) {
+                Ok(Step::Item(i)) => out.push((i.key, i.ts, i.kind, i.value.to_vec())),
+                Ok(Step::Miss(_)) => {
+                    lsm.run_io(&mut disk, Nanos::ZERO);
+                }
+                Ok(Step::Done) => {
+                    assert_eq!(last, None);
+                    break;
+                }
+                Ok(Step::Failed(e)) => panic!("{e}"),
+                Err(stop) => {
+                    let last = last.as_ref().expect("a last key");
+                    assert_eq!(stop, Stop::Past);
+                    let upto = all.iter().filter(|r| r.0 <= *last).count();
+                    assert_eq!((out.len(), s.walked()), (upto, upto as u64), "{last:?}");
+                    break;
+                }
+            }
+        }
+    }
+    assert_eq!(out, all);
+    let mut s = v.scan_time(b"", b"z", ts(0, 0), ts(500, 0));
+    let limit = loop {
+        match s.next_up_to(&mut lsm, 1, Some(&key(50))) {
+            Ok(Step::Miss(_)) => _ = lsm.run_io(&mut disk, Nanos::ZERO),
+            Ok(_) => {}
+            Err(stop) => break stop,
+        }
+    };
+    assert_eq!((limit, s.walked()), (Stop::Limit, 1));
+}
+
 #[test]
 fn deletions_and_commits_show_and_resolved_intents_do_not() {
     let mut disk = MemDisk::new();
@@ -209,6 +261,14 @@ fn random_histories_match_the_model_by_time() {
                         model.between(b"k005", b"k030", f, t),
                         "seed {seed}, op {n}, ({from}, {to}]"
                     );
+                    // One key alone, whose files are opened as they are needed.
+                    for key in 5..30 {
+                        let key = format!("k{key:03}").into_bytes();
+                        let after = [&key[..], &[0]].concat();
+                        let one = by_time(&mut lsm, &mut disk, &v, &key, &after, f, t).0;
+                        let of_it: Vec<Row> = rows.iter().filter(|r| r.0 == key).cloned().collect();
+                        assert_eq!(one, of_it, "seed {seed}, op {n}, ({from}, {to}], {key:?}");
+                    }
                     // In calls of one entry or three (023 FR-044), the same rows.
                     for entries in [1, 3] {
                         let span = (&b"k005"[..], &b"k030"[..]);
@@ -220,6 +280,93 @@ fn random_histories_match_the_model_by_time() {
             }
         }
     }
+}
+
+/// Whoever writes a key looks at its newest version: the files that only have older ones, and those that say they do not have
+/// it, are not read for that.
+#[test]
+fn the_newest_versions_of_one_key_are_read_from_no_more_files_than_have_them() {
+    let cfg = LsmConfig { l0_trigger: 100, ..small() };
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg, &mut disk);
+    let mut index = 0;
+    let mut put = |lsm: &mut Lsm, key: &str| {
+        index += 1;
+        lsm.put(G, index, key.as_bytes(), ts(index, 0), &index.to_be_bytes()).unwrap();
+    };
+    for file in 0..10 {
+        for key in ["a", "k", "z"] {
+            put(&mut lsm, key);
+        }
+        put(&mut lsm, &format!("once{file}"));
+        lsm.flush();
+        lsm.run_io(&mut disk, Nanos::ZERO);
+    }
+    assert_eq!(lsm.metrics().files, 10);
+    let v = lsm.view();
+    let first = |lsm: &mut Lsm, disk: &mut MemDisk, key: &str, versions: usize| {
+        let end = [key.as_bytes(), &[0]].concat();
+        let mut s = v.scan_time(key.as_bytes(), &end, ts(0, 0), ts(u64::MAX, 0));
+        let mut found = Vec::new();
+        while found.len() < versions {
+            match s.next(lsm) {
+                Step::Item(i) => found.push(i.ts),
+                Step::Miss(_) => _ = lsm.run_io(disk, Nanos::ZERO),
+                Step::Done => break,
+                Step::Failed(e) => panic!("{e}"),
+            }
+        }
+        (found, s.sources())
+    };
+    assert_eq!(first(&mut lsm, &mut disk, "k", 1), (vec![ts(38, 0)], 1));
+    assert_eq!(first(&mut lsm, &mut disk, "k", 2), (vec![ts(38, 0), ts(34, 0)], 2));
+    // The only one of its key, and there may be more: the other files say that they do not have it.
+    assert_eq!(first(&mut lsm, &mut disk, "once3", 2), (vec![ts(16, 0)], 1));
+    assert_eq!(first(&mut lsm, &mut disk, "never", 2), (vec![], 0));
+    assert_eq!(first(&mut lsm, &mut disk, "k", 20).1, 10);
+}
+
+/// A memtable that had nothing as new as what was given may have it by the time the scan gets there.
+#[test]
+fn what_is_written_while_the_versions_of_a_key_are_read_does_not_show() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&LsmConfig { l0_trigger: 100, ..small() }, &mut disk);
+    lsm.put(G, 1, b"k", ts(50, 0), b"file").unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    lsm.put(G, 2, b"k", ts(40, 0), b"memory").unwrap();
+    let mut s = lsm.view().scan_time(b"k", b"k\0", ts(0, 0), ts(500, 0));
+    let mut given = Vec::new();
+    let mut wrote = false;
+    loop {
+        match s.next(&mut lsm) {
+            Step::Item(i) => given.push(i.ts),
+            Step::Miss(_) => _ = lsm.run_io(&mut disk, Nanos::ZERO),
+            Step::Done => break,
+            Step::Failed(e) => panic!("{e}"),
+        }
+        if !given.is_empty() && !std::mem::replace(&mut wrote, true) {
+            lsm.put(G, 3, b"k", ts(60, 0), b"later").unwrap();
+        }
+    }
+    assert_eq!(given, vec![ts(50, 0), ts(40, 0)]);
+}
+
+/// The file that has an intent may have marks above those of the source that says it was resolved.
+#[test]
+fn an_intent_resolved_after_its_file_was_written_does_not_show_for_its_key_alone() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&LsmConfig { l0_trigger: 100, ..small() }, &mut disk);
+    lsm.put_intent(G, 1, b"b", ts(30, 0), b"txn").unwrap();
+    lsm.put(G, 2, b"a", ts(90, 0), b"1").unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    lsm.resolve_intent(G, 3, b"b", ts(30, 0), None).unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    let v = lsm.view();
+    let (rows, _) = by_time(&mut lsm, &mut disk, &v, b"b", b"b\0", ts(0, 0), ts(500, 0));
+    assert_eq!(rows, vec![]);
 }
 
 #[test]

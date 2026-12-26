@@ -40,6 +40,9 @@ use teseladb_types::Nanos;
 use crate::checkers::Violation;
 use crate::world::World;
 
+/// How many requests go on at once when what they waited for is let go: few, so that some are left for the next step.
+pub(crate) const GO_ON_MOST: usize = 2;
+
 /// Workload over the simulated world.
 pub trait Workload {
     /// Name (the CLI one).
@@ -54,6 +57,10 @@ pub trait Workload {
     /// FR-080): by default `asked`, all voting.
     fn layout(&self, asked: u32) -> (u32, Vec<teseladb_types::NodeId>) {
         (asked, Vec::new())
+    }
+    /// The fewest voting nodes with which what it looks at exists.
+    fn least_nodes(&self) -> u32 {
+        1
     }
     /// How long the last part of a run of `sim_time` is, in which there are no faults.
     fn heals_for(&self, _sim_time: Nanos) -> Nanos {

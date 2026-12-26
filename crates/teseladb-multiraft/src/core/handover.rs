@@ -267,10 +267,11 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// Removes group `g`, running or only in the log, from this core: [`Durable::Removed`] says
     /// when the removal is durable.
     pub fn retire_group(&mut self, g: GroupId) -> Result<(), OpError> {
-        let open = self.groups.remove(&g).is_some();
-        if !open && self.store.group(g).is_none() {
+        let open = self.groups.remove(&g);
+        if open.is_none() && self.store.group(g).is_none() {
             return Err(OpError::GroupNotFound);
         }
+        self.give_up_joined(g, open.map_or_else(Vec::new, |grp| grp.joined), "it was retired");
         let t = self.forget_group(g).ok_or(OpError::Unavailable)?;
         self.waits.insert(t, Wait::Note(Durable::Removed(g)));
         Ok(())

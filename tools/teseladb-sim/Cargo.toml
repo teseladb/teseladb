@@ -39,3 +39,6 @@ teseladb-rel-store = { workspace = true }
 teseladb-rel-testkit = { workspace = true }
 teseladb-rel-txn = { workspace = true }
 teseladb-sqlwire = { path = "../../crates/teseladb-sqlwire" }
+
+[dev-dependencies]
+teseladb-stages = { path = "../../crates/teseladb-stages" }

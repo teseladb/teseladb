@@ -11,8 +11,8 @@ use teseladb_rel_nodes::{Bitmapset, Memoize};
 use super::{ExecNode, PlanNode, build};
 use crate::expr::{Context, Env, Program};
 use crate::lookup::{Site, hash_functions, operator_function};
-use crate::rows::{encode, hash_mem, row_bytes};
-use crate::state::{EState, Slot, SlotData};
+use crate::rows::{bytes_of, hash_mem, row_bytes};
+use crate::state::{EState, Slot};
 use crate::typing::need;
 
 /// The bytes an entry and a row of it take in the reference besides their values.
@@ -313,12 +313,6 @@ impl MemoizeNode {
         }
         Ok(Some(row))
     }
-}
-
-fn bytes_of(key: &Row) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode(&SlotData { row: key.clone(), system: None }, &mut out);
-    out
 }
 
 fn same_key(s: &mut Session, a: &Row, b: &Row, functions: &mut [(Site, Site)]) -> SqlResult<bool> {

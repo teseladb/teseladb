@@ -535,3 +535,20 @@ fn emptying_and_dropping_leave_the_keys_to_the_sweep() {
     assert_eq!(crate::maintenance::sweep(&kv, 5, at).unwrap(), 2);
     assert!(a.ranges.kv.dump(&Span::prefix(vec![6])).is_empty());
 }
+
+/// A session that changes a few rows and goes would take them with it, and with many of them the statistics never grew old.
+#[test]
+fn the_changes_of_many_short_sessions_are_told_together() {
+    use super::numbers::Changed;
+    let space = |table| teseladb_keys::rel::TableSpace { database: 1, table };
+    let changed = Changed::default();
+    let told = |table, sessions: u64| -> u64 {
+        (0..sessions).filter_map(|_| changed.count(space(table), 1)).sum()
+    };
+    let small = told(1, 60);
+    assert!((53..=60).contains(&small), "{small}");
+    // One in sixteen of those that were told may wait, and the ranges are written less and less often.
+    let writes = (0..100_000).filter(|_| changed.count(space(2), 1).is_some()).count();
+    assert!((60..200).contains(&writes), "{writes}");
+    assert_eq!(changed.count(space(3), 5_000), Some(5_000));
+}

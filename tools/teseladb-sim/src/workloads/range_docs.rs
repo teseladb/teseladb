@@ -1552,6 +1552,11 @@ impl Workload for RangeDocsWorkload {
         self.name
     }
 
+    fn least_nodes(&self) -> u32 {
+        // A follower that serves reads needs a leader, and a majority without it when it stops.
+        if self.follower_reads.is_some() { 3 } else { 1 }
+    }
+
     fn cluster(&self) -> bool {
         true
     }

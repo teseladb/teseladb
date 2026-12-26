@@ -947,7 +947,7 @@ fn a_reader_below_a_later_write_resolves_the_buried_intent_it_meets() {
         n.answer(id)
     };
     let owner = IntentOwner { txn: T1, record_key: record_key(T1), key: entry.to_vec(), ts: at };
-    assert_eq!(read_at(&mut n), Err(RangeError::ReadIntent { owner, at }));
+    assert_eq!(read_at(&mut n), Err(RangeError::ReadIntent { owners: vec![owner], at }));
     intents_mark(n.txn(committed(T1, at, &[entry])));
     match read_at(&mut n) {
         Ok(Reply::Value { value, .. }) => assert_eq!(value.map(|(_, v)| v), Some(b"e1".to_vec())),

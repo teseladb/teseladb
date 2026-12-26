@@ -27,11 +27,13 @@ use teseladb_range::ack::{W, WriteConcern};
 use teseladb_range::checksum::Report;
 use teseladb_range::command::Put;
 use teseladb_range::host::{
-    ChangesReq, Mutation, MutationError, RangeError, RangeHost, ReadSpec, Reply, ReqId, ScanReq,
-    TxnReq, WriteReq,
+    ChangesReq, JoinRefusal, JoinReq, Mutation, MutationError, RangeError, RangeHost, ReadSpec,
+    Reply, ReqId, ScanReq, TxnReq, WriteReq,
 };
 use teseladb_range::mutate::{Erase, Outcome};
+use teseladb_range::push::Piece;
 use teseladb_range::read::ReadConcern;
+use teseladb_range::rows::RowReply;
 use teseladb_router::route::{Answer, Router};
 use teseladb_types::{Bytes, GroupId, Nanos, NodeId};
 
@@ -61,6 +63,8 @@ pub const DOCUMENT: u8 = 1;
 pub const IDLE_FLUSH: Nanos = Nanos::from_secs(1);
 /// A request that waits this long in its range is written to the log, once.
 const LONG_WAIT: Nanos = Nanos::from_secs(10);
+/// How often a core looks for them among its requests.
+const LONG_WAIT_EVERY: Nanos = Nanos::from_secs(1);
 /// How often the LSM learns the live bytes of the core's ranges, which bound its files' space.
 const LIVE_EVERY: Nanos = Nanos::from_secs(5);
 /// How often a core counts its memtables and its log with the node's.
@@ -256,6 +260,28 @@ pub enum DataReply {
     Remote(RemoteReply),
     /// The answer to a [`DataReq::Lsm`].
     Lsm(Box<LsmSizes>),
+    /// What a range did of a commit of several ranges ([`DataCore::join`]).
+    Joined(JoinAnswer),
+}
+
+/// What the leader of a range answers to its part of a commit of several ranges (033 FR-022).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinAnswer {
+    /// Its entry is there, at the mark of the commit.
+    Committed(Hlc),
+    /// The commit was refused, here or in another range: no range has anything of it.
+    Refused(JoinRefusal),
+}
+
+/// What a range answered to its part of a commit, with why it refused if it did.
+fn joined(r: Result<Reply, RangeError>, why: Option<JoinRefusal>) -> Result<DataReply, RangeError> {
+    let Reply::Rows(rows) = r? else { return Err(RangeError::Unavailable) };
+    let answer = match *rows {
+        RowReply::Committed(Some(at)) => JoinAnswer::Committed(at),
+        RowReply::Committed(None) => JoinAnswer::Refused(why.unwrap_or(JoinRefusal::Elsewhere)),
+        _ => return Err(RangeError::Unavailable),
+    };
+    Ok(DataReply::Joined(answer))
 }
 
 /// Why a request of the node's handle failed.
@@ -279,6 +305,8 @@ enum Client {
     /// Another node's forwarded request; with the core of this node that received it, when that
     /// is another core (007 FR-011): the answer goes back through it.
     Remote(NodeId, u64, Option<u16>),
+    /// A session of the node that asked for the part of a range in a commit of several (033 FR-022).
+    Joined(DataSender),
 }
 
 /// Where a request another node forwarded goes ([`DataCore::remote_target`]).
@@ -319,16 +347,48 @@ impl CoreRead {
     }
 }
 
-/// The reads the cores took since the process started, by kind, and the rows they asked for at most.
+/// The reads the cores took since the process started, by kind, and the rows they gave.
 static CORE_READS: [std::sync::atomic::AtomicU64; CoreRead::ALL.len()] =
     [const { std::sync::atomic::AtomicU64::new(0) }; CoreRead::ALL.len()];
 static CORE_READ_ROWS: [std::sync::atomic::AtomicU64; CoreRead::ALL.len()] =
     [const { std::sync::atomic::AtomicU64::new(0) }; CoreRead::ALL.len()];
 
-fn note_core_read(kind: CoreRead, rows: usize) {
-    use std::sync::atomic::Ordering::Relaxed;
-    CORE_READS[kind as usize].fetch_add(1, Relaxed);
-    CORE_READ_ROWS[kind as usize].fetch_add(u64::try_from(rows).unwrap_or(u64::MAX), Relaxed);
+/// The kind of read a request is, if it is one.
+fn read_of(r: &RemoteReq) -> Option<CoreRead> {
+    match r {
+        RemoteReq::Scan { .. } => Some(CoreRead::Scan),
+        RemoteReq::Read { .. } => Some(CoreRead::Point),
+        RemoteReq::ReadWith { .. } | RemoteReq::ScanRows(_) => Some(CoreRead::Txn),
+        _ => None,
+    }
+}
+
+/// The rows that the answer of a read gives.
+fn rows_given(reply: &Reply) -> usize {
+    match reply {
+        Reply::Value { value, .. } => usize::from(value.is_some()),
+        Reply::Batch(rows) => rows.len(),
+        Reply::Pieces(pieces) => {
+            let rows = |piece: &Piece| match piece {
+                Piece::Row(_) => 1,
+                Piece::Columns(columns) => columns.docs,
+                Piece::Passed(_) => 0,
+            };
+            pieces.iter().map(rows).sum()
+        }
+        Reply::Pushed(page) => page.rows.len() + page.groups.len(),
+        Reply::Changed(page) => page.as_ref().map_or(0, |page| page.rows.len()),
+        _ => 0,
+    }
+}
+
+fn note_core_read(kind: CoreRead) {
+    CORE_READS[kind as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn note_rows_given(kind: CoreRead, rows: usize) {
+    let rows = u64::try_from(rows).unwrap_or(u64::MAX);
+    CORE_READ_ROWS[kind as usize].fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Scans of rows of SQL that came from another node since the process started.
@@ -345,7 +405,7 @@ pub fn row_scans_for_other_nodes() -> u64 {
     ROW_SCANS_FOR_OTHERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The reads the cores took since the process started and the rows they asked for at most, each by kind in the order of
+/// The reads the cores took since the process started and the rows they gave, each by kind in the order of
 /// [`CoreRead::ALL`].
 #[must_use]
 pub fn core_reads() -> [(u64, u64); CoreRead::ALL.len()] {
@@ -384,7 +444,7 @@ pub struct DataCore {
     me: NodeId,
     host: RangeHost,
     lsm: Rc<RefCell<Lsm>>,
-    clients: BTreeMap<ReqId, Client>,
+    clients: BTreeMap<ReqId, (Client, Option<CoreRead>)>,
     /// Requests forwarded to a range's leader: who waits, the range and the node asked.
     forwarded: BTreeMap<OpId, (DataSender, GroupId, NodeId)>,
     /// Answers to requests of other nodes that another core of this node received and this core
@@ -431,6 +491,8 @@ pub struct DataCore {
     failure_told: bool,
     /// When the LSM learns the live bytes of the core's ranges next.
     live_at: Nanos,
+    /// When it looks for requests that wait too long next.
+    long_waits_at: Nanos,
     /// The compactions `compact` asked for (DV-017): the bytes of the files when each was asked,
     /// and who waits for the bytes it freed.
     compactions: BTreeMap<u64, (u64, teseladb_io::engine::answer::Sender<u64>)>,
@@ -485,6 +547,7 @@ impl DataCore {
             backup_next: 0,
             failure_told: false,
             live_at: Nanos::ZERO,
+            long_waits_at: Nanos::ZERO,
             compactions: BTreeMap::new(),
             pressure: None,
             lsm_more: false,
@@ -825,7 +888,29 @@ impl DataCore {
                 return;
             }
         };
-        self.clients.insert(id, Client::Local(reply, None));
+        self.clients.insert(id, (Client::Local(reply, None), None));
+        self.answer(core, now);
+    }
+
+    /// The part of a range of this core in a commit of several ranges of the node (033 FR-022): it is answered at once
+    /// when the range refuses, and otherwise once the commit ended in every range.
+    pub fn join(
+        &mut self,
+        core: &mut MultiRaftCore<CoreSm>,
+        (req, deadline): (JoinReq, Option<u64>),
+        reply: DataSender,
+        (now, wall_ms): (Nanos, u64),
+    ) {
+        self.wall_ms = wall_ms;
+        if !self.host_has(req.g) {
+            // Its range is not of this core any more: the others do not wait for it.
+            core.refuse_joint(&req.joint);
+            let refused = JoinAnswer::Refused(JoinRefusal::Leaving);
+            let _ = reply.send(Ok(DataReply::Joined(refused)));
+            return;
+        }
+        let id = self.host.join(core, req, deadline, (now, wall_ms));
+        self.clients.insert(id, (Client::Joined(reply), None));
         self.answer(core, now);
     }
 
@@ -880,6 +965,10 @@ impl DataCore {
             self.send_answer(core, client, Err(e), now);
             return;
         }
+        let read = read_of(&r);
+        if let Some(kind) = read {
+            note_core_read(kind);
+        }
         let id = match r {
             RemoteReq::Erase { keys, deadline } => {
                 let wc = WriteConcern { w: W::Majority, j: true };
@@ -891,24 +980,20 @@ impl DataCore {
             }
             RemoteReq::Scan { start, end, limit, concern, backward } => {
                 let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-                note_core_read(CoreRead::Scan, limit);
                 let req = ScanReq { g, start, end, concern, limit, backward };
                 self.host.scan(core, req, now, wall_ms)
             }
             RemoteReq::Read { key, at: Some(at) } => {
-                note_core_read(CoreRead::Point, 1);
                 self.host.get_at(core, g, &key, at, now, wall_ms)
             }
             // The leader takes the mark under its clock rule (D-003, D-069).
             RemoteReq::Read { key, at: None } => {
-                note_core_read(CoreRead::Point, 1);
                 self.host.get(core, g, &key, ReadConcern::Majority, now, wall_ms)
             }
             // A read that knows about transactions whose intents it met (008 FR-003).
             RemoteReq::ReadWith { key, scan, backward, at, concern, view, uncertain_to } => {
                 let scan =
                     scan.map(|(end, limit)| (end, usize::try_from(limit).unwrap_or(usize::MAX)));
-                note_core_read(CoreRead::Txn, scan.as_ref().map_or(1, |(_, limit)| *limit));
                 let spec = ReadSpec { g, key, scan, backward, at, concern, view, uncertain_to };
                 self.host.read_with(core, spec, now, wall_ms)
             }
@@ -917,7 +1002,6 @@ impl DataCore {
                     note_row_scan_for_other_node();
                 }
                 let (spec, how) = scan.spec(g);
-                note_core_read(CoreRead::Txn, spec.scan.as_ref().map_or(1, |(_, limit)| *limit));
                 self.host.scan_rows(core, (spec, how), now, wall_ms)
             }
             // Every request of a transaction waits for the range's majority (008), but its intents,
@@ -971,7 +1055,7 @@ impl DataCore {
                 return;
             }
         };
-        self.clients.insert(id, client);
+        self.clients.insert(id, (client, read));
         self.answer(core, now);
     }
 
@@ -1099,6 +1183,8 @@ impl DataCore {
     /// does not lead goes once to the leader it names, or to the one the router knows.
     fn answer(&mut self, core: &mut MultiRaftCore<CoreSm>, now: Nanos) {
         let replies = self.host.take_replies();
+        // Why the parts of commits of several ranges that are among them were refused.
+        let refusals = self.host.take_joint_refusals();
         let lsm = self.lsm.clone();
         let replies: Vec<_> = replies
             .into_iter()
@@ -1110,7 +1196,10 @@ impl DataCore {
             self.send_answer(core, client, r, now);
         }
         for (id, r) in replies {
-            let Some(client) = self.clients.remove(&id) else { continue };
+            let Some((client, read)) = self.clients.remove(&id) else { continue };
+            if let (Some(kind), Ok(reply)) = (read, &r) {
+                note_rows_given(kind, rows_given(reply));
+            }
             match client {
                 Client::Local(to, None) => {
                     let r = r.and_then(|reply| {
@@ -1137,6 +1226,10 @@ impl DataCore {
                     });
                     let _ = to.send(r);
                 }
+                Client::Joined(to) => {
+                    let why = refusals.iter().find(|(asked, _)| *asked == id).map(|(_, why)| *why);
+                    let _ = to.send(joined(r, why));
+                }
                 client => self.send_answer(core, client, r.and_then(remote_reply), now),
             }
         }
@@ -1159,7 +1252,9 @@ impl DataCore {
                 }
                 r => drop(to.send(r.map(DataReply::Remote))),
             },
-            Client::Local(to, None) => drop(to.send(r.map(DataReply::Remote))),
+            Client::Local(to, None) | Client::Joined(to) => {
+                drop(to.send(r.map(DataReply::Remote)));
+            }
             Client::Remote(node, req, None) => {
                 let body = encode_reply(&r);
                 core.answer_forward(node, req, Bytes::from_vec(body));
@@ -1187,11 +1282,37 @@ impl DataCore {
         self.answer(core, now);
     }
 
+    /// Whether a request may go on since what it waited for was let go.
+    pub fn can_go_on(&self) -> bool {
+        self.host.can_go_on()
+    }
+
+    /// Moves the requests that waited for a write the core just said is applied, `most` at most, and sends what they
+    /// answered: how many it looked at.
+    pub fn go_on(&mut self, core: &mut MultiRaftCore<CoreSm>, now: Nanos, most: usize) -> usize {
+        let looked = self.host.go_on(core, now, most);
+        if looked > 0 {
+            self.answer(core, now);
+        }
+        looked
+    }
+
     /// Moves the host's requests, the replicas, the leaders' duties and the transfers.
-    pub fn poll(&mut self, core: &mut MultiRaftCore<CoreSm>, (now, wall_ms): (Nanos, u64)) {
-        self.wall_ms = wall_ms;
+    pub fn poll(&mut self, core: &mut MultiRaftCore<CoreSm>, at: (Nanos, u64)) {
         self.replicas.open(core, &mut self.host, &self.lsm);
         self.replicas.note_data(core);
+        self.poll_requests(core, at);
+        self.duties(core, at.0);
+    }
+
+    /// Moves the host's requests and sends what they answered, and nothing else: what a request or an operation of the
+    /// disk needs. The rest looks at every range of the core, and [`DataCore::poll`] does it now and then.
+    pub fn poll_requests(
+        &mut self,
+        core: &mut MultiRaftCore<CoreSm>,
+        (now, wall_ms): (Nanos, u64),
+    ) {
+        self.wall_ms = wall_ms;
         // Each replica follows what its state machine applied: a split's cut, the GC threshold
         // handed to the LSM.
         self.host.follow_state(core);
@@ -1206,6 +1327,11 @@ impl DataCore {
                 },
             );
         }
+        self.answer(core, now);
+    }
+
+    /// The upkeep of the replicas, the duties of the leaders and the transfers.
+    fn duties(&mut self, core: &mut MultiRaftCore<CoreSm>, now: Nanos) {
         if now >= self.live_at {
             self.live_at = Nanos(now.0.saturating_add(LIVE_EVERY.0));
             let live: u64 = self
@@ -1216,12 +1342,15 @@ impl DataCore {
                 .sum();
             self.lsm.borrow_mut().set_live_bytes(live);
         }
-        for what in self.host.long_waits(now, LONG_WAIT) {
-            crate::log::defer(crate::log::Pending {
-                id: 0,
-                msg: "a request waited in its range longer than 10 s".to_owned(),
-                attr: format!("{{\"core\":{},\"request\":{what:?}}}", self.replicas.core()),
-            });
+        if now >= self.long_waits_at {
+            self.long_waits_at = Nanos(now.0.saturating_add(LONG_WAIT_EVERY.0));
+            for what in self.host.long_waits(now, LONG_WAIT) {
+                crate::log::defer(crate::log::Pending {
+                    id: 0,
+                    msg: "a request waited in its range longer than 10 s".to_owned(),
+                    attr: format!("{{\"core\":{},\"request\":{what:?}}}", self.replicas.core()),
+                });
+            }
         }
         self.checksums.route(core, &mut self.host, now);
         let lsm = self.lsm.clone();
@@ -1231,7 +1360,7 @@ impl DataCore {
         self.group0.extend(cmds);
         let cmds = self.merges.step(core, &mut self.host, &mut self.replicas, &lsm, now);
         self.group0.extend(cmds);
-        let cmds = self.leaders.step(core, self.me, now);
+        let cmds = self.leaders.step(core, &mut self.host, self.me, now);
         self.group0.extend(cmds);
         self.relocations.step(core, &mut self.host, &mut self.replicas, &lsm, now);
         for g in self.relocations.take_removed() {
@@ -1760,6 +1889,8 @@ mod tests {
     use teseladb_meta::group0::{RangeDesc, ReplicaRole};
     use teseladb_multiraft::CoreConfig;
     use teseladb_raftlog::{CoreStore, MemDisk, StorageConfig};
+    use teseladb_range::push::Passed;
+    use teseladb_range::pushdown::Page;
 
     use crate::forward::FetchReply;
     use crate::transfer::FETCH_RETRY;
@@ -2070,6 +2201,32 @@ mod tests {
         assert_eq!(ask(&mut core, &mut d, RemoteReq::RestoreIngest { files: 1 }), not_yet);
         // Nothing went to the LSM: the files wait, staged, for the snapshot.
         assert_eq!(ask(&mut core, &mut d, RemoteReq::RestoreIngest { files: 1 }), not_yet);
+    }
+
+    #[test]
+    fn a_read_counts_the_rows_it_gives_and_not_those_it_asks_for() {
+        let ts = Hlc { physical: 5, logical: 0 };
+        let point = |value| rows_given(&Reply::Value { ts, value });
+        assert_eq!((point(None), point(Some((0, vec![1])))), (0, 1));
+        let row = |k: u8| (vec![1, k], (0, vec![k]));
+        assert_eq!(rows_given(&Reply::Batch(vec![row(1), row(2)])), 2);
+        let ruled_out = Piece::Passed(Passed { last: vec![1, 9], docs: 7 });
+        assert_eq!(rows_given(&Reply::Pieces(vec![Piece::Row(row(1)), ruled_out])), 1);
+        let page = Page { rows: vec![(vec![1, 1], Vec::new(), true)], ..Page::default() };
+        assert_eq!(rows_given(&Reply::Pushed(page)), 1);
+        assert_eq!(rows_given(&Reply::Changed(None)), 0);
+        assert_eq!(rows_given(&Reply::Barrier), 0);
+        let key = || vec![1, 1];
+        let whole = RemoteReq::Scan {
+            start: key(),
+            end: vec![2],
+            limit: u32::MAX,
+            concern: ReadConcern::Local,
+            backward: false,
+        };
+        assert_eq!(read_of(&whole), Some(CoreRead::Scan));
+        assert_eq!(read_of(&RemoteReq::Read { key: key(), at: None }), Some(CoreRead::Point));
+        assert_eq!(read_of(&RemoteReq::Cuts { start: key(), end: vec![2] }), None);
     }
 
     #[test]

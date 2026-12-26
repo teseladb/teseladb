@@ -11,14 +11,20 @@
 (* was taken, so every write of the successor takes a later mark. A thread that does not look     *)
 (* (Order = "none"), or that looks before it takes its mark (Order = "check-mark"), reads above a *)
 (* write of the successor that is not applied yet, and ReadsAreStable fails.                      *)
+(* A merge gives the keys to a successor that may lead on another node (007 FR-009), which hears   *)
+(* the clock of this one. It hears it once the view is withdrawn (Hears = "after"): every mark    *)
+(* taken through the view is at or below it. Heard before that (Hears = "before"), a thread takes *)
+(* a mark above it and still finds the view standing, and ReadsAreStable fails.                   *)
 (* The writes of the leader that published the view are in HlcLatches.tla and HlcKeyLatches.tla;  *)
 (* here it has none in flight for these keys.                                                     *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS MaxWrites, Order
+CONSTANTS MaxWrites, Order,
+    Hears       \* the clock of the successor: "own" on the same node; else what it heard of this one's
 
 VARIABLES
     clock,      \* the node's clock: each mark is the next one
+    theirs,     \* the clock of the successor's node when it leads on another one: 0 until it hears this one's
     withdrawn,  \* the core withdrew the view
     successor,  \* the successor leads the keys
     inflight,   \* marks of the successor's writes not applied yet
@@ -27,10 +33,11 @@ VARIABLES
     mark,       \* the mark the thread read at
     saw         \* the writes it saw
 
-vars == <<clock, withdrawn, successor, inflight, applied, pc, mark, saw>>
+vars == <<clock, theirs, withdrawn, successor, inflight, applied, pc, mark, saw>>
 
 Init ==
-    /\ clock = 0
+    /\ clock = 1
+    /\ theirs = 0
     /\ withdrawn = FALSE
     /\ successor = FALSE
     /\ inflight = {}
@@ -43,7 +50,7 @@ Init ==
 Load ==
     /\ pc = "idle" /\ ~withdrawn
     /\ pc' = "loaded"
-    /\ UNCHANGED <<clock, withdrawn, successor, inflight, applied, mark, saw>>
+    /\ UNCHANGED <<clock, theirs, withdrawn, successor, inflight, applied, mark, saw>>
 
 \* It takes its mark: first, or after it looked at the view when it looks first.
 Mark ==
@@ -52,7 +59,7 @@ Mark ==
     /\ clock' = clock + 1
     /\ mark' = clock + 1
     /\ pc' = IF Order = "mark-check" THEN "marked" ELSE "ready"
-    /\ UNCHANGED <<withdrawn, successor, inflight, applied, saw>>
+    /\ UNCHANGED <<theirs, withdrawn, successor, inflight, applied, saw>>
 
 \* It looks at whether the view was withdrawn: the read of a withdrawn view goes to the core.
 Check ==
@@ -60,48 +67,56 @@ Check ==
        \/ pc = "loaded" /\ Order = "check-mark"
     /\ pc' = IF withdrawn THEN "core"
              ELSE IF Order = "mark-check" THEN "ready" ELSE "checked"
-    /\ UNCHANGED <<clock, withdrawn, successor, inflight, applied, mark, saw>>
+    /\ UNCHANGED <<clock, theirs, withdrawn, successor, inflight, applied, mark, saw>>
 
 \* It reads what is applied at or below its mark.
 Read ==
     /\ pc = "ready"
     /\ saw' = {w \in applied : w <= mark}
     /\ pc' = "done"
-    /\ UNCHANGED <<clock, withdrawn, successor, inflight, applied, mark>>
+    /\ UNCHANGED <<clock, theirs, withdrawn, successor, inflight, applied, mark>>
+
+\* The node of the successor hears the clock of this one, before or after the view is withdrawn.
+Hear ==
+    /\ Hears = (IF withdrawn THEN "after" ELSE "before")
+    /\ theirs = 0 /\ theirs' = clock
+    /\ UNCHANGED <<clock, withdrawn, successor, inflight, applied, pc, mark, saw>>
 
 \* The core withdraws the view, and only then does the successor start.
 Withdraw ==
     /\ ~withdrawn
     /\ withdrawn' = TRUE
-    /\ UNCHANGED <<clock, successor, inflight, applied, pc, mark, saw>>
+    /\ UNCHANGED <<clock, theirs, successor, inflight, applied, pc, mark, saw>>
 
 Start ==
     /\ withdrawn /\ ~successor
+    /\ Hears /= "own" => theirs > 0
     /\ successor' = TRUE
-    /\ UNCHANGED <<clock, withdrawn, inflight, applied, pc, mark, saw>>
+    /\ UNCHANGED <<clock, theirs, withdrawn, inflight, applied, pc, mark, saw>>
 
-\* A write of the successor takes its mark from the node's clock and is applied later.
+\* A write of the successor takes its mark from the clock of its node and is applied later.
 Write ==
+    LET at == (IF Hears = "own" THEN clock ELSE theirs) + 1 IN
     /\ successor
     /\ Cardinality(inflight \cup applied) < MaxWrites
-    /\ clock' = clock + 1
-    /\ inflight' = inflight \cup {clock + 1}
+    /\ IF Hears = "own" THEN clock' = at /\ UNCHANGED theirs ELSE theirs' = at /\ UNCHANGED clock
+    /\ inflight' = inflight \cup {at}
     /\ UNCHANGED <<withdrawn, successor, applied, pc, mark, saw>>
 
 Apply ==
     /\ \E w \in inflight :
         /\ inflight' = inflight \ {w}
         /\ applied' = applied \cup {w}
-    /\ UNCHANGED <<clock, withdrawn, successor, pc, mark, saw>>
+    /\ UNCHANGED <<clock, theirs, withdrawn, successor, pc, mark, saw>>
 
-Next == Load \/ Mark \/ Check \/ Read \/ Withdraw \/ Start \/ Write \/ Apply
+Next == Load \/ Mark \/ Check \/ Read \/ Hear \/ Withdraw \/ Start \/ Write \/ Apply
 
 Spec == Init /\ [][Next]_vars
 
-Marks == 0..(MaxWrites + 1)
+Marks == 0..(MaxWrites + 2)
 
 TypeOK ==
-    /\ clock \in Marks
+    /\ clock \in Marks /\ theirs \in Marks
     /\ withdrawn \in BOOLEAN /\ successor \in BOOLEAN
     /\ inflight \subseteq Marks /\ applied \subseteq Marks
     /\ pc \in {"idle", "loaded", "marked", "checked", "ready", "core", "done"}

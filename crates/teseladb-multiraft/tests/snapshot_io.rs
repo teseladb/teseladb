@@ -71,6 +71,7 @@ fn a_group_removed_while_its_snapshot_is_read_forgets_the_read() {
     assert!(node.core.group_ids().is_empty());
     assert!(node.core.store().group(G).is_none(), "the log forgot the group");
     assert!(!node.core.has_stopped_group());
+    c.ticks(1);
     assert_eq!(c.propose(f, b"x"), Err(OpError::GroupNotFound));
 }
 
@@ -89,7 +90,7 @@ fn a_snapshot_that_cannot_be_read_at_start_stops_its_group() {
     node.disk.inject_error(READ_OP, IoErrno::Io);
     let desc = GroupDesc { group: G, voters: vec![], learners: vec![] };
     node.core.create_group(desc, Appender::default()).unwrap();
-    c.settle();
+    c.ticks(1);
     assert!(c.nodes[&f].core.has_stopped_group());
     assert_eq!(c.sm(f).applied, 0, "nothing restored");
     assert_eq!(c.propose(f, b"x"), Err(OpError::Unavailable));

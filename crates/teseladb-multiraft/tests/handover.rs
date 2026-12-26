@@ -8,6 +8,7 @@ mod common;
 
 use common::*;
 use teseladb_multiraft::{CoreConfig, Durable, GroupDesc, MultiRaftCore, OpError, PeerFrame};
+use teseladb_raft::Role;
 use teseladb_raftlog::{CoreStore, Disk, IoErrno, MemDisk, StorageConfig};
 use teseladb_types::{GroupId, Nanos, NodeId};
 
@@ -132,6 +133,40 @@ fn a_group_handed_to_another_core_starts_knowing_its_leader() {
     let recovered = GroupDesc { group: G, voters: vec![], learners: vec![] };
     target.create_group(recovered, Appender::default()).unwrap();
     assert_eq!(target.status(G).unwrap().leader, l, "it starts knowing the leader");
+}
+
+/// A replica that led its term when it was handed to another core of its node stands there at once, as in a
+/// hand-over of that term to itself: the followers heard it a moment ago and vote all the same. Left to its election
+/// timeout, the range had no leader for 150 to 300 ms each time its leader changed core (293 ms in `fresh_cluster`,
+/// 25-12-2026, where every statement on its keys was told 14 times that the range had no leader).
+#[test]
+fn a_leader_handed_to_another_core_leads_there_without_waiting_for_its_election_timeout() {
+    let (mut c, l, _) = cluster_with(2);
+    let old = c.nodes.get_mut(&l).unwrap();
+    let term = old.core.status(G).unwrap().hard_state.term;
+    let imp = old.core.export_group(G).unwrap();
+    assert_eq!(imp.leader, Some((term, l)), "that it led goes with it");
+    let mut disk = MemDisk::new();
+    let (store, _) = CoreStore::recover(&StorageConfig::default(), 1, &mut disk).unwrap();
+    let mut target = MultiRaftCore::new(CoreConfig { core: 1, ..cfg(l.0) }, store, 9);
+    target.import_group(G, imp).unwrap();
+    run_disk(&mut target, &mut disk, &c);
+    assert_eq!(target.take_durable(), vec![Durable::Imported(G)]);
+    let recovered = GroupDesc { group: G, voters: vec![], learners: vec![] };
+    target.create_group(recovered, Appender::default()).unwrap();
+    // No tick passes: its request for votes goes and the votes come, through the core that had the group.
+    for _ in 0..4 {
+        run_disk(&mut target, &mut disk, &c);
+        for (to, frame) in target.drain_actions().send {
+            c.nodes.get_mut(&to).unwrap().core.on_peer_message(l, frame, c.now);
+        }
+        c.settle();
+        for (from, frame) in c.nodes.get_mut(&l).unwrap().core.take_strays() {
+            target.on_stray(from, frame, c.now);
+        }
+    }
+    let st = target.status(G).unwrap();
+    assert_eq!((st.role, st.hard_state.term), (Role::Leader, term + 1));
 }
 
 /// A core that held no group with the other nodes for a while neither pinged them nor heard from

@@ -50,7 +50,7 @@ use crate::logical::past::{self, At, Fixed};
 use crate::node::alone::{Alone, AloneTxn};
 use crate::node::databases;
 use crate::node::found::{self, Founder, Founding, Seed};
-use crate::node::leases::{self, ClusterLeases, CoreLeases};
+use crate::node::leases::{self, ClusterLeases, CoreLeases, Seat};
 use crate::node::queue::Queue;
 use crate::node::{self, Peers};
 use crate::stat::spi::SessionSpi;
@@ -104,8 +104,8 @@ pub struct Place {
     pub cluster: Rc<dyn Cluster>,
     /// The nodes.
     pub peers: Rc<dyn Peers>,
-    /// The number of the core among those of the cluster.
-    pub holder: u64,
+    /// The core among those of the cluster.
+    pub seat: Seat,
     /// Where the keys that the nodes share begin.
     pub root: Vec<u8>,
     /// What opens the files of the server.
@@ -143,7 +143,7 @@ impl Core {
             place.cluster.clone(),
             place.peers.clone(),
             source.clone(),
-            place.holder,
+            place.seat,
             place.root.clone(),
         ));
         let leases = Rc::new(Leases::new(host.clone()));

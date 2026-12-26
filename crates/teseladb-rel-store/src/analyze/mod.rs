@@ -298,11 +298,7 @@ fn analyze_as_owner(
         let source = RelStore::of(s)?.source;
         auto::note(&source.kv(s)?, source.at(s)?, space, changed)?;
     }
-    let txn = s.txn();
-    txn.command_counter_increment(s)?;
-    if !inherited || rel.kind == pg_class::RELKIND_PARTITIONED_TABLE {
-        report(s, rel.oid, Work::Analyze { auto: options.auto });
-    }
+    s.txn().command_counter_increment(s)?;
     if !inherited {
         let mut sizes = vec![(rel.oid, sample.total, Some(!rel.indexes.is_empty()))];
         for index in &indexes {
@@ -316,7 +312,12 @@ fn analyze_as_owner(
         update_relations(s, &sizes)?;
     } else if rel.kind == pg_class::RELKIND_PARTITIONED_TABLE {
         update_relations(s, &[(rel.oid, sample.total, Some(!rel.indexes.is_empty()))])?;
+    } else {
+        return Ok(());
     }
+    // Who is told reads how many rows there are.
+    s.txn().command_counter_increment(s)?;
+    report(s, rel.oid, Work::Analyze { auto: options.auto });
     Ok(())
 }
 

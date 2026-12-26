@@ -45,6 +45,20 @@ fn a_load_above_the_threshold_for_ten_seconds_cuts_at_the_median() {
     assert_eq!(load.cut(now, &key(0)), None);
 }
 
+/// The seconds counted above a threshold say nothing about another one; the same value again changes nothing.
+#[test]
+fn another_threshold_starts_the_count_again() {
+    let mut load = Load::new(100, 7);
+    let now = feed(&mut load, Nanos::ZERO, 9, 400, |i| key((i % 1000) as u32));
+    load.set_threshold(100);
+    let now = feed(&mut load, now, 2, 400, |i| key((i % 1000) as u32));
+    assert!(load.clone().cut(now, &key(0)).is_some(), "the same threshold");
+    load.set_threshold(200);
+    assert_eq!(load.clone().cut(now, &key(0)), None, "another one");
+    let now = feed(&mut load, now, 11, 400, |i| key((i % 1000) as u32));
+    assert!(load.cut(now, &key(0)).is_some(), "ten seconds above it");
+}
+
 #[test]
 fn a_quiet_second_starts_the_count_again() {
     let mut load = Load::new(100, 7);

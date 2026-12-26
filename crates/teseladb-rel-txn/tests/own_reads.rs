@@ -16,6 +16,9 @@ use teseladb_rel_txn::locks::Object;
 /// A key of the first range, and the interval with it alone.
 const A: &[u8] = b"\x01a";
 const SPAN: (&[u8], &[u8]) = (A, b"\x01b");
+/// How long a session says nothing until any other may undo its transaction. One without a record is heard of for the last
+/// time when what it wrote goes from the memory of the leader to the log, a second or a bit more after it wrote it.
+const SILENCE_MS: u64 = ABANDONED_AFTER_MS + 2_000;
 const NOWAIT: Waits =
     Waits { block: false, lock_timeout_ms: 0, deadlock_timeout_ms: 1_000, what: None, more: false };
 
@@ -75,7 +78,7 @@ fn a_read_of_one_that_was_undone_fails() {
     for (how, look) in LOOKS {
         let c = TestCluster::new();
         let mut t = writer(&c, "lost");
-        c.pass(ABANDONED_AFTER_MS + 1_000);
+        c.pass(SILENCE_MS);
         let mut other = Client::new(c.seat());
         assert_eq!(other.lock(&[A.to_vec()], LockMode::Update, NOWAIT).unwrap(), [true], "{how}");
         let mark = Mark::now(&*c, true).unwrap();
@@ -94,10 +97,11 @@ fn a_read_for_one_that_was_undone_fails() {
         let c = TestCluster::new();
         let mut t = writer(&c, "lost");
         let xid = t.xid().unwrap();
+        t.land_for_others().unwrap();
         let mut reader = Client::reader(c.seat(), xid, t.orders.clone());
         let mark = Mark::now(&*c, true).unwrap();
         assert_eq!(look(&mut reader, &mark).unwrap(), [b"lost"], "{how}");
-        c.pass(ABANDONED_AFTER_MS + 1_000);
+        c.pass(SILENCE_MS);
         let mut other = Client::new(c.seat());
         assert_eq!(other.lock(&[A.to_vec()], LockMode::Update, NOWAIT).unwrap(), [true], "{how}");
         let e = look(&mut reader, &mark).expect_err(how);
@@ -146,7 +150,7 @@ fn who_is_undone_while_a_node_does_not_answer_stops_waiting_for_it() {
     let undoes = {
         let c = c.clone();
         move || {
-            c.pass(ABANDONED_AFTER_MS + 1_000);
+            c.pass(SILENCE_MS);
             let mut other = Client::new(c.seat());
             assert_eq!(other.lock(&[A.to_vec()], LockMode::Update, NOWAIT).unwrap(), [true]);
         }

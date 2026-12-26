@@ -42,7 +42,9 @@ fn a_write_waiting_for_a_write_that_reads_its_keys_names_it() {
     let holder = "(pipelined false, uncertain: no, leader term 1) of write of range 7 reading its keys, key 0162, 1 keys";
     let named: Vec<&String> = waits.iter().filter(|w| w.starts_with(waiting)).collect();
     assert_eq!(named.len(), 1, "{waits:?}");
-    assert!(named[0].ends_with(holder), "{}", named[0]);
+    // And what that one waits for: the read of the block of its key.
+    let reading = " (1 waits for blocks; the reads asked before number 2 are not back, of 2 asked; last reads 2:0+1; ";
+    assert!(named[0].contains(&[holder, reading].concat()), "{}", named[0]);
     n.settle();
     assert!(n.host.idle());
     assert_eq!(n.get(B), Some(b"new".to_vec()));

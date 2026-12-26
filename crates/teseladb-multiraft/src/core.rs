@@ -4,6 +4,7 @@
 //! what `drain_actions` returns.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use teseladb_hlc::{ClockGuard, Hlc, LOGICAL_BITS, Next};
 
 use teseladb_raft::{
@@ -11,7 +12,7 @@ use teseladb_raft::{
     ProposeError, RaftConfig, RawNode, Ready, Role, Snapshot, Status,
 };
 use teseladb_raftlog::{
-    CoreStore, IoDone, IoOp, LogEntry, ReadToken, ReleaseProvider, SnapshotMeta, Ticket,
+    CoreStore, IoDone, IoOp, LogEntry, Part, ReadToken, ReleaseProvider, SnapshotMeta, Ticket,
     format::wal::EntryKind as WalKind,
 };
 use teseladb_types::{
@@ -25,6 +26,7 @@ use crate::error::OpError;
 use crate::frame::{
     GroupHeartbeat, PeerFrame, coalesce, expand_heartbeat_resps, expand_heartbeats,
 };
+use crate::joint::Joint;
 use crate::lease_clock::{own_minimum, read_cache_minimum};
 use crate::log_store::{
     GroupStore, decode_conf, encode_conf, hs_from_store, hs_to_store, refused_why, to_store,
@@ -32,9 +34,15 @@ use crate::log_store::{
 use crate::state_machine::{ApplyCtx, StateMachine};
 use crate::terms::TermRuns;
 
+mod clock;
+mod give_way;
 mod handover;
+mod joined;
 
+pub use clock::ClockTurn;
+pub use give_way::StopReads;
 pub use handover::{Durable, ExportBase, GroupImport};
+pub use joined::{JointEntry, JointPart};
 
 /// Identifier of an operation in progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -45,6 +53,14 @@ pub struct OpId(pub u64);
 pub enum Done<O> {
     /// The proposed entry was committed and applied here, with the state machine's output.
     Applied(O),
+    /// Every group of a joint commit was ready, and this one did its part ([`MultiRaftCore::join`]).
+    Joined {
+        /// Its entry in the log, which [`Done::Applied`] says afterwards that is applied. `None` for a group where the
+        /// commit writes nothing, which has nothing else to do.
+        index: Option<u64>,
+        /// The mark of the commit.
+        at: Hlc,
+    },
     /// The read may be served from the local state machine, which applied `index`.
     Read {
         /// Commit index at the moment of the read.
@@ -204,11 +220,19 @@ struct Group<S> {
     /// The term this replica leads and the cluster time it won it at, for a state machine with a
     /// read cache ([`StateMachine::read_cache_margin_ms`]).
     lease_mark: Option<(u64, Hlc)>,
+    /// What stops the reads other threads serve of what this replica leads (`give_way`).
+    stop_reads: Option<give_way::StopReads>,
+    /// How far the group was read, as the leader that told this replica to stand said.
+    told: Option<give_way::Told>,
     /// The index an export taken while the group runs starts from (007 FR-011): the log keeps
     /// the entries above it until the export leaves or is given up.
     export_hold: Option<u64>,
     /// Own proposals: index → (term, operation).
     proposals: BTreeMap<u64, (u64, OpId)>,
+    /// The joint commits it is ready for, which are not in its log yet (`joined`).
+    joined: Vec<joined::Joined>,
+    /// What the log has to know of the entries proposed and not handed to it that are parts of joint commits.
+    parts: Vec<Part>,
     /// ReadIndex reads: context → operation.
     reads: BTreeMap<u64, OpId>,
     /// Persistence tickets in flight, in order, with the messages that leave once each one is
@@ -313,6 +337,8 @@ enum Wait {
         /// When the entries went to the store, for the time they take to be durable (012
         /// FR-015).
         since: Nanos,
+        /// Whether some of them are parts of joint commits.
+        joint: bool,
     },
     Install {
         group: GroupId,
@@ -446,6 +472,12 @@ pub struct MultiRaftCore<S: StateMachine> {
     /// group that is closed and opened again, and comes with one handed over from another core.
     led: BTreeMap<GroupId, Led>,
     ops: BTreeMap<OpId, Op>,
+    /// The groups that are ready for a joint commit that is not in their log yet.
+    joined: BTreeSet<GroupId>,
+    /// The joint commits this core completed or refused ([`MultiRaftCore::take_decided`]).
+    decided: Vec<Arc<Joint>>,
+    /// Why the node has to stop ([`MultiRaftCore::must_stop`]).
+    broken: Option<String>,
     next_op: u64,
     next_ctx: u64,
     next_forward: u64,
@@ -499,8 +531,8 @@ pub struct MultiRaftCore<S: StateMachine> {
     /// When this core last ticked: a gap past [`PING_EVERY`] is time it did not run, which does
     /// not count toward its peers' silence ([`MultiRaftCore::discount_held_up`]).
     last_tick: Option<Nanos>,
-    /// The peers of this core's groups at its last tick: one that was not starts its silence
-    /// count anew ([`MultiRaftCore::ping_and_suspect`]).
+    /// The nodes this core pings: the peers of its groups at its last tick, and those it met since
+    /// ([`MultiRaftCore::meet`]).
     peers_last: BTreeSet<NodeId>,
     /// When this core next tells its peers it is alive.
     next_ping: Nanos,
@@ -511,6 +543,10 @@ pub struct MultiRaftCore<S: StateMachine> {
     wall_ms: u64,
     /// The local clock rule (005 FR-006).
     clock_rule: ClockGuard,
+    /// The rule put this core aside: what it last acted on.
+    aside: bool,
+    /// The changes of that until the host takes them ([`MultiRaftCore::take_clock_turns`]).
+    clock_turns: VecDeque<ClockTurn>,
     /// Attempts to hand over a leadership while the clock is out of margin.
     aside_turn: usize,
     /// Hand-over steps durable and not yet taken (007 FR-011).
@@ -538,13 +574,14 @@ pub struct MultiRaftCore<S: StateMachine> {
     born_standing: BTreeMap<GroupId, u32>,
 }
 
-/// The ticks the half of a cut stands for election again and again on the node that cut it, as
-/// long as the election timeout's lower bound (`RaftConfig::election_ticks_min`): the other
-/// replicas create the half when they apply the cut, a moment after this one, and drop the votes
-/// asked before (007 SC-002). Past it, the election timeout goes on as for any group.
+/// The ticks the half of a cut asks for votes again and again on the node that cut it, as long as
+/// the election timeout's lower bound (`RaftConfig::election_ticks_min`): the other replicas
+/// create the half when they apply the cut, a moment after this one, and drop the requests that
+/// came before (007 SC-002). Past it, the election timeout goes on as for any group.
 pub const BORN_STAND_TICKS: u32 = 15;
 
-/// The ticks between two stands of such a half: a vote's answer has one tick to come.
+/// The ticks between two requests of such a half, all of them in the term of the first: the votes
+/// on their way count however long the disks take to write them.
 pub const BORN_STAND_EVERY: u32 = 2;
 
 /// Leader changes a core keeps while its host does not take them: the oldest go first.
@@ -562,6 +599,13 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// dropped link, and the node's log says so.
     pub fn take_silenced(&mut self) -> Vec<(NodeId, Nanos)> {
         core::mem::take(&mut self.silenced)
+    }
+
+    /// Whether a node of this core's groups does not answer: its connection dropped, or it has been silent for
+    /// [`SILENT_AFTER`], and nothing came from it since.
+    #[must_use]
+    pub fn is_unreachable(&self, node: NodeId) -> bool {
+        self.unreachable.contains(&node)
     }
 
     /// The node this core belongs to.
@@ -598,6 +642,9 @@ impl<S: StateMachine> MultiRaftCore<S> {
             rng: Rng::new(seed),
             groups: BTreeMap::new(),
             ops: BTreeMap::new(),
+            joined: BTreeSet::new(),
+            decided: Vec::new(),
+            broken: None,
             next_op: 1,
             next_ctx,
             next_forward,
@@ -635,6 +682,8 @@ impl<S: StateMachine> MultiRaftCore<S> {
             now: Nanos::ZERO,
             wall_ms: 0,
             clock_rule: ClockGuard::default(),
+            aside: false,
+            clock_turns: VecDeque::new(),
             aside_turn: 0,
             durable: Vec::new(),
             strays: Vec::new(),
@@ -747,25 +796,30 @@ impl<S: StateMachine> MultiRaftCore<S> {
         }
     }
 
-    /// Whether this core's replica of `parent` leads, with its lease, the term of entry `cut`.
+    /// Whether this core's replica of `parent` leads, with its lease, the term of entry `cut`, which its log may have let
+    /// go of: the range takes a snapshot past a cut at once.
     fn leads_cut(&self, parent: GroupId, cut: u64) -> bool {
-        let (Some(pg), Some(plog)) = (self.groups.get(&parent), self.store.group(parent)) else {
-            return false;
-        };
+        let Some(pg) = self.groups.get(&parent) else { return false };
         let st = pg.raw.status(&GroupStore::new(&self.store, parent));
         st.role == Role::Leader
             && pg.raw.can_lease_read(self.now)
-            && plog.term(cut) == Some(st.hard_state.term)
+            && self.term_of(parent, cut) == Some(st.hard_state.term)
     }
 
-    /// The half of a cut `g` stands for election (see [`BORN_STAND_TICKS`]).
+    /// The term of entry `index` of `g`: from its log, or below its snapshot from the terms that one carries.
+    fn term_of(&self, g: GroupId, index: u64) -> Option<u64> {
+        let grp = self.groups.get(&g)?;
+        GroupStore::new(&self.store, g).term(index).ok().or_else(|| grp.terms.term_of(index))
+    }
+
+    /// The half of a cut `g` stands for election, or asks again for its votes (see [`BORN_STAND_TICKS`]).
     fn stand_born(&mut self, g: GroupId) {
         let Some(grp) = self.groups.get_mut(&g) else { return };
-        grp.raw.campaign_now(&GroupStore::new(&self.store, g), &mut self.rng);
+        grp.raw.stand_again(&GroupStore::new(&self.store, g), &mut self.rng);
         self.drive(g);
     }
 
-    /// At each tick, the halves of cuts that still have no leader stand again, every
+    /// At each tick, the halves of cuts that still have no leader ask again, every
     /// [`BORN_STAND_EVERY`] ticks, for at most [`BORN_STAND_TICKS`].
     fn stand_born_again(&mut self) {
         if self.born_standing.is_empty() {
@@ -806,18 +860,22 @@ impl<S: StateMachine> MultiRaftCore<S> {
         let view = GroupStore::new(&self.store, g);
         let mut raw = RawNode::new(self.raft_cfg(), g, conf, hs, &view, &mut self.rng);
         raw.set_permanent_learners(&self.permanent);
-        // A single replica leads without waiting for the election timeout.
-        if single {
-            raw.campaign_now(&view, &mut self.rng);
-        } else if let Some((term, leader)) = self.known_leaders.remove(&g) {
-            raw.know_leader(term, leader);
-        }
         // A log of its own under a state machine with nothing of the range: the founder of a group
         // applies its first entries from a log created now, never from one it had before. A sole
         // voter is not held back: no other replica can send it a snapshot, nor have given one past
         // a cut to its parent, so its log is the range's whole history and it applies it.
         let log_without_data = recovered && !single && sm.needs_snapshot();
         raw.set_awaiting_snapshot(log_without_data);
+        // A single replica leads without waiting for the election timeout, and so does the one that
+        // led when another core of this node handed it over (005 FR-042).
+        if single {
+            raw.campaign_now(&view, &mut self.rng);
+        } else if let Some((term, leader)) = self.known_leaders.remove(&g) {
+            match leader == self.cfg.node_id {
+                true => _ = raw.lead_again(term, &view, &mut self.rng),
+                false => raw.know_leader(term, leader),
+            }
+        }
         let loading = snap_index > 0;
         if loading {
             let (_, token) = self.store.load_snapshot(g).expect("a group with a snapshot index");
@@ -841,8 +899,12 @@ impl<S: StateMachine> MultiRaftCore<S> {
             last_mark: Hlc { physical: 0, logical: 0 },
             marked: None,
             lease_mark: None,
+            stop_reads: None,
+            told: None,
             export_hold: None,
             proposals: BTreeMap::new(),
+            joined: Vec::new(),
+            parts: Vec::new(),
             reads: BTreeMap::new(),
             persisting: VecDeque::new(),
             snap_index,
@@ -861,9 +923,8 @@ impl<S: StateMachine> MultiRaftCore<S> {
 
     /// Removes a group from this core and its log; its operations end with `GroupNotFound`.
     pub fn remove_group(&mut self, g: GroupId) -> Result<(), OpError> {
-        if self.groups.remove(&g).is_none() {
-            return Err(OpError::GroupNotFound);
-        }
+        let grp = self.groups.remove(&g).ok_or(OpError::GroupNotFound)?;
+        self.give_up_joined(g, grp.joined, "it was removed");
         // Refused only if the core stopped: the group is gone from this core anyway.
         if let Some(t) = self.forget_group(g) {
             self.waits.insert(t, Wait::Nothing);
@@ -920,6 +981,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
     fn close_refused(&self, g: GroupId, grp: &Group<S>) -> bool {
         grp.loading
             || (grp.installing && grp.parked.is_none())
+            || !grp.joined.is_empty()
             || grp.own.is_some()
             || grp.pending_snap.is_some()
             || self.waits.values().any(|w| w.group() == Some(g))
@@ -968,88 +1030,17 @@ impl<S: StateMachine> MultiRaftCore<S> {
         }
     }
 
-    /// The mark of a read served now (005 FR-006, FR-009): from the wall clock the clock rule
-    /// checked at the last tick; `None` while the clock is out of margin or the mark has to wait.
-    pub fn read_mark(&self, now: Nanos) -> Option<Hlc> {
-        if !self.clock_rule.in_margin(now) {
-            return None;
-        }
-        // With other voters, no mark while no other clock vouches for this one (005 FR-006): a
-        // read's mark goes into the clock like a write's.
-        let others = self.groups.values().any(|g| g.raw.conf().voters.len() > 1);
-        if others && !self.clock_rule.vouched(now) {
-            return None;
-        }
-        match self.cfg.clock.0.now(self.wall_ms) {
-            Next::Mark(ts) => Some(ts),
-            Next::WaitUntil(_) | Next::AboveBound => None,
-        }
-    }
-
-    /// Whether this node's clock reached mark `at` while it may give out marks (005 FR-006,
-    /// FR-032): in margin, vouched for when there are other voters, and with the bound on disk
-    /// above it, as [`MultiRaftCore::read_mark`] requires of the mark of a read served now. A read
-    /// at `at` is then at or below that mark. The round that confirms its leadership leaves
-    /// after this, so its frames carry a clock at or above `at` to the voters, which hand it to
-    /// whoever leads next: that leader's read cache starts above its own clock, and so above
-    /// `at` (`ReadAt` of `spec/tla/HlcLease.tla`). A node that restarts starts its clock above
-    /// the bound. It takes no mark from the clock.
-    pub fn clock_reached(&self, at: Hlc, now: Nanos) -> bool {
-        let clock = &self.cfg.clock.0;
-        if !clock.reached(at) || !clock.covered() || !self.clock_rule.in_margin(now) {
-            return false;
-        }
-        let others = self.groups.values().any(|g| g.raw.conf().voters.len() > 1);
-        !others || self.clock_rule.vouched(now)
-    }
-
     /// Whether a read of `g` with the lease could be served at monotonic time `at` (005 FR-028):
     /// this replica leads it, its clock is in margin and vouched, and the lease covers `at`, as
     /// [`MultiRaftCore::read`] and [`MultiRaftCore::read_mark`] check when a read arrives. The host
     /// asks it for now and for the end of what it publishes.
     pub fn lease_readable(&self, g: GroupId, at: Nanos) -> bool {
-        let Some(grp) = self.groups.get(&g) else { return false };
-        let others = self.groups.values().any(|g| g.raw.conf().voters.len() > 1);
-        self.clock_rule.in_margin(at)
-            && (!others || self.clock_rule.vouched(at))
-            && grp.raw.can_lease_read(at)
+        self.clock_serves(at) && self.lease_covers(g, at)
     }
 
-    /// Group 0's `ClockReport` (005 FR-006): this node's offset from the median of the voters.
-    /// Out of margin, the node hands over its leaderships at once.
-    pub fn on_clock_report(&mut self, offset_ms: i64, now: Nanos) {
-        self.clock_rule.report(offset_ms, now);
-        self.say_clock(now);
-        self.apply_clock_rule(now);
-    }
-
-    /// The clock rule (005 FR-006): out of margin, no group of this node campaigns and the
-    /// leadership of each one it leads goes to another voter, a different one on each attempt in
-    /// case that voter may not lead either.
-    fn apply_clock_rule(&mut self, now: Nanos) {
-        let ok = self.clock_rule.in_margin(now);
-        let me = self.cfg.node_id;
-        let ids: Vec<GroupId> = self.groups.keys().copied().collect();
-        for g in ids {
-            let grp = self.groups.get_mut(&g).expect("listed");
-            // A replica that waits for a snapshot lacks the data of its log's start (a range
-            // born on a node that did not apply its parent's cut): leading, it would serve what
-            // an older life of the range left on its disk. It still votes and follows.
-            grp.raw.set_may_lead(ok && !grp.sm.needs_snapshot());
-            let view = GroupStore::new(&self.store, g);
-            if ok || grp.stopped || grp.raw.status(&view).role != Role::Leader {
-                continue;
-            }
-            let others: Vec<NodeId> =
-                grp.raw.conf().voters.iter().copied().filter(|&v| v != me).collect();
-            if others.is_empty() {
-                continue;
-            }
-            self.aside_turn = self.aside_turn.wrapping_add(1);
-            let to = others[self.aside_turn % others.len()];
-            grp.raw.transfer_leader(to, &view);
-            self.drive(g);
-        }
+    /// What [`MultiRaftCore::lease_readable`] asks of group `g`: this replica leads it and its lease covers `at`.
+    pub fn lease_covers(&self, g: GroupId, at: Nanos) -> bool {
+        self.groups.get(&g).is_some_and(|grp| grp.raw.can_lease_read(at))
     }
 
     /// Hands the leadership of `g` to voter `to` (007 FR-010, the balancer's leader moves): once
@@ -1068,6 +1059,12 @@ impl<S: StateMachine> MultiRaftCore<S> {
         grp.raw.transfer_leader(to, &view);
         self.drive(g);
         true
+    }
+
+    /// Whether this replica puts nothing more in the log of `g` for now, even if it leads it, because the range changes
+    /// hands: Raft is handing its leadership to another voter, or its state machine halted (007 FR-011).
+    pub fn takes_no_proposals(&self, g: GroupId) -> bool {
+        self.groups.get(&g).is_some_and(|grp| grp.raw.is_transferring() || grp.sm.halted())
     }
 
     /// Proposes an entry whose mark is above `floor` (the reads of its keys, 005 FR-004):
@@ -1108,12 +1105,25 @@ impl<S: StateMachine> MultiRaftCore<S> {
         #[cfg(not(teseladb_bug = "hlc_regress_restart"))]
         clock.update(grp.last_mark);
         clock.update(floor);
-        let ts = match clock.now(wall) {
-            Next::Mark(ts) => ts,
-            // The sequence of the millisecond ran out, or the mark would reach the bound on disk
-            // before its renewal is written: the proposal comes back later (D-003, FR-003).
-            Next::WaitUntil(_) | Next::AboveBound => return Err(OpError::Overloaded.into()),
+        let ts = loop {
+            let ts = match clock.now(wall) {
+                Next::Mark(ts) => ts,
+                // The sequence of the millisecond ran out, or the mark would reach the bound on disk
+                // before its renewal is written: the proposal comes back later (D-003, FR-003).
+                Next::WaitUntil(_) | Next::AboveBound => return Err(OpError::Overloaded.into()),
+            };
+            // First the mark and then the joint commits (033 FR-022): one that is not complete yet will have a later one.
+            // One that is may have an earlier one, and then it goes before and this entry takes another mark.
+            // Faulty variant: this entry goes before whatever there is.
+            match self.enter_joined(g) {
+                _ if cfg!(teseladb_bug = "joint_goes_before") => break ts,
+                Some(false) => break ts,
+                Some(true) => {}
+                None => return Err(OpError::Overloaded.into()),
+            }
         };
+        let grp = usable(&mut self.groups, g)?;
+        let view = GroupStore::new(&self.store, g);
         let payload = build(ts).map_err(ProposeAt::Build)?;
         let data = envelope::encode(ts, &payload);
         if data.len() > max_entry {
@@ -1143,6 +1153,10 @@ impl<S: StateMachine> MultiRaftCore<S> {
         now: Nanos,
     ) -> Result<OpId, OpError> {
         self.now = now;
+        // It promised its part of a joint commit as the only replica of the group.
+        if self.has_joined(g) {
+            return Err(OpError::Busy);
+        }
         let grp = usable(&mut self.groups, g)?;
         let view = GroupStore::new(&self.store, g);
         let id = grp.raw.propose_conf_change(cc, &view).map_err(|e| match e {
@@ -1392,8 +1406,9 @@ impl<S: StateMachine> MultiRaftCore<S> {
                 self.drive(g);
             }
         }
-        let late: Vec<OpId> =
-            self.ops.iter().filter(|(_, o)| o.deadline <= now).map(|(id, _)| *id).collect();
+        self.step_joined(now);
+        let late = self.ops.iter().filter(|(_, o)| o.deadline <= now).map(|(id, _)| *id);
+        let late: Vec<OpId> = late.filter(|id| !self.is_joined(*id)).collect();
         for id in late {
             self.finish(id, Err(OpError::Timeout));
         }
@@ -1423,10 +1438,10 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// Node-level liveness between quiet groups (005 FR-016). A quiescent group's leader sends no
     /// heartbeats, and only a dropped connection used to tell its followers that it was gone; a
     /// partition that drops packets closes no connection, and the group never elected again.
-    /// Every [`PING_EVERY`] this core sends each peer of its groups an empty `Heartbeats` frame;
-    /// a peer not heard from in [`SILENT_AFTER`] is suspect: the quiescent followers of a group it
-    /// leads wake (and campaign if they still do not hear from it), and requests forwarded to it
-    /// end at once until it is heard from again.
+    /// Every [`PING_EVERY`] this core sends each peer of its groups a `Ping`; a peer not heard from
+    /// in [`SILENT_AFTER`] is suspect: the quiescent followers of a group it leads wake (and
+    /// campaign if they still do not hear from it), and requests forwarded to it end at once until
+    /// it is heard from again.
     fn ping_and_suspect(&mut self, now: Nanos) {
         let me = self.cfg.node_id;
         let mut peers = BTreeSet::new();
@@ -1434,24 +1449,15 @@ impl<S: StateMachine> MultiRaftCore<S> {
             let conf = grp.raw.conf();
             peers.extend(conf.voters.iter().chain(&conf.learners).copied().filter(|n| *n != me));
         }
-        for p in &peers {
-            // A peer starts counting from when this core has it again: while no group of this core
-            // had it, the core pinged it not and was maybe pinged by no core of it, so the last
-            // frame before then says nothing (a range that came back to this core found its live
-            // peers silent at once).
-            let fresh = !self.peers_last.contains(p);
-            let at = self.heard.entry(*p).or_insert(now);
-            if fresh {
-                *at = (*at).max(now);
-            }
-        }
         if now >= self.next_ping {
             self.next_ping = now + PING_EVERY;
-            let hlc = self.cfg.clock.0.peek();
-            for p in &peers {
-                let beat = PeerFrame::Heartbeats { wall_ms: self.wall_ms, hlc, beats: Vec::new() };
-                self.frames.push((*p, beat));
+            let known: Vec<NodeId> = peers.intersection(&self.peers_last).copied().collect();
+            for p in known {
+                self.ping(p, now);
             }
+        }
+        for p in &peers {
+            self.meet(*p, now);
         }
         let silent: BTreeSet<NodeId> = peers
             .iter()
@@ -1480,21 +1486,6 @@ impl<S: StateMachine> MultiRaftCore<S> {
                 self.drive(g);
             }
         }
-    }
-
-    /// The peers of this core's groups not heard from in [`SILENT_AFTER`] at `now`, which is longer than a group's
-    /// election timeout: suspect, as [`Self::ping_and_suspect`] holds them. Every core pings the peers of its groups
-    /// every [`PING_EVERY`], quiescent or not, so a peer that is alive is heard from; one whose process hangs with its
-    /// connections open is not.
-    #[must_use]
-    pub fn silent_peers(&self, now: Nanos) -> Vec<NodeId> {
-        self.silent_peers_iter(now).collect()
-    }
-
-    /// [`Self::silent_peers`] in order, read without allocating: what a caller that asks on every tick walks (025
-    /// FR-084).
-    pub fn silent_peers_iter(&self, now: Nanos) -> impl Iterator<Item = NodeId> + '_ {
-        self.heard.iter().filter(move |(_, at)| **at + SILENT_AFTER <= now).map(|(node, _)| *node)
     }
 
     fn retry_reads(&mut self) {
@@ -1531,41 +1522,6 @@ impl<S: StateMachine> MultiRaftCore<S> {
         }
     }
 
-    /// The HLC of a forwarded request or answer moves this node's clock past it (005 FR-003): the
-    /// request runs, or the answer is read, above every mark its sender gave out.
-    fn receive_clock(&mut self, hlc: Option<Hlc>) {
-        // Faulty variant `hlc_regress_restart`: the clock takes no mark it receives.
-        #[cfg(not(teseladb_bug = "hlc_regress_restart"))]
-        if let Some(h) = hlc {
-            self.cfg.clock.0.hear(h);
-        }
-        #[cfg(teseladb_bug = "hlc_regress_restart")]
-        let _ = hlc;
-    }
-
-    /// The clocks of a frame from `from`: its HLC moves this node's clock past it (005 FR-003);
-    /// its wall clock is a sample for the clock rule (FR-006) only from a voter of one of this
-    /// core's groups, as the median is the voters'.
-    fn observe_clock(&mut self, from: NodeId, wall_ms: u64, hlc: Hlc, now: Nanos) {
-        // Faulty variant `hlc_regress_restart`: the clock takes no mark it receives, from an
-        // entry or from a frame.
-        #[cfg(not(teseladb_bug = "hlc_regress_restart"))]
-        self.cfg.clock.0.hear(hlc);
-        #[cfg(teseladb_bug = "hlc_regress_restart")]
-        let _ = hlc;
-        if self.groups.values().any(|g| g.raw.conf().voters.contains(&from)) {
-            self.clock_rule.observe(from, wall_ms, self.wall_ms, now);
-        }
-        // Its flight (012 FR-015); a clock of 0 is not known yet and says nothing.
-        if wall_ms != 0 && self.wall_ms != 0 {
-            let flight_ms = self.wall_ms.saturating_sub(wall_ms);
-            teseladb_stages::record(
-                teseladb_stages::Stage::PeerFrameFlight,
-                flight_ms.saturating_mul(1_000_000),
-            );
-        }
-    }
-
     /// A frame from another node.
     pub fn on_peer_message(&mut self, from: NodeId, frame: PeerFrame, now: Nanos) {
         self.now = now;
@@ -1585,6 +1541,10 @@ impl<S: StateMachine> MultiRaftCore<S> {
             PeerFrame::HeartbeatResps { wall_ms, hlc, resps } => {
                 self.observe_clock(from, wall_ms, hlc, now);
                 self.step_all(from, (wall_ms, hlc), expand_heartbeat_resps(from, me, &resps));
+            }
+            PeerFrame::Ping { wall_ms, hlc, seen_ms, asks } => {
+                self.observe_clock(from, wall_ms, hlc, now);
+                self.hear_ping(from, seen_ms, asks, now);
             }
             PeerFrame::SnapshotChunk(c) if self.stray(c.group) => {
                 self.keep_stray(from, PeerFrame::SnapshotChunk(c));
@@ -1782,6 +1742,8 @@ impl<S: StateMachine> MultiRaftCore<S> {
             }
             return;
         }
+        self.hear_how_far(g, &m);
+        let grp = self.groups.get_mut(&g).expect("looked up above");
         // A misaddressed message or one from ourselves is dropped: it does not belong to this
         // group's conversation.
         let _ = grp.raw.step(m, &GroupStore::new(&self.store, g), &mut self.rng);
@@ -1838,10 +1800,13 @@ impl<S: StateMachine> MultiRaftCore<S> {
             let Some(w) = self.waits.remove(&t) else { continue };
             // An error stops the store (fail-stop): nothing that depends on it is acknowledged.
             if r.is_err() {
+                if let Wait::Persist { group, joint: true, .. } = w {
+                    self.cannot_join(group, "its log failed");
+                }
                 continue;
             }
             match w {
-                Wait::Persist { group, number, last, last_term, since } => {
+                Wait::Persist { group, number, last, last_term, since, joint: _ } => {
                     teseladb_stages::record(
                         teseladb_stages::Stage::LogAppendToDurable,
                         self.now.0.saturating_sub(since.0),
@@ -1976,6 +1941,9 @@ impl<S: StateMachine> MultiRaftCore<S> {
                 (t == term).then_some((mark, index))
             };
             send = coalesce(self.cfg.node_id, out, self.wall_ms, hlc, &closed);
+            for (to, _) in &send {
+                self.meet(*to, self.now);
+            }
             send.append(&mut self.frames);
         }
         Actions {
@@ -2010,9 +1978,13 @@ impl<S: StateMachine> MultiRaftCore<S> {
         let lease_ms = self.cfg.raft.lease_dur.0.div_ceil(1_000_000);
         // A replica whose node served every read of the group's keys so far has no other clock
         // to cover (FR-005): the margin and the lease are for a previous leader on another node.
-        let minimum = match own {
-            true => own_minimum(clock.peek()),
-            false => {
+        // Nor has one that took over from the leader of the term before, which read nothing more after it said how far.
+        let term = grp.raw.status(&GroupStore::new(&self.store, g)).hard_state.term;
+        let told = give_way::above_what_was_told(grp.told.take(), term, clock.peek());
+        let minimum = match (own, told) {
+            (true, _) => own_minimum(clock.peek()),
+            (false, Some(read)) => own_minimum(read),
+            (false, None) => {
                 let heard = clock.heard_ms();
                 read_cache_minimum(heard, clock.peek(), self.wall_ms, (lease_ms, margin))
             }
@@ -2024,7 +1996,6 @@ impl<S: StateMachine> MultiRaftCore<S> {
         // reads the previous one served.
         #[cfg(not(teseladb_bug = "write_below_read"))]
         clock.update(minimum);
-        let term = grp.raw.status(&GroupStore::new(&self.store, g)).hard_state.term;
         grp.lease_mark = Some((term, lease));
         // From now on the reads of its keys are this node's, while its log ends in this term.
         self.led.insert(g, Led { term, parent: None });
@@ -2141,13 +2112,17 @@ impl<S: StateMachine> MultiRaftCore<S> {
             for op in std::mem::take(&mut grp.reads).into_values() {
                 self.finish(op, Err(OpError::NotLeader { hint: s.leader }));
             }
+            let parts = std::mem::take(&mut self.groups.get_mut(&g).expect("group").joined);
+            self.give_up_joined(g, parts, "it leads no more");
         }
         let snapshot_to: Vec<NodeId> =
             rd.messages.iter().filter(|m| m.ty == MessageType::SnapshotReq).map(|m| m.to).collect();
         let refused: Vec<NodeId> =
             snapshot_to.into_iter().filter(|to| !self.start_snapshot_send(g, *to)).collect();
         let sent = |m: &Message| m.ty != MessageType::SnapshotReq || !refused.contains(&m.to);
-        self.outbox.extend(rd.messages.into_iter().filter(sent).map(|m| (g, m)));
+        let mut messages = rd.messages;
+        self.tell_how_far(g, &mut messages);
+        self.outbox.extend(messages.into_iter().filter(sent).map(|m| (g, m)));
         let entries: Vec<LogEntry> = rd.entries_to_persist.iter().map(to_store).collect();
         let replaced = self.groups.get_mut(&g).expect("group").replaced_hs.take();
         let hs = rd.hard_state.as_ref().map(hs_to_store).or(replaced);
@@ -2379,7 +2354,14 @@ impl<S: StateMachine> MultiRaftCore<S> {
             self.nothing_to_persist(g, number, after);
         } else if !entries.is_empty() || hs.is_some() {
             grp.unwritten_hs = None;
-            let t = match self.store.append_raft(g, &entries, hs, Durability::Strict) {
+            // A proposal is handed to the log as it is made: these are of entries that go now.
+            let parts = std::mem::take(&mut grp.parts);
+            let appended = match parts.is_empty() {
+                true => self.store.append_raft(g, &entries, hs, Durability::Strict),
+                false => self.store.append_joint(g, &entries, hs, &parts),
+            };
+            let joint = !parts.is_empty();
+            let t = match appended {
                 Ok(t) => t,
                 // Disk full or store stopped: nothing is persisted or answered, and the group
                 // stops before an answer that depends on these entries can leave. The reason
@@ -2387,6 +2369,9 @@ impl<S: StateMachine> MultiRaftCore<S> {
                 // nothing in the node's log to tell a full disk from entries that do not follow.
                 Err(e) => {
                     let why = refused_why(&e, &entries, self.store.group(g));
+                    if joint {
+                        self.cannot_join(g, &why);
+                    }
                     self.stop(g, why);
                     return false;
                 }
@@ -2397,7 +2382,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
             let last_term = log.term(last).unwrap_or(0);
             grp.persisting.push_back((t, after));
             let since = self.now;
-            self.waits.insert(t, Wait::Persist { group: g, number, last, last_term, since });
+            self.waits.insert(t, Wait::Persist { group: g, number, last, last_term, since, joint });
         } else {
             self.nothing_to_persist(g, number, after);
         }
@@ -2493,7 +2478,10 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// Stops a group: no ticks, messages, proposals or reads until the node restarts. Why goes
     /// to [`Self::take_stops`], for the embedder's log.
     fn stop(&mut self, g: GroupId, why: String) {
-        self.groups.get_mut(&g).expect("a group of this core").stopped = true;
+        let grp = self.groups.get_mut(&g).expect("a group of this core");
+        grp.stopped = true;
+        let parts = std::mem::take(&mut grp.joined);
+        self.give_up_joined(g, parts, &why);
         self.stops.push((g, why));
         self.fail_group(g, OpError::Unavailable);
     }
@@ -2941,12 +2929,6 @@ impl<S: StateMachine> MultiRaftCore<S> {
         self.groups.get(&g).map(|grp| grp.read_counts)
     }
 
-    /// This node's clock minus the median clock of the voters it heard in the last second, if it
-    /// heard any (005 FR-006, FR-022).
-    pub fn clock_offset(&self, now: Nanos) -> Option<i64> {
-        self.clock_rule.offset(now)
-    }
-
     /// Wakes group `g` from quiescence when this replica leads it: a quiescent leader holds no
     /// lease, so the reads served on other threads with it (005 FR-028) would go back to the core.
     /// `true` if it was quiescent.
@@ -3093,6 +3075,10 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// carry `c` with the last index of the log now. `false` if this replica does not lead `g` or
     /// its lease ran out.
     pub fn set_closed(&mut self, g: GroupId, c: Hlc) -> bool {
+        // A joint commit that is complete may have a mark at or below this one (033 FR-022).
+        if self.enter_joined(g).is_none() {
+            return false;
+        }
         let Some(grp) = self.groups.get_mut(&g) else { return false };
         let st = grp.raw.status(&GroupStore::new(&self.store, g));
         // Only within its lease: a follower elects another leader only once it ran out, and that
@@ -3138,7 +3124,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
         if index == 0 || index > grp.raw.status(&store).persisted {
             return None;
         }
-        store.term(index).ok().or_else(|| grp.terms.term_of(index))
+        self.term_of(g, index)
     }
 
     /// The index of the last entry `g` applied and the terms of its log up to it, as runs
@@ -3252,58 +3238,6 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// applied): only a restart brings it back.
     pub fn has_stopped_group(&self) -> bool {
         self.groups.values().any(|g| g.stopped)
-    }
-
-    /// The clock part of a tick (H-044): the time and the wall clock read now, checked for a jump
-    /// (005 FR-007), the HLC raised to the highest time read in margin and the lease's clock. A
-    /// core that wakes from rest runs it before its work instead of a whole tick, so that every
-    /// mark still comes from a wall clock read and checked in that instant, and the groups' duties
-    /// wait for the next tick.
-    pub fn on_wake(&mut self, now: Nanos, wall_ms: u64) {
-        self.now = now;
-        self.wall_ms = wall_ms;
-        self.clock_rule.tick(now, wall_ms);
-        // The HLC is not below the highest time the node read while in margin (005 FR-005,
-        // FR-006), so the bound on disk covers that time across a restart: a node whose wall
-        // clock went back waits to pass it also after a restart.
-        self.cfg.clock.0.update(Hlc { physical: self.clock_rule.peak_ms(), logical: 0 });
-        self.say_clock(now);
-        self.apply_clock_rule(now);
-        self.keep_lease_clock();
-    }
-
-    /// Leaves what the rule says of the wall clock where the node's other threads find it (005 FR-006).
-    fn say_clock(&self, now: Nanos) {
-        let others = self.groups.values().any(|g| g.raw.conf().voters.len() > 1);
-        let says = self.clock_rule.says(now, others);
-        self.cfg.clock.0.say(self.cfg.core, says, now, self.wall_ms);
-    }
-
-    /// The node's clock.
-    pub fn node_clock(&self) -> &crate::NodeClock {
-        &self.cfg.clock
-    }
-
-    /// The wall clock read at the start of a turn with work (005 FR-032): what the turn stamps,
-    /// and what it compares the marks of its reads with, comes from this reading and not from
-    /// the last tick's, up to a tick old. The marks of a node come from an HLC that its other
-    /// threads move with the wall clock they read; a read at one of them waited here for the
-    /// core's next tick. The rule checks the reading as a tick does, so a jump is seen at once
-    /// (FR-007); the groups follow a verdict that changed, and the rest of their duties and the
-    /// lease's clock wait for the tick.
-    pub fn on_clock(&mut self, now: Nanos, wall_ms: u64) {
-        self.now = now;
-        // The log store counts the waits of its batches from its own clock (012 FR-015):
-        // without the turn's reading it kept that of its last poll, a turn earlier.
-        self.store.on_tick(now);
-        let was = self.clock_rule.in_margin(now);
-        self.wall_ms = wall_ms;
-        self.clock_rule.tick(now, wall_ms);
-        self.cfg.clock.0.update(Hlc { physical: self.clock_rule.peak_ms(), logical: 0 });
-        if self.clock_rule.in_margin(now) != was {
-            self.say_clock(now);
-            self.apply_clock_rule(now);
-        }
     }
 
     /// Whether every group of the core is quiescent or stopped: nothing moves until something

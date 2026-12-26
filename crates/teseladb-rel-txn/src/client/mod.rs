@@ -2,10 +2,12 @@
 //! ends. It knows nothing of the session: the levels of isolation and the blocks are above it.
 
 pub(crate) mod attempt;
+mod flying;
 pub mod ids;
 mod mark;
 pub mod orders;
 mod prepared;
+mod pulse;
 mod read;
 pub mod reads;
 pub mod stamps;
@@ -26,19 +28,20 @@ use teseladb_range::rows::{RowEnd, RowOp, RowReply, Span, Undone};
 use teseladb_rel_core::error::{SqlError, SqlResult};
 use teseladb_rel_core::services::SchemaInUse;
 use teseladb_rel_core::states;
-use teseladb_txn::record::{HEARTBEAT_EVERY_MS, Spans};
 
-use crate::port::{Ask, Cluster};
+use crate::port::{Ask, Cluster, CommitWay};
 use crate::size::Measurer;
 use crate::stall::Stall;
+use flying::Flying;
 use ids::{holder_id, txn_id};
 use orders::{Exhausted, Orders};
 
 pub use mark::Mark;
+pub use pulse::{Pulse, Pulses};
 pub(crate) use read::value;
 pub use read::{Rows, Value};
 pub use wait::{Taken, Waits};
-pub use write::{Name, Put, Wants, Written};
+pub use write::{Locked, Name, Put, Wants, Written};
 
 /// The most keys of one request: its entry has to fit in the log.
 const KEYS: usize = 1_000;
@@ -53,8 +56,6 @@ struct Own {
     /// Its number, 0 for one that holds what outlives the transactions of its session.
     xid: u64,
     id: TxnId,
-    /// When its record last heard of it.
-    beat: Hlc,
 }
 
 /// A transaction.
@@ -65,8 +66,18 @@ pub struct Client {
     pub orders: Orders,
     /// The keys with something of its own, with the order of the last thing.
     keys: BTreeMap<Vec<u8>, u32>,
-    /// The same keys, as the record keeps them.
-    spans: Spans,
+    /// What its record has to hear, which has the same keys as the record keeps them.
+    pulse: Rc<Pulse>,
+    /// What it left in them that may still be lost with a leader.
+    flying: Flying,
+    /// Whether something of it may be in the logs of the ranges, and not only in the memory of their leaders.
+    in_log: bool,
+    /// Where it may have committed with one entry, once that was sent.
+    may_be_done: Option<Vec<u8>>,
+    /// The way of that commit: with an entry in its only range, or with one in each of several (FR-022).
+    way: CommitWay,
+    /// The last one that it was told of that ended without a record.
+    over: Option<u64>,
     /// Whether it wrote something, and not only took locks.
     wrote: bool,
     /// Whether it wrote something since its reads were last looked at.
@@ -108,6 +119,12 @@ pub(crate) fn dependencies() -> SqlError {
 /// The error of a transaction another node undid because it said nothing for too long.
 fn lost() -> SqlError {
     serialization("the transaction was undone because its node did not answer")
+}
+
+/// The error of who undoes a transaction whose commit was made, though its answer was lost.
+fn already_committed() -> SqlError {
+    let message = "the transaction had already committed";
+    SqlError::new(states::TRANSACTION_RESOLUTION_UNKNOWN, message)
 }
 
 /// The error of what the range could not do, once trying again is of no use.
@@ -157,7 +174,12 @@ impl Client {
             own: None,
             orders: Orders::default(),
             keys: BTreeMap::new(),
-            spans: Spans::default(),
+            pulse: Rc::default(),
+            flying: Flying::default(),
+            in_log: false,
+            may_be_done: None,
+            way: CommitWay::OneRange,
+            over: None,
             wrote: false,
             unproved: false,
             floor: Hlc { physical: 0, logical: 0 },
@@ -216,11 +238,23 @@ impl Client {
         self.keys.contains_key(key)
     }
 
+    /// Whether it wrote or locked a key of an interval, up to the last one without an end.
+    fn has_touched_in(&self, (start, end): (&[u8], &[u8])) -> bool {
+        let next = self.keys.range::<[u8], _>((Bound::Included(start), Bound::Unbounded)).next();
+        next.is_some_and(|(key, _)| end.is_empty() || key.as_slice() < end)
+    }
+
+    /// [`Client::view`] for what an interval holds: where it wrote nothing, nobody looks for it. One that reads for another
+    /// does not know where that one wrote.
+    pub(crate) fn view_in(&self, span: (&[u8], &[u8])) -> TxnView {
+        let mut view = self.view(None);
+        view.rows.elsewhere = self.own.is_some() && !self.has_touched_in(span);
+        view
+    }
+
     /// The transaction and what it undid, if it wrote or locked something in an interval.
-    pub(crate) fn whose_in(&self, (start, end): (&[u8], &[u8])) -> Option<Measurer> {
-        let of_span = (Bound::Included(start), Bound::Excluded(end));
-        let touched = start < end && self.keys.range::<[u8], _>(of_span).next().is_some();
-        let id = self.whose().filter(|_| touched)?;
+    pub(crate) fn whose_in(&self, span: (&[u8], &[u8])) -> Option<Measurer> {
+        let id = self.whose().filter(|_| self.has_touched_in(span))?;
         Some((id, self.orders.undone().clone()))
     }
 
@@ -252,7 +286,7 @@ impl Client {
         Ok(self.own()?.xid)
     }
 
-    /// The transaction with its number and its record.
+    /// The transaction with its number.
     fn own(&mut self) -> SqlResult<Own> {
         if let Some(own) = self.own {
             return Ok(own);
@@ -268,12 +302,53 @@ impl Client {
                 (xid, txn_id(xid))
             }
         };
-        let beat = self.cluster.now();
+        let now = self.cluster.now();
         // From here on the number is of this transaction: whatever fails, its end gives it back.
-        let own = Own { xid, id, beat };
-        self.own = Some(own);
-        self.record(RecordChange::Begin { read_ts: beat })?.map_err(|e| failed(&e))?;
+        let own = Own { xid, id };
+        self.goes_on(own, now, None);
+        if self.may_fly() { Ok(own) } else { self.has_record() }
+    }
+
+    /// The transaction with its number and its record, which it makes the first time that something needs it.
+    ///
+    /// # Errors
+    ///
+    /// Another node undid it.
+    fn has_record(&mut self) -> SqlResult<Own> {
+        let own = self.own()?;
+        if self.pulse.is_recorded() {
+            return Ok(own);
+        }
+        // If it is lost with its leader, the commit finds no record. A holder has no commit.
+        let (begin, soon) = (self.pulse.first(), self.may_fly());
+        let r = self.record_of(own.id, begin, soon)?.map_err(|e| failed(&e))?;
+        if r.status != TxnStatus::Pending {
+            return Err(lost());
+        }
+        self.pulse.recorded();
         Ok(own)
+    }
+
+    /// From here on it is a transaction, which has to say that it goes on: the cluster does, whatever it waits for.
+    fn goes_on(&mut self, own: Own, now: Hlc, attempt: Option<u32>) {
+        self.own = Some(own);
+        self.pulse.begin(own.id, now, attempt);
+        self.cluster.keep_alive(&self.pulse);
+    }
+
+    /// The keys with something of its own and what it undid, for a change of its record that is about to go.
+    fn left(&self) -> (Vec<Span>, Undone) {
+        let undone = self.orders.undone().clone();
+        self.pulse.undid(&undone);
+        (self.pulse.spans().intervals(), undone)
+    }
+
+    /// Waits until nothing that says that it goes on is on its way to its record.
+    fn unsaid(&self) -> SqlResult<()> {
+        while self.pulse.is_sent() {
+            self.cluster.sleep_ms(1)?;
+        }
+        Ok(())
     }
 
     /// Changes its record. A change sent twice leaves it as one does.
@@ -310,7 +385,7 @@ impl Client {
     fn answered(&self, ask: Ask, soon: bool) -> SqlResult<Result<Reply, RangeError>> {
         for _ in 0..TRIES {
             let answer = match soon {
-                true => Some(self.cluster.send_soon(ask.clone())?),
+                true => self.cluster.send_soon(vec![ask.clone()])?.pop(),
                 false => self.cluster.send(vec![ask.clone()])?.pop(),
             };
             match answer {
@@ -353,7 +428,8 @@ impl Client {
         if let Some(id) = own {
             undone.insert(id, self.orders.undone().clone());
         }
-        TxnView { own, known: self.known.clone(), rows: RowView { below: seen, undone } }
+        let rows = RowView { below: seen, undone, elsewhere: false };
+        TxnView { own, known: self.known.clone(), rows }
     }
 
     /// Keeps what a record says of a transaction.
@@ -380,9 +456,36 @@ impl Client {
 
     /// Learns how a transaction is and makes it commit above a mark, if it does.
     fn push_above(&mut self, txn: TxnId, at: Hlc) -> SqlResult<TxnRecord> {
+        let ask = self.push_of(txn, at);
+        let answer = self.answered(ask, false)?;
+        self.pushed(answer)
+    }
+
+    /// [`push_above`](Client::push_above) for some transactions at once, each one in its place.
+    fn push_all_above(&mut self, txns: &[TxnId], at: Hlc) -> SqlResult<Vec<TxnRecord>> {
+        if let [txn] = txns {
+            return Ok(vec![self.push_above(*txn, at)?]);
+        }
+        let asks: Vec<Ask> = txns.iter().map(|txn| self.push_of(*txn, at)).collect();
+        let answers = self.cluster.send(asks)?;
+        let mut records = Vec::with_capacity(txns.len());
+        for (txn, answer) in txns.iter().zip(answers) {
+            records.push(match answer {
+                Err(e) if again(&e) => self.push_above(*txn, at)?,
+                answer => self.pushed(answer)?,
+            });
+        }
+        Ok(records)
+    }
+
+    fn push_of(&mut self, txn: TxnId, at: Hlc) -> Ask {
         self.look_from(at);
-        let at = self.pushed_to;
-        match self.one(record_key(txn), TxnOp::PushByRead { txn, at })? {
+        Ask { at: record_key(txn), op: TxnOp::PushByRead { txn, at: self.pushed_to } }
+    }
+
+    /// Learns what a push found out.
+    fn pushed(&mut self, answer: Result<Reply, RangeError>) -> SqlResult<TxnRecord> {
+        match answer {
             Ok(Reply::Record(r)) => {
                 self.learn(&r);
                 Ok(r)
@@ -404,14 +507,14 @@ impl Client {
 
     fn beat_own(&mut self) -> SqlResult<()> {
         let now = self.cluster.now();
-        let Some(own) = self.own else { return Ok(()) };
-        if now.physical < own.beat.physical.saturating_add(HEARTBEAT_EVERY_MS) {
+        if self.own.is_none() || !self.pulse.is_due(now) {
             return Ok(());
         }
         if self.trying.is_some() {
             self.attempting()?;
         } else {
-            let (spans, undone) = (self.spans.intervals(), self.orders.undone().clone());
+            self.has_record()?;
+            let (spans, undone) = self.left();
             match self.record(RecordChange::Heartbeat { spans, undone })? {
                 Ok(r) if r.status == TxnStatus::Pending => {}
                 Ok(_) => return Err(lost()),
@@ -419,7 +522,7 @@ impl Client {
             }
         }
         // Only once its record has it: one that was undone finds it out each time that it is asked.
-        self.own = Some(Own { beat: now, ..own });
+        self.pulse.beat(now);
         Ok(())
     }
 
@@ -461,11 +564,17 @@ impl Client {
     /// Takes away what it left with some orders. The record has them first: whoever finds one of its values from then on
     /// knows it does not count (`spec/tla/Savepoints.tla`).
     fn take_away(&mut self, gone: (u32, u32)) -> SqlResult<()> {
-        if self.spans.is_empty() {
+        self.flying.forget(gone);
+        if self.pulse.spans().is_empty() {
             return Ok(());
         }
-        let (spans, undone) = (self.spans.intervals(), self.orders.undone().clone());
-        self.record(RecordChange::Heartbeat { spans, undone })?.map_err(|e| failed(&e))?;
+        let (spans, undone) = self.left();
+        // One that says less and comes later would bring back what it undoes here.
+        self.unsaid()?;
+        // Without a record its values are nobody's until its commit, which says what it undid.
+        if self.pulse.is_recorded() {
+            self.record(RecordChange::Heartbeat { spans, undone })?.map_err(|e| failed(&e))?;
+        }
         let own = self.own.map_or(TxnId(0), |o| o.id);
         // What a key had from before is found again in it; the key stays among those to release.
         let since = |order: &u32| *order >= gone.0;
@@ -512,6 +621,29 @@ impl Client {
         if reads.is_some() {
             self.guard()?;
         }
+        // What says that it goes on would make a record that a commit of one entry leaves without an end.
+        self.pulse.hold();
+        self.unsaid()?;
+        let there = if reads.is_some() { Ok(None) } else { self.commit_there(own, soon) };
+        let there = match there {
+            Ok(None) => self.land().map(|()| None),
+            there => there,
+        };
+        let there = match there {
+            Err(e) => Some(self.made_there(own, e)?),
+            there => there?,
+        };
+        if let Some(at) = there {
+            self.cluster.count_commit(self.way);
+            if own.xid != 0 {
+                self.cluster.committed(own.xid, at);
+            }
+            // The entry released what it had.
+            self.ended(own, at);
+            return self.cluster.reach(at);
+        }
+        // All it left is in the logs: it did not commit with one entry, and can no longer do it.
+        self.may_be_done = None;
         let mut to = self.floor.max(self.cluster.mark()?);
         for _ in 0..TRIES {
             let validated = match reads {
@@ -521,11 +653,12 @@ impl Client {
                 }
                 None => None,
             };
-            let (spans, undone) = (self.spans.intervals(), self.orders.undone().clone());
+            let (spans, undone) = self.left();
             // At a mark of now: who took a snapshot before does not see it, though all of it was written before that.
             let change = RecordChange::Commit { ts: to, spans, undone: undone.clone(), validated };
             match self.record_of(own.id, change.clone(), soon)? {
                 Ok(r) => {
+                    self.cluster.count_commit(CommitWay::Record);
                     if own.xid != 0 {
                         self.cluster.committed(own.xid, r.commit_ts);
                     }
@@ -544,25 +677,44 @@ impl Client {
         Err(failed(&RangeError::Timeout))
     }
 
+    /// Undoes one that its record did not commit, and waits until nothing is left of it.
+    fn abort_there(&mut self, own: Own) -> SqlResult<()> {
+        let done = self.undo_there(own)?;
+        if done.is_none() && !self.pulse.is_recorded() {
+            // Whoever asks how it ended finds it, and so does who meets something of it that was still on its way.
+            let abort = RecordChange::Abort { spans: Vec::new() };
+            self.record_of(own.id, abort, true)?.map_err(|e| failed(&e))?;
+        }
+        self.ended(own, done.unwrap_or_else(|| self.cluster.now()));
+        if done.is_none() {
+            return Ok(());
+        }
+        // The answer to its commit was lost, and it was made.
+        self.cluster.count_commit(self.way);
+        Err(already_committed())
+    }
+
     /// Undoes it.
     pub fn abort(&mut self) -> SqlResult<()> {
         let Some(own) = self.own else { return Ok(()) };
-        match self.record_of(
-            own.id,
-            RecordChange::Abort { spans: self.spans.intervals() },
-            false,
-        )? {
+        if !self.pulse.is_recorded() {
+            return self.abort_there(own);
+        }
+        let abort = RecordChange::Abort { spans: self.pulse.spans().intervals() };
+        match self.record_of(own.id, abort, false)? {
             // The answer to its commit was lost, and it was made.
             Ok(r) if r.status == TxnStatus::Committed => {
+                self.cluster.count_commit(CommitWay::Record);
                 let end = RowEnd::Committed(r.commit_ts, self.orders.undone().clone());
                 self.leave(own, r.commit_ts, end)?;
-                return Err(SqlError::new(
-                    states::TRANSACTION_RESOLUTION_UNKNOWN,
-                    "the transaction had already committed",
-                ));
+                return Err(already_committed());
             }
             Ok(_) | Err(RangeError::NoSuchTransaction) => {}
             Err(e) => return Err(failed(&e)),
+        }
+        // One that went on to its record may still have committed with one entry.
+        if self.may_be_done.is_some() {
+            return self.abort_there(own);
         }
         let now = self.cluster.now();
         self.leave(own, now, RowEnd::Aborted)
@@ -724,6 +876,12 @@ impl Client {
             }
         }
         Ok(out)
+    }
+
+    /// Leaves all it did where the other sessions of a parallel query find it, with its record, by which they know that it
+    /// goes on.
+    pub fn land_for_others(&mut self) -> SqlResult<()> {
+        self.land()
     }
 
     /// Makes a mark see every commit that was answered before now, wherever that was, so that others may read at it without

@@ -28,6 +28,7 @@ mod generated;
 mod kept_indexes;
 mod leases;
 mod limits;
+mod log_entries;
 mod logging;
 mod lost_updates;
 mod methods;

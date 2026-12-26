@@ -14,8 +14,8 @@ use super::local::{Cursor, Local};
 use crate::index::derived::Derived;
 use crate::kv::{
     Kept, Kv, KvChange, KvChanges, KvCursor, KvHandle, KvPages, KvPart, KvPieces, KvSample,
-    KvSource, KvValue, KvWrite, LockOutcome, Place, ReadAt, ScanOpts, See, Span, SpanStats,
-    WriteBatch, choose,
+    KvSource, KvValue, KvWrite, LockOutcome, LockedAs, Place, ReadAt, ScanOpts, See, Span,
+    SpanStats, Version, WriteBatch, choose,
 };
 
 /// The temporary tables of the session.
@@ -208,6 +208,21 @@ impl Kv for Routed {
         self.ranges.borrow_mut().lock(keys, at, mode, wait)
     }
 
+    fn lock_as(
+        &mut self,
+        key: &[u8],
+        at: ReadAt,
+        how: (RowLock, WaitPolicy),
+        version: Version,
+    ) -> SqlResult<LockedAs> {
+        if self.is_own(key) {
+            let value = self.get(key, at.seeing(See::Latest))?;
+            let is_same = value.as_ref().is_some_and(|v| v.version == version);
+            return Ok(if is_same { LockedAs::Same } else { LockedAs::Other(value) });
+        }
+        self.ranges.borrow_mut().lock_as(key, at, how, version)
+    }
+
     fn unlock(&mut self, key: &[u8], at: ReadAt) -> SqlResult<()> {
         if self.is_own(key) {
             return Ok(());
@@ -248,6 +263,13 @@ impl Kv for Routed {
         self.ranges.borrow_mut().clear(span)
     }
 
+    fn join_ranges(&mut self, span: &Span) -> SqlResult<usize> {
+        if self.is_own(&span.start) {
+            return Ok(0);
+        }
+        self.ranges.borrow_mut().join_ranges(span)
+    }
+
     fn sample(&mut self, span: Span, at: ReadAt, how: (usize, u64)) -> SqlResult<KvSample> {
         if self.is_own(&span.start) {
             return choose(&mut *self.scan(span, at, ScanOpts::default())?, how);
@@ -275,6 +297,13 @@ impl Kv for Routed {
             return self.local.borrow_mut().stats(span);
         }
         self.ranges.borrow_mut().about(span)
+    }
+
+    fn leaders(&mut self, span: &Span) -> SqlResult<Vec<u64>> {
+        if self.is_own(&span.start) {
+            return Ok(self.local.borrow_mut().stats(span)?.leaders);
+        }
+        self.ranges.borrow_mut().leaders(span)
     }
 
     fn parts(&mut self, span: &Span) -> SqlResult<Vec<KvPart>> {

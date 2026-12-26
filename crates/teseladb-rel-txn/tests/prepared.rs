@@ -203,6 +203,58 @@ fn what_a_prepared_one_read_does_not_change_until_it_ends() {
     }
 }
 
+/// The record of who is being prepared may go with a leader that had it in its log alone. A name without a record is of
+/// someone of whom it is not known what it read, and the first who has to wait for its locks creates its record again.
+#[test]
+fn one_that_lost_its_record_is_still_being_prepared() {
+    let (mut one, mut two, cluster) = both();
+    let mut three = Conn::new(&cluster);
+    one.begin(SERIALIZABLE);
+    assert_eq!(one.read(B), some("b0"));
+    one.write(A, "a1");
+    assert!(lock(&mut one, ROW_EXCLUSIVE, WaitPolicy::Block));
+    two.begin(SERIALIZABLE);
+    assert_eq!(two.read(A), some("a0"));
+    let ended = Rc::new(Cell::new(None));
+    let told = ended.clone();
+    cluster.lose_record();
+    // What the first one read was the last there was when it looked, and its record is on its way.
+    cluster.before("record", move || {
+        two.write(B, "b1");
+        told.set(Some(two.commit().map_err(|e| e.code)));
+        two.rollback();
+        three.begin(COMMITTED);
+        assert!(!lock(&mut three, ACCESS_EXCLUSIVE, WaitPolicy::Skip));
+        three.rollback();
+    });
+    let first = prepare(&mut one, "p").map_err(|e| e.code);
+    let both = (first, ended.take().unwrap());
+    assert_eq!(both, (Ok(()), Err(states::T_R_SERIALIZATION_FAILURE)));
+}
+
+/// A session that went while it prepared its transaction stops nobody for longer than any other that goes.
+#[test]
+fn one_that_was_being_prepared_when_its_session_went_stops_nobody() {
+    for loses_record in [false, true] {
+        let (mut one, mut two, cluster) = both();
+        one.begin(SERIALIZABLE);
+        assert_eq!(one.read(B), some("b0"));
+        one.write(A, "a1");
+        if loses_record {
+            cluster.lose_record();
+        }
+        let at_prepare = one.cluster.clone();
+        cluster.before("record", move || at_prepare.go_deaf());
+        assert!(one.txns.clone().prepare(one.s(), "p").is_err());
+        cluster.hear();
+        cluster.pass(6_000);
+        two.begin(SERIALIZABLE);
+        assert_eq!(two.read(A), some("a0"));
+        two.write(B, "b1");
+        assert_eq!(two.commit().map_err(|e| e.code), Ok(()), "{loses_record}");
+    }
+}
+
 #[test]
 fn it_keeps_the_locks_of_its_tables() {
     let (mut one, mut two, cluster) = both();

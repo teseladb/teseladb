@@ -186,6 +186,10 @@ pub enum TxnOp {
 /// Most keys one [`TxnOp::FindIntents`] answers.
 pub const FIND_BATCH: usize = 1_000;
 
+/// Most versions one [`TxnOp::FindIntents`] looks at before it answers where its interval goes on: about a millisecond of
+/// its core, which has the requests of its ranges waiting meanwhile.
+pub const FIND_STRETCH: usize = 1_024;
+
 /// Value of the row that ends a [`TxnOp::FindIntents`] answer when its interval goes on past the
 /// range's end (the rows of the keys found have none): the row's key is where it goes on.
 pub const CONTINUES: &[u8] = b"continues";
@@ -202,7 +206,7 @@ pub fn last_activity(r: &TxnRecord) -> Hlc {
 
 impl TxnOp {
     /// The keys it latches and reads.
-    fn keys(&self) -> Vec<Vec<u8>> {
+    pub(super) fn keys(&self) -> Vec<Vec<u8>> {
         match self {
             TxnOp::PutIntents { writes, .. } | TxnOp::OnePhase { writes, .. } => {
                 writes.iter().map(|(k, _)| k.clone()).collect()
@@ -306,16 +310,23 @@ pub(super) fn newest_versions(
     let end = [key, &[0]].concat();
     let mut scan = view.scan_time(key, &end, ZERO, NEWEST);
     let mut found = Vec::new();
-    while !depth.done(&found) {
+    // Each version is a step, and it starts again from the first one at a miss: the blocks just read are held until it
+    // has them all (004 FR-058).
+    lsm.borrow_mut().hold_blocks();
+    let read = loop {
+        if depth.done(&found) {
+            break Some(Ok(found));
+        }
         let step = scan.next(&mut lsm.borrow_mut());
         match step {
             Step::Item(i) => found.push(i),
-            Step::Done => break,
-            Step::Miss(_) => return None,
-            Step::Failed(_) => return Some(Err(())),
+            Step::Done => break Some(Ok(found)),
+            Step::Miss(_) => break None,
+            Step::Failed(_) => break Some(Err(())),
         }
-    }
-    Some(Ok(found))
+    };
+    lsm.borrow_mut().release_blocks(read.is_some());
+    read
 }
 
 /// A version as the conflict rules read it; a deletion has no value.
@@ -663,52 +674,11 @@ impl RangeHost {
             self.reply(id, Err(RangeError::OutOfRange));
             return true;
         }
-        let op = &m.work;
-        if let TxnOp::ReadRecord { .. } = &**op {
-            let stored = versions.first().and_then(|v| stored_record(v));
-            let answer = match stored.map(TxnRecord::decode) {
-                None => Err(RangeError::NoSuchTransaction),
-                Some(Ok(rec)) => Ok(Reply::Record(rec)),
-                Some(Err(_)) => Err(RangeError::Unavailable),
-            };
+        if let Some(answer) = self.held_answer(core, &m, &versions) {
             self.release(m.g, m.term, latch);
-            self.reply(id, answer);
-            return true;
-        }
-        // A push that leaves the record as it is writes nothing: whoever waits for a transaction asks again and again. What
-        // is answered was applied, and a transaction that has ended since is found so the next time.
-        if let TxnOp::PushTxn { txn, push } = **op {
-            let stored = versions.first().and_then(|v| stored_record(v));
-            let at = Hlc { physical: self.cluster_ms(), logical: 0 };
-            if let Some(record) = unmoved(stored, txn, push, at) {
-                self.release(m.g, m.term, latch);
-                self.reply(id, Ok(Reply::Record(record)));
-                return true;
-            }
+            return self.answer_held(core, id, m.into(), answer, now);
         }
         let op = &m.work;
-        if let TxnOp::CheckIntents { txn, .. } = **op {
-            INTENT_CHECKS.fetch_add(1, Ordering::Relaxed);
-            let answer = held_intents(txn, &versions);
-            // Its transaction commits next, and a read that begins after the commit has to see
-            // it: from now on a scan outside the core reads a view that applied these intents
-            // (005 FR-031), where they send it to the core. The view of before reads at a mark
-            // below the commit's.
-            if answer.is_ok()
-                && let Some(applied) = core.state_machine(m.g).map(StateMachine::applied_index)
-            {
-                self.note_answered(m.g, m.term, applied);
-            }
-            self.release(m.g, m.term, latch);
-            self.reply(id, answer);
-            return true;
-        }
-        if let TxnOp::LockKeys { txn, read_ts, keys } = &**op {
-            let answer = self.lock_keys(m.g, (*txn, *read_ts), keys, &versions);
-            self.release(m.g, m.term, latch);
-            self.reply(id, answer);
-            return true;
-        }
         if let TxnOp::UnlockKeys { txn, .. } = **op {
             if let Some(l) = self.ranges.get_mut(&m.g).and_then(|r| r.leader.as_mut()) {
                 l.locks.release(txn);
@@ -725,27 +695,69 @@ impl RangeHost {
             let range_end = self.ranges.get(&m.g).map(|r| r.end.clone()).unwrap_or_default();
             let past = !range_end.is_empty() && (end.is_empty() || *end > range_end);
             let stop = if past { range_end.clone() } else { end.clone() };
-            let found = match crate::push::intent_keys(&self.lsm, (start, &stop), *txn, FIND_BATCH)
-            {
+            let most = (FIND_BATCH, FIND_STRETCH);
+            let found = match crate::push::intent_keys(&self.lsm, (start, &stop), *txn, most) {
                 None => {
                     self.reqs.insert(id, Req::Mut(m.into()));
                     return moved;
                 }
                 Some(Err(_)) => Err(RangeError::Unavailable),
-                Some(Ok(keys)) => {
+                Some(Ok(found)) => {
                     let mut rows: Vec<Row> =
-                        keys.into_iter().map(|k| (k, (0, Vec::new()))).collect();
-                    if rows.is_empty() && past {
-                        rows.push(continues(range_end));
+                        found.keys.into_iter().map(|k| (k, (0, Vec::new()))).collect();
+                    // With nothing found it says where the interval goes on: after the stretch it looked at, or past
+                    // the end of the range.
+                    if rows.is_empty() {
+                        let on = found.goes_on.or_else(|| past.then_some(range_end));
+                        rows.extend(on.map(continues));
                     }
                     Ok(Reply::Batch(rows))
                 }
             };
             self.release(m.g, m.term, latch);
-            self.reply(id, found);
-            return true;
+            return self.answer_held(core, id, m.into(), found, now);
         }
         self.propose_txn(core, id, m, latch, &versions, now)
+    }
+
+    /// The answer of a request that the newest versions of its keys answer, without writing anything; `None` for another.
+    fn held_answer<S: StateMachine>(
+        &mut self,
+        core: &MultiRaftCore<S>,
+        m: &MutReq<Box<TxnOp>>,
+        versions: &[Vec<Item>],
+    ) -> Option<Result<Reply, RangeError>> {
+        let stored = || versions.first().and_then(|v| stored_record(v));
+        match &*m.work {
+            TxnOp::ReadRecord { .. } => Some(match stored().map(TxnRecord::decode) {
+                None => Err(RangeError::NoSuchTransaction),
+                Some(Ok(rec)) => Ok(Reply::Record(rec)),
+                Some(Err(_)) => Err(RangeError::Unavailable),
+            }),
+            // A push that leaves the record as it is writes nothing: whoever waits for a transaction asks again and again.
+            TxnOp::PushTxn { txn, push } => {
+                let at = Hlc { physical: self.cluster_ms(), logical: 0 };
+                unmoved(stored(), *txn, *push, at).map(|record| Ok(Reply::Record(record)))
+            }
+            TxnOp::CheckIntents { txn, .. } => {
+                INTENT_CHECKS.fetch_add(1, Ordering::Relaxed);
+                let answer = held_intents(*txn, versions);
+                // Its transaction commits next, and a read that begins after the commit has to see
+                // it: from now on a scan outside the core reads a view that applied these intents
+                // (005 FR-031), where they send it to the core. The view of before reads at a mark
+                // below the commit's.
+                if answer.is_ok()
+                    && let Some(applied) = core.state_machine(m.g).map(StateMachine::applied_index)
+                {
+                    self.note_answered(m.g, m.term, applied);
+                }
+                Some(answer)
+            }
+            TxnOp::LockKeys { txn, read_ts, keys } => {
+                Some(self.lock_keys(m.g, (*txn, *read_ts), keys, versions))
+            }
+            _ => None,
+        }
     }
 
     /// [`TxnOp::LockKeys`] on the leader of range `g`, whose newest versions of `keys` are
@@ -881,10 +893,12 @@ impl RangeHost {
             }
             Err(ProposeAt::Build(e)) => {
                 l.latches.release(latch);
+                self.waiting.let_go(g, latch);
                 Err(NotEntered::Held(Box::new(e)))
             }
             Err(ProposeAt::Op(e)) => {
                 l.latches.release(latch);
+                self.waiting.let_go(g, latch);
                 Err(NotEntered::Core(Box::new(op_error(e))))
             }
         }
@@ -919,16 +933,31 @@ impl RangeHost {
                 self.ops.insert(op_id, id);
                 self.reqs.insert(id, Req::Mut(m.into()));
             }
-            // What the replica holds goes out only while it leads (005 FR-009).
-            Err(NotEntered::Held(e)) => match core.read(m.g, ReadMode::Lease, now) {
-                Ok(op_id) => {
-                    m.state = MutState::Confirm(*e);
-                    self.ops.insert(op_id, id);
-                    self.reqs.insert(id, Req::Mut(m.into()));
-                }
-                Err(oe) => self.reply(id, Err(op_error(oe))),
-            },
+            Err(NotEntered::Held(e)) => {
+                return self.answer_held(core, id, m.into(), Err(*e), now);
+            }
             Err(NotEntered::Core(e)) => self.reply(id, Err(*e)),
+        }
+        true
+    }
+
+    /// Answers a request with what the replica holds once it is confirmed that it leads, as a read does (005 FR-009): one
+    /// that another replaced without knowing it lacks what the other has written since.
+    pub(super) fn answer_held<S: StateMachine>(
+        &mut self,
+        core: &mut MultiRaftCore<S>,
+        id: ReqId,
+        mut m: MutReq,
+        answer: Result<Reply, RangeError>,
+        now: Nanos,
+    ) -> bool {
+        match core.read(m.g, ReadMode::Lease, now) {
+            Ok(op) => {
+                m.state = MutState::Answer(Box::new(answer));
+                self.ops.insert(op, id);
+                self.reqs.insert(id, Req::Mut(m));
+            }
+            Err(e) => self.reply(id, Err(op_error(e))),
         }
         true
     }
@@ -941,7 +970,7 @@ impl RangeHost {
         &mut self,
         core: &mut MultiRaftCore<S>,
         id: ReqId,
-        mut m: MutReq<Box<TxnOp>>,
+        m: MutReq<Box<TxnOp>>,
         latch: LatchId,
         (txn, at, stored): (TxnId, Hlc, Option<Vec<u8>>),
         now: Nanos,
@@ -977,18 +1006,9 @@ impl RangeHost {
                 return true;
             }
         };
-        // The answer waits for the leadership to be confirmed, as a read's does (005 FR-009). It
-        // has no faulty variant: a deposed leader gives a mark only while the clocks of the
+        // It has no faulty variant: a deposed leader gives a mark only while the clocks of the
         // others vouch for its own (005 FR-006), so its mark stays below the read cache of the
         // next leader, which commits above it anyway, and no run can tell the answer apart.
-        match core.read(m.g, ReadMode::Lease, now) {
-            Ok(op_id) => {
-                m.state = MutState::Answer(Box::new(record));
-                self.ops.insert(op_id, id);
-                self.reqs.insert(id, Req::Mut(m.into()));
-            }
-            Err(oe) => self.reply(id, Err(op_error(oe))),
-        }
-        true
+        self.answer_held(core, id, m.into(), Ok(record), now)
     }
 }

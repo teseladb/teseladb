@@ -185,6 +185,7 @@ fn a_snapshot_the_state_machine_cannot_restore_stops_the_group() {
     // Still reading its snapshot: no operations.
     assert_eq!(node.core.read(G, ReadMode::Lease, now), Err(OpError::Unavailable));
     c.settle();
+    c.ticks(1);
     assert_eq!(c.propose(f, b"x"), Err(OpError::Unavailable));
     assert_eq!(c.sm(f).applied, 0);
 

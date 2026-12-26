@@ -1140,6 +1140,14 @@ impl Replicas {
                 &format!(",\"why\":{why:?}"),
             );
         }
+        for l in host.take_lost_rows() {
+            tell_range(
+                crate::log::Level::Warn,
+                "a range's leader went with what some transactions had only in its memory",
+                l.range,
+                &format!(",\"term\":{},\"transactions\":{}", l.term, l.transactions),
+            );
+        }
         self.spread_halves(&mut out);
         let measure = now >= self.check_at;
         if measure {
@@ -1180,7 +1188,7 @@ impl Replicas {
             }
             // A leader on a node that became non-voting hands the range over too (025 FR-080).
             if !named || core.permanent_learners().contains(&me) {
-                self.hand_over(core, &l, now);
+                self.hand_over(core, host, &l, now);
             }
         }
         out
@@ -1223,7 +1231,13 @@ impl Replicas {
     }
 
     /// The leader of a range Group 0 moved off this node hands it to a new voter with the whole log.
-    fn hand_over(&mut self, core: &mut MultiRaftCore<CoreSm>, l: &Led, now: Nanos) {
+    fn hand_over(
+        &mut self,
+        core: &mut MultiRaftCore<CoreSm>,
+        host: &mut RangeHost,
+        l: &Led,
+        now: Nanos,
+    ) {
         let (g, st) = (l.desc.group, &l.st);
         if self.conf_ops.contains_key(&g) {
             return;
@@ -1232,7 +1246,8 @@ impl Replicas {
         let permanent = core.permanent_learners();
         let commit = st.hard_state.commit;
         let to = successor_with(&l.desc, &conf, &st.progress, commit, self.me, permanent);
-        if let Some(to) = to.filter(|_| self.may_send(g, now)) {
+        // What it only has in memory goes to the log first (033 FR-004).
+        if let Some(to) = to.filter(|_| host.may_leave(g, now) && self.may_send(g, now)) {
             core.transfer_leader(g, to);
         }
     }

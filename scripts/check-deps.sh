@@ -346,11 +346,14 @@ check_unsafe_forbidden() {
 # (value_track.rs, 004 FR-052).
 # The handles of a disk that writes through share the table of the files they opened, which each takes the first
 # time it meets a file (durable_files.rs: the log's writer on a thread of its own, a diagnosis run).
+# The sessions of a node hold rows in the memory of the leader of their range (held.rs, 033 FR-021): each part of the
+# table is taken with `try_lock` for a few map lookups, a session that finds it taken asks the leader, and the leader
+# turns until it has it.
 # The board of a level-2 job's split is shared by the inference thread that runs the job and those lent to it, never
 # by a shard (task_board.rs, 026 FR-124).
 LOCK_FILES=(crates/teseladb-io/src/engine/node_engine.rs crates/teseladb-io/src/engine/blocking.rs
   crates/teseladb-lsm/src/value_track.rs crates/teseladb-io/src/durable_files.rs
-  crates/teseladb-sys/src/task_board.rs)
+  crates/teseladb-range/src/rows/held.rs crates/teseladb-sys/src/task_board.rs)
 
 check_hot_path_locks() {
   local crate f files=()

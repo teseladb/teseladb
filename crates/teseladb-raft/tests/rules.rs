@@ -289,6 +289,27 @@ fn proposal_limits_and_leader_only_operations() {
     assert!(node.raw.ready(&node.store, &mut net.rng).read_states.is_empty());
 }
 
+/// What a leader promised to other groups goes in its log whatever waits there to be committed. Only a leader promises.
+#[test]
+fn a_promised_entry_goes_in_past_the_limits() {
+    let tiny = |i| RaftConfig { max_uncommitted_bytes: 10, ..cfg(i) };
+    let mut net = Net::with_cfg(3, 0, 62, tiny);
+    let l = net.elect(300);
+    let f = (1..=3).map(id).find(|&n| n != l).expect("find succeeds");
+    net.isolate(l);
+    net.propose(l, &[1; 20]).expect("propose succeeds");
+    assert_eq!(net.propose(l, &[1; 8]), Err(ProposeError::Dropped), "too much uncommitted");
+    let mut promised = |n, data: &[u8]| {
+        let node = net.nodes.get_mut(&n).expect("get_mut succeeds");
+        let before = node.raw.last_index(&node.store);
+        let id = node.raw.propose_promised(Bytes::copy_from_slice(data), &node.store)?;
+        assert_eq!((id.0, node.raw.last_index(&node.store)), (before + 1, before + 1));
+        Ok(())
+    };
+    assert_eq!(promised(l, &[1; 8]), Ok(()));
+    assert_eq!(promised(f, &[1; 8]), Err(ProposeError::NotLeader { hint: l }));
+}
+
 /// A configuration change of a node outside the group (already applied before a restart, or
 /// that changes nothing) is handed out and changes nothing.
 #[test]
@@ -449,6 +470,36 @@ fn same_term_votes_stale_prevotes_and_transfer_progress() {
     a.index = 1;
     let rd = c.step(a);
     assert!(out(&rd).iter().any(|m| m.ty == MessageType::TimeoutNow && m.to == id(3)));
+}
+
+/// The half of a cut asks for votes until the other replicas exist (007 FR-040). Each time in a new term, it threw away
+/// the votes of the term before, which were on their way: five elections in a row in 100 ms, and a leader only once
+/// both disks and the network answered between two of them.
+#[test]
+fn a_candidate_that_asks_again_counts_the_votes_it_had_asked_for() {
+    let asked = |rd: &Ready| -> Vec<(NodeId, u64)> {
+        out(rd).iter().filter(|m| m.ty == MessageType::VoteReq).map(|m| (m.to, m.term)).collect()
+    };
+    let mut c = One::new(1, &[1, 2, 3, 4, 5], &[], &[], HardState::default(), cfg);
+    // Out of any election it stands for one.
+    c.raw.stand_again(&c.store, &mut c.rng);
+    let first = asked(&c.ready());
+    let term = c.raw.status(&c.store).hard_state.term;
+    assert_eq!(first, [2, 3, 4, 5].map(|n| (id(n), term)));
+    let answer = |from: u64| msg(MessageType::VoteResp, from, 1, term);
+    c.step(answer(2));
+    // In one, it asks those that did not answer, in the same term.
+    c.raw.stand_again(&c.store, &mut c.rng);
+    assert_eq!(asked(&c.ready()), [3, 4, 5].map(|n| (id(n), term)));
+    assert_eq!(c.raw.status(&c.store).role, Role::Candidate);
+    // The answer to the first request elects it.
+    c.step(answer(3));
+    let st = c.raw.status(&c.store);
+    assert_eq!((st.role, st.hard_state.term), (Role::Leader, term));
+    // A leader stands for nothing.
+    c.raw.stand_again(&c.store, &mut c.rng);
+    assert!(asked(&c.ready()).is_empty());
+    assert_eq!(c.raw.status(&c.store).role, Role::Leader);
 }
 
 #[test]

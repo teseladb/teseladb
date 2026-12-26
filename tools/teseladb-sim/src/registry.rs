@@ -100,6 +100,11 @@ impl Registry {
         Ok(())
     }
 
+    /// The fewest voting nodes that a workload needs ([`Workload::least_nodes`]).
+    pub fn least_nodes(&self, name: &str) -> u32 {
+        self.workload(name, 1, 1).map_or(1, |w| w.least_nodes())
+    }
+
     /// A new workload by name.
     pub fn workload(&self, name: &str, nodes: u32, cores: u16) -> Option<Box<dyn Workload>> {
         self.workloads.iter().find(|(n, _)| *n == name).map(|(_, f)| f(nodes, cores))

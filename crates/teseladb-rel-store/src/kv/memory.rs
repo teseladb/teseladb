@@ -610,6 +610,29 @@ impl Kv for MemoryKv {
         Ok(())
     }
 
+    // As the ranges do: each time every other one of the cuts in a row goes, and the next time the rest.
+    fn join_ranges(&mut self, span: &Span) -> SqlResult<usize> {
+        let inside = |key: &[u8]| key > span.start.as_slice() && key < span.end.as_slice();
+        let mut parts = self.parts.borrow_mut();
+        let cuts = parts.iter().skip(1).filter(|p| inside(&p.start)).count();
+        let mut joined: Vec<KvPart> = Vec::new();
+        let mut taken = false;
+        for part in parts.drain(..) {
+            match joined.last_mut() {
+                Some(last) if inside(&part.start) && !taken => {
+                    last.end = part.end;
+                    taken = true;
+                }
+                _ => {
+                    taken = false;
+                    joined.push(part);
+                }
+            }
+        }
+        *parts = joined;
+        Ok(cuts)
+    }
+
     /// What is written here takes the order of its command, and the next one sees it.
     fn place(&mut self, at: ReadAt) -> SqlResult<Place> {
         Ok(Place { txn: at.txn, order: at.order, keep: None })

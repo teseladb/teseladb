@@ -96,8 +96,8 @@ pub(crate) fn is_started(s: &mut Session) -> bool {
 pub(crate) fn undo(s: &mut Session) -> SqlResult<()> {
     let undone = block::abort_current_transaction(s)
         .and_then(|()| crate::portal::after_error(s))
-        .and_then(|()| logical::after_error(s))
-        .and_then(|()| leases::end(s));
+        .and_then(|()| logical::after_error(s));
+    leases::end(s);
     let state = s.slot::<State>();
     (state.started, state.pipelining, state.commit_at_once) = (false, false, false);
     undone
@@ -120,7 +120,7 @@ fn finish_command(s: &mut Session) -> SqlResult<()> {
     if s.slot::<State>().started {
         leases::check(s)?;
         block::commit_transaction_command(s)?;
-        leases::end(s)?;
+        leases::end(s);
         let state = s.slot::<State>();
         (state.started, state.pipelining, state.commit_at_once) = (false, false, false);
     }

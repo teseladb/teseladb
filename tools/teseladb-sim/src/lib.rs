@@ -448,15 +448,7 @@ fn dispatch(
             }
         }
         Event::Heal => {
-            w.healed = true;
-            w.net.heal();
-            for n in &mut w.nodes {
-                n.clock.resync();
-                n.disk_slow = 1;
-                for d in n.disks_mut() {
-                    d.set_capacity(u64::MAX);
-                }
-            }
+            w.heal();
             wl.on_heal(w);
         }
         Event::CheckPoint => {}
@@ -574,6 +566,10 @@ fn restart_if_failed(w: &mut World, node: u32, core: u16, restarting: &mut [bool
 }
 
 fn apply_fault(w: &mut World, wl: &mut dyn workloads::Workload, a: FaultAction) {
+    let nodes = w.nodes.len();
+    if !a.fits(nodes, nodes - w.non_voting.len()) {
+        return;
+    }
     let now = w.now();
     // Faults aimed at the leader find it now.
     let a = match a {
@@ -664,6 +660,11 @@ fn apply_fault(w: &mut World, wl: &mut dyn workloads::Workload, a: FaultAction) 
             w.schedule(now + *dur, Event::FaultEnd(a.clone()));
         }
         FaultAction::ClockJump { node, delta_ns } => w.nodes[*node as usize].clock.jump(*delta_ns),
+        FaultAction::ClockSet { nodes, delta_ns } => {
+            for n in nodes {
+                w.nodes[*n as usize].clock.set_a_little(*delta_ns);
+            }
+        }
         FaultAction::ClockEdge { node, from_median_ns } => {
             // After the heal NTP holds every clock and the slew stops.
             if let Some(target) = edge_offset(w, *node, *from_median_ns)

@@ -112,6 +112,15 @@ impl SimClock {
         self.jump_ns += delta_ns;
     }
 
+    /// The wall clock is set `delta_ns` ahead, or back, within what NTP allows (005 FR-006): no jump, and a clock that is
+    /// out of time already stays as it is.
+    pub fn set_a_little(&mut self, delta_ns: i64) {
+        let most = MAX_WALL_OFFSET.0 as i64;
+        if self.wall_offset_ns.abs() <= most {
+            self.wall_offset_ns = (self.wall_offset_ns + delta_ns).clamp(-most, most);
+        }
+    }
+
     /// NTP steps the wall clock back to its usual offset: the jumps are undone (D-004, D-044).
     pub fn resync(&mut self) {
         self.jump_ns = 0;
@@ -181,6 +190,22 @@ mod tests {
             let drift = (m - hour.0 as i128).abs();
             assert!(drift <= hour.0 as i128 * 45 / 1000 + 1);
         }
+    }
+
+    #[test]
+    fn a_clock_set_a_little_stays_in_time() {
+        let most = MAX_WALL_OFFSET.0 as i64;
+        let mut c = SimClock::exact(1_000);
+        c.set_a_little(-7_000_000);
+        assert_eq!(c.wall_ms(Nanos::from_millis(10)), 1_003);
+        c.set_a_little(-most);
+        assert_eq!(c.offset_ns(), -most);
+        c.set_a_little(3 * most);
+        assert_eq!(c.offset_ns(), most);
+        // One that a workload took out of time on purpose is not brought back.
+        let mut out = SimClock { wall_offset_ns: 3 * most, ..SimClock::exact(0) };
+        out.set_a_little(-most);
+        assert_eq!(out.offset_ns(), 3 * most);
     }
 
     #[test]

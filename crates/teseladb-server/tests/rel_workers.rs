@@ -37,8 +37,10 @@ mod workers {
     const WORKERS: &str = "from pg_stat_activity where backend_type = 'parallel worker'";
     /// It takes more than ten seconds between three workers.
     const SLOW: &str = "select count(*) from t where pg_sleep(0.05)::text = ''";
-    /// The most that the sessions of a statement that ended may take to go: less than what the statement takes.
+    /// The most that the sessions of a statement that ended may take to go: less than half of what the statement takes.
     const SOON: Duration = Duration::from_secs(8);
+    /// The same for those of a node that died, which is there for the others until ten seconds after it last said so.
+    const ONCE_GONE: Duration = Duration::from_secs(12);
 
     pub fn main() {
         procs::main(
@@ -104,6 +106,15 @@ mod workers {
 
     /// The workers of the statement that a client sent are there, something ends it, and they are not.
     fn come_and_go(looks: &mut Client, leader: i32, end: impl FnOnce(&mut Client)) {
+        come_and_go_in(SOON, looks, leader, end);
+    }
+
+    fn come_and_go_in(
+        limit: Duration,
+        looks: &mut Client,
+        leader: i32,
+        end: impl FnOnce(&mut Client),
+    ) {
         until("the workers", || {
             let count = one(looks, &format!("select count(*) {WORKERS} and leader_pid = {leader}"));
             (count == "3").then_some(())
@@ -111,7 +122,7 @@ mod workers {
         end(looks);
         let ended = Instant::now();
         gone(looks);
-        assert!(ended.elapsed() < SOON, "they went on: {:?}", ended.elapsed());
+        assert!(ended.elapsed() < limit, "they went on: {:?}", ended.elapsed());
     }
 
     fn gone(looks: &mut Client) {
@@ -194,7 +205,7 @@ mod workers {
         let mut c = client(&first, 1);
         let mut looks = client(&first, 1);
         c.send(SLOW);
-        come_and_go(&mut looks, c.key.0, |_| third.kill());
+        come_and_go_in(ONCE_GONE, &mut looks, c.key.0, |_| third.kill());
         let answer = c.answer();
         assert!(state(&answer).is_some(), "{answer:?}");
         assert_eq!(one(&mut looks, "select count(*) from t"), "1000");

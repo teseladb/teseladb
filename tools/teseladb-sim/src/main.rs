@@ -216,8 +216,20 @@ fn run_jobs(run: &RunArgs, cfg: &SimConfig) -> io::Result<Totals> {
 
 fn run_seeds(run: &RunArgs) -> ExitCode {
     let t0 = Instant::now();
+    let known = teseladb_sim::registry::Registry::builtin();
     let names: Vec<&str> = match run.cfg.workload.as_str() {
-        "all" => teseladb_sim::registry::Registry::builtin().workload_names(),
+        "all" => known
+            .workload_names()
+            .into_iter()
+            .filter(|name| {
+                let least = known.least_nodes(name);
+                let fits = run.cfg.nodes >= least;
+                if !fits {
+                    eprintln!("teseladb-sim: {name} needs {least} nodes and does not run");
+                }
+                fits
+            })
+            .collect(),
         w => vec![w],
     };
     let out = Out { run, workloads: names.len(), artifacts: Path::new(ARTIFACTS) };

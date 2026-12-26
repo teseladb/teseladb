@@ -219,21 +219,26 @@ fn released_writes_are_kept_with_their_keys_for_the_scans_outside_the_core() {
     release(&mut latches, &[b"x"]);
     let now = released.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(now, before + 2);
-    let recent = spans.released();
-    assert_eq!(recent.any_in((before, now), (b"a", b"c")), Some(true), "b in [a, c)");
-    assert_eq!(recent.any_in((before, now), (b"c", b"d")), Some(true), "between b and d");
-    assert_eq!(recent.any_in((before, now), (b"e", b"w")), Some(false), "nothing in [e, w)");
-    assert_eq!(recent.any_in((before + 1, now), (b"a", b"c")), Some(false), "only the second");
-    assert_eq!(recent.any_in((before, before + 1), (b"w", b"y")), Some(false), "only the first");
-    assert_eq!(recent.any_in((now, now), (b"a", b"z")), Some(false), "none since");
+    let any_in = |numbers, span| spans.released_in(numbers, span);
+    assert_eq!(any_in((before, now), (b"a", b"c")), Some(true), "b in [a, c)");
+    assert_eq!(any_in((before, now), (b"c", b"d")), Some(true), "between b and d");
+    assert_eq!(any_in((before, now), (b"e", b"w")), Some(false), "nothing in [e, w)");
+    assert_eq!(any_in((before + 1, now), (b"a", b"c")), Some(false), "only the second");
+    assert_eq!(any_in((before, before + 1), (b"w", b"y")), Some(false), "only the first");
+    assert_eq!(any_in((now, now), (b"a", b"z")), Some(false), "none since");
     // Past what it keeps, it cannot say.
     for i in 0..RECENT_RELEASES {
         let key = format!("k{i:04}").into_bytes();
         release(&mut latches, &[key.as_slice()]);
     }
     let later = released.load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(spans.released().any_in((before, later), (b"e", b"f")), None);
-    assert_eq!(spans.released().any_in((later - 1, later), (b"e", b"f")), Some(false));
+    assert_eq!(any_in((before, later), (b"e", b"f")), None);
+    assert_eq!(any_in((later - 1, later), (b"e", b"f")), Some(false));
+    let kept = later - RECENT_RELEASES as u64;
+    assert_eq!(any_in((kept, later), (b"e", b"f")), Some(false), "all it keeps");
+    // One that asks for numbers not given yet, or for one whose place another took, does not know either.
+    assert_eq!(any_in((later, later + 1), (b"e", b"f")), None);
+    assert_eq!(any_in((before, before + 1), (b"a", b"c")), None);
 }
 
 /// Long keys (index entries of 1 MiB) are held once by the latches, and a released write keeps
@@ -252,12 +257,12 @@ fn long_keys_leave_short_bounds_when_released() {
     assert!(spans.any_in(b"c", b"e"));
     latches.set_mark(id, ts(3));
     latches.release(id);
-    let recent = spans.released();
     let n = released.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(recent.key_bytes() <= 2 * teseladb_range::load::SAMPLE_KEY, "{}", recent.key_bytes());
-    assert_eq!(recent.any_in((0, n), (b"d", b"e")), Some(true));
-    assert_eq!(recent.any_in((0, n), (b"c\x61", b"c\x62")), Some(true));
-    assert_eq!(recent.any_in((0, n), (b"a", b"b")), Some(false));
+    let kept = spans.released_key_bytes();
+    assert!(kept <= 2 * teseladb_range::load::SAMPLE_KEY, "{kept}");
+    assert_eq!(spans.released_in((0, n), (b"d", b"e")), Some(true));
+    assert_eq!(spans.released_in((0, n), (b"c\x61", b"c\x62")), Some(true));
+    assert_eq!(spans.released_in((0, n), (b"a", b"b")), Some(false));
     assert!(latches.is_empty());
 }
 

@@ -106,7 +106,7 @@ fn a_read_that_meets_a_pending_intent_pushes_it_and_reads_below() {
     let read_at = Hlc { physical: at.physical + 1, logical: 0 };
     assert_eq!(
         n.read(A, Some(read_at), TxnView::default()),
-        Err(RangeError::ReadIntent { owner, at: read_at })
+        Err(RangeError::ReadIntent { owners: vec![owner], at: read_at })
     );
     // The reader pushes the transaction above its mark, which the record keeps.
     let push = TxnOp::PushTxn { txn: T1, push: Push::To(succ(read_at)) };
@@ -186,8 +186,8 @@ fn scans_apply_the_same_rules_key_by_key() {
     let read_at = Hlc { physical: at.physical + 5, logical: 0 };
     // Knowing nothing, the scan stops at the first intent, with its mark.
     let r = n.scan_view(read_at, 10, TxnView::default());
-    let stopped = matches!(r, Err(RangeError::ReadIntent { owner: IntentOwner { txn: T1, .. }, at })
-        if at == read_at);
+    let stopped = matches!(r, Err(RangeError::ReadIntent { ref owners, at })
+        if at == read_at && owners[0].txn == T1);
     assert!(stopped, "{r:?}");
     let view = TxnView {
         own: None,
@@ -205,8 +205,7 @@ fn scans_apply_the_same_rules_key_by_key() {
     assert_eq!(rows(n.scan_back(read_at, 2, view)), back(&want)[..2]);
     // Knowing nothing, a backward scan stops at the last intent first, T2's deletion.
     let r = n.scan_back(read_at, 10, TxnView::default());
-    let stopped =
-        matches!(r, Err(RangeError::ReadIntent { owner: IntentOwner { txn: T2, .. }, .. }));
+    let stopped = matches!(&r, Err(RangeError::ReadIntent { owners, .. }) if owners[0].txn == T2);
     assert!(stopped, "{r:?}");
     // Transaction 1, at a mark above its intents, finds them in the scan itself.
     let own = TxnView {
@@ -246,6 +245,43 @@ fn scans_apply_the_same_rules_key_by_key() {
         let (now, wall) = (n.now, n.wall());
         let id = n.host.read_with(&mut n.core, spec, now, wall);
         assert_eq!(n.answer(id), Err(RangeError::OutOfRange));
+    }
+}
+
+/// What a transaction wrote is looked for as far as its scan goes: its rows come out in their place in both directions and
+/// with any limit, those before, between and after the others, over them, and those it took away.
+#[test]
+fn a_scan_gives_what_its_transaction_wrote_in_its_place_with_any_limit() {
+    let mut n = Node::new();
+    let key = |i: u8| vec![1, b'a', i];
+    let mut want = BTreeMap::new();
+    for i in (10..40).step_by(3) {
+        n.write(&key(i), b"old");
+        want.insert(key(i), b"old".to_vec());
+    }
+    let mark = Hlc { physical: n.wall(), logical: u32::MAX };
+    n.settle();
+    // Another one writes above the mark, where it is not seen.
+    for i in (11..40).step_by(6) {
+        n.write(&key(i), b"later");
+    }
+    for i in [2, 3, 10, 14, 15, 28, 36, 37, 50] {
+        let (own, op) = (key(i), put(b"own"));
+        let taken = matches!(i, 28 | 50);
+        let op = if taken { IntentOp::Delete } else { op };
+        intents_mark(n.txn(intents(T1, far(), &[(&own, op)])));
+        match taken {
+            true => want.remove(&own),
+            false => want.insert(own, b"own".to_vec()),
+        };
+    }
+    let own = TxnView { own: Some(T1), ..TxnView::default() };
+    let want: Vec<_> = want.into_iter().collect();
+    let back: Vec<_> = want.iter().rev().cloned().collect();
+    for limit in 1..=want.len() + 1 {
+        let most = limit.min(want.len());
+        assert_eq!(rows(n.scan_view(mark, limit, own.clone())), want[..most], "{limit}");
+        assert_eq!(rows(n.scan_back(mark, limit, own.clone())), back[..most], "{limit} back");
     }
 }
 
@@ -623,6 +659,60 @@ fn the_leader_gives_a_stream_its_versions_up_to_the_closed_mark() {
         let id = n.host.changes(&mut n.core, req, now);
         assert_eq!(n.answer(id), Err(RangeError::OutOfRange), "{start:?}..{end:?}");
     }
+}
+
+/// Whoever writes in an interval after a scan at a mark began does so above it, also when that scan was stopped by others:
+/// each time that it goes again there are fewer to ask about, however many go on writing.
+#[test]
+fn a_scan_that_goes_again_does_not_meet_those_who_came_after_it() {
+    let mut n = Node::new();
+    let old = [A, B, C].map(|key| n.write(key, b"old"))[2];
+    let write = |n: &mut Node, txn, key: &[u8]| {
+        let writes = vec![(key.to_vec(), put(b"new"))];
+        intents_mark(n.txn(TxnOp::PutIntents { txn, read_ts: old, writes, settled: false }))
+    };
+    let first = write(&mut n, T1, A);
+    let at = Hlc { physical: first.physical + 5, logical: 0 };
+    let r = n.scan_view(at, 10, TxnView::default());
+    assert!(matches!(&r, Err(RangeError::ReadIntent { owners, .. }) if owners.len() == 1), "{r:?}");
+    for (txn, key) in [(T2, B), (TxnId(77), C)] {
+        assert!(write(&mut n, txn, key) > at);
+    }
+    let r = rows(n.scan_view(at, 10, knowing(T1, Known::Pushed)));
+    assert_eq!(r, [A, B, C].map(|key| (key.to_vec(), b"old".to_vec())));
+}
+
+/// A scan that meets the intent of another transaction goes on for as much again, to say the owners of the others too,
+/// each one once; and no further, or one at the start of a long interval would have it read twice.
+#[test]
+fn a_scan_says_the_owners_of_all_the_intents_that_are_near_the_first_one() {
+    use teseladb_range::push::SCAN_STEP_ENTRIES;
+    let mut n = Node::new();
+    let key = |i: u64| [b"\x01k".as_slice(), &i.to_be_bytes()].concat();
+    let far = 3 * SCAN_STEP_ENTRIES;
+    let old = (0..=far).map(|i| n.write(&key(i), b"old")).last().unwrap();
+    let mut intents = |txn, keys: &[u64]| {
+        let writes = keys.iter().map(|i| (key(*i), put(b"new"))).collect();
+        let op = TxnOp::PutIntents { txn, read_ts: old, writes, settled: false };
+        intents_mark(n.txn(op))
+    };
+    intents(T1, &[0, 3]);
+    intents(T2, &[2, 5]);
+    let last = intents(TxnId(77), &[far]);
+    let at = Hlc { physical: last.physical + 1, logical: 0 };
+    let limit = usize::try_from(far).unwrap() + 1;
+    let met = |r: Result<Reply, RangeError>| match r {
+        Err(RangeError::ReadIntent { owners, at: read_at }) if read_at == at => {
+            owners.into_iter().map(|o| (o.txn, o.key)).collect::<Vec<_>>()
+        }
+        other => panic!("{other:?}"),
+    };
+    let r = n.scan_view(at, limit, TxnView::default());
+    assert_eq!(met(r), [(T1, key(0)), (T2, key(2))]);
+    // One from the last key down looks each key up, and goes on to the end of its page.
+    let known = knowing(T1, Known::Aborted);
+    let r = n.scan_back(at, limit, known);
+    assert_eq!(met(r), [(TxnId(77), key(far)), (T2, key(5))]);
 }
 
 /// 026 FR-028, 023 FR-044: a stream's read of a long history stops after its step of entries and says it can go on at

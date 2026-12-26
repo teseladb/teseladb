@@ -17,7 +17,7 @@ use std::time::Instant;
 use teseladb_io::engine::answer::Sender;
 
 use teseladb_io::engine::SendError;
-use teseladb_io::engine::{CoreInput, CoreLogic, CoreSender, LinkDown};
+use teseladb_io::engine::{CoreInput, CoreLogic, CoreSender, LinkDown, StoodStill};
 use teseladb_io::handshake::JoinRequest;
 use teseladb_io::peer::{JoinAccepted, PeerMsg};
 use teseladb_io::service::ServiceClass;
@@ -30,10 +30,10 @@ use teseladb_meta::command::{Group0Command, NodeAddrs, NodeState};
 use teseladb_meta::group0::{GROUP0, Group0Result, Group0Sm, RangeDesc};
 use teseladb_meta::liveness::{DEAD_AFTER, DEAD_AFTER_SETTING, dead_after};
 use teseladb_meta::meta2::Meta2Command;
-use teseladb_multiraft::{Done, MultiRaftCore, OpError, OpId, PeerFrame, route_stray};
+use teseladb_multiraft::{Done, Joint, MultiRaftCore, OpError, OpId, PeerFrame, route_stray};
 use teseladb_raft::{ConfChange, ConfChangeKind, Role};
 use teseladb_raftlog::{IoDone, IoOp};
-use teseladb_range::host::RangeError;
+use teseladb_range::host::{JoinReq, RangeError};
 use teseladb_stages::Stage;
 use teseladb_types::{Bytes, GroupId, Nanos, NodeId};
 
@@ -58,8 +58,13 @@ use teseladb_meta::security::{Expect, Principal, SecurityOp};
 
 /// Time between two proposals of the `root` user while the cluster has none (013).
 const ROOT_RETRY: Nanos = Nanos::from_millis(2_000);
+/// How many requests that waited for something let go a turn moves at most: the rest go on in the next turn, once the
+/// shard ran its other tasks.
+const GO_ON_MOST: usize = 64;
 /// How soon the balancer looks again after a round that saw a replica change in progress.
 const SETTLE_CHECK: Nanos = Nanos::from_millis(100);
+/// How long the upkeep of a core's ranges and the duties of their leaders wait after a step of their requests.
+const DUTIES_EVERY: Nanos = Nanos::from_millis(1);
 
 /// Whose a disk operation in flight is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +207,11 @@ pub enum NodeMsg {
     OutsideReads(GroupId),
     /// A frame for node `.0` from a thread that is not a core's: the core writes it on its connection.
     ToPeer(NodeId, PeerMsg),
+    /// A session of the node asks the leader of a range of this core for its part of a commit of several ranges, with the
+    /// mark past which nobody has to do it any more (033 FR-022).
+    CommitPart(JoinReq, Option<u64>, DataSender),
+    /// Another core of the node completed or refused a commit that a range of this core may be ready for (033 FR-022).
+    Decided(Arc<Joint>),
 }
 
 /// What answers an HTTP request another node forwards to this node's port: the node that sent
@@ -269,6 +279,8 @@ pub struct NodeLogic {
     joins: BTreeMap<OpId, (JoinStep, JoinReply)>,
     promoting: Option<OpId>,
     outbound: Vec<(NodeId, PeerMsg)>,
+    /// The dials to other nodes that failed and the log was not told of.
+    dials: crate::link_log::Dials,
     /// Node heartbeats and clock reports (core 0).
     liveness: LivenessDriver,
     /// The authorization lease and fence (core 0, 013).
@@ -349,6 +361,9 @@ pub struct NodeLogic {
     ranges_stamp: Option<RangesStamp>,
     /// The Group 0 index at which the settings were last looked at, and the settings published.
     published_settings: (u64, Option<Arc<crate::routes::Settings>>),
+    /// When the upkeep of the data ranges goes next, and whether a step of requests came after the last one.
+    duties_at: Nanos,
+    owes_duties: bool,
     /// The routing table the client workers read (core 0 writes it).
     routes: Option<SharedRoutes>,
     /// The nodes' inter-node addresses: given to the other cores by core 0, which has them in
@@ -402,6 +417,7 @@ impl NodeLogic {
             joins: BTreeMap::new(),
             promoting: None,
             outbound: Vec::new(),
+            dials: crate::link_log::Dials::default(),
             liveness: LivenessDriver::default(),
             authz: AuthLeaseDriver::default(),
             root_user: None,
@@ -445,6 +461,8 @@ impl NodeLogic {
             sent_ranges: None,
             ranges_stamp: None,
             published_settings: (0, None),
+            duties_at: Nanos::ZERO,
+            owes_duties: false,
             routes: None,
             peers: BTreeMap::new(),
             catalog: CatalogOps::default(),
@@ -1206,12 +1224,41 @@ impl NodeLogic {
         }
     }
 
-    /// Moves the data range and sends what it produced.
+    /// Moves the data ranges and sends what they produced.
     fn data_step(&mut self) {
+        self.duties_at = self.now + DUTIES_EVERY;
+        self.owes_duties = false;
         let began = Instant::now();
         if let Some(data) = &mut self.data {
             data.poll(&mut self.core, (self.now, self.wall_ms));
         }
+        self.send_produced(began);
+    }
+
+    /// Moves the requests of the data ranges and sends what they produced, after one that came or an operation of the disk.
+    /// What looks at every range of the core waits for its time: a core has some thirty of these steps for each
+    /// transaction of a client, and nothing of that changes from one to the next.
+    fn requests_step(&mut self) {
+        if self.now >= self.duties_at {
+            return self.data_step();
+        }
+        self.owes_duties = true;
+        let began = Instant::now();
+        if let Some(data) = &mut self.data {
+            data.poll_requests(&mut self.core, (self.now, self.wall_ms));
+        }
+        self.send_produced(began);
+    }
+
+    /// Does the upkeep that the steps of the requests left for its time.
+    fn duties_due(&mut self) {
+        if self.owes_duties && self.now >= self.duties_at {
+            self.data_step();
+        }
+    }
+
+    /// Sends what a step of the data ranges that began at a moment produced.
+    fn send_produced(&mut self, began: Instant) {
         self.tell_retired();
         self.pump();
         self.forward_group0();
@@ -1593,6 +1640,11 @@ impl NodeLogic {
     /// operation can produce more (the `AddLearner` of a join, the answer to a forward), so it
     /// goes on until the core has nothing left.
     fn pump(&mut self) {
+        self.pump_and_move(GO_ON_MOST);
+    }
+
+    /// [`pump`](Self::pump), with `left` as the most requests it moves of those that waited for what it let go.
+    fn pump_and_move(&mut self, mut left: usize) {
         loop {
             let actions = self.core.drain_actions();
             let idle = actions.send.is_empty()
@@ -1600,7 +1652,18 @@ impl NodeLogic {
                 && actions.forwarded.is_empty()
                 && actions.snapshot_data.is_empty();
             if idle {
-                return;
+                // What the core said is applied let go of what others wait for: they go on now, and not when something
+                // else reaches the core. Those over the turn's share go on in the next one (`runnable`).
+                let looked = self
+                    .data
+                    .as_mut()
+                    .filter(|_| left > 0)
+                    .map_or(0, |data| data.go_on(&mut self.core, self.now, left));
+                if looked == 0 {
+                    return self.tell_decided();
+                }
+                left -= looked;
+                continue;
             }
             self.outbound.extend(actions.send.into_iter().map(|(to, f)| (to, to_wire(f))));
             self.roll_back();
@@ -1762,6 +1825,26 @@ impl NodeLogic {
         self.core.rollback_durable();
     }
 
+    /// Tells the other cores of the node of the commits of several ranges that this one completed or refused: their ranges
+    /// put their parts in their logs, or let go of them (033 FR-022). A core whose mailbox is full finds out at its next
+    /// tick.
+    fn tell_decided(&mut self) {
+        let me = self.core.core_index();
+        for joint in self.core.take_decided() {
+            for core in joint.cores().iter().filter(|core| **core != me) {
+                if let Some(tx) = self.cores.get(usize::from(*core)) {
+                    let _ = tx.send(CoreInput::App(NodeMsg::Decided(Arc::clone(&joint))));
+                }
+            }
+        }
+        // A range could not do its part of a commit that every range was ready for. What the others wrote of it waits in
+        // the log of the node for that part, and nobody was told of the commit: the node stops, and when it comes back
+        // none of it is there (012 FR-047).
+        if let Some(why) = self.core.must_stop() {
+            crate::fatal::stop(why);
+        }
+    }
+
     /// An operation of the core ended.
     fn op_done(&mut self, op: OpId, result: Result<Done<CoreOutput>, OpError>) {
         // An order of the balancer that Group 0 refused goes out again at the next round: the
@@ -1914,6 +1997,8 @@ impl CoreLogic for NodeLogic {
         if !silenced.is_empty() {
             crate::link_log::tell_silent(self.core.node_id(), self.core.core_index(), silenced);
         }
+        let turns = self.core.take_clock_turns();
+        crate::clock_log::tell(self.core.node_id(), self.core.core_index(), turns);
         let due = self.me.is_some() && self.liveness.due(now);
         let load = self.node_load(now, due);
         self.publish_presence();
@@ -1946,6 +2031,10 @@ impl CoreLogic for NodeLogic {
         took(Stage::CoreTick, began);
     }
 
+    fn stood_still(&mut self, stop: &StoodStill, wall_ms: u64) {
+        crate::stop_log::tell(self.core.node_id(), self.core.core_index(), stop, wall_ms);
+    }
+
     fn hold_background(&mut self, hold: bool) {
         if let Some(data) = &mut self.data {
             data.hold_background(hold);
@@ -1954,6 +2043,7 @@ impl CoreLogic for NodeLogic {
 
     fn poll_io(&mut self, now: Nanos) -> Option<(IoOp, IoClass)> {
         self.now = now;
+        self.duties_due();
         self.roll_back();
         if let Some(op) = self.core.poll_io(now) {
             self.io.push_back((IoSlot::Log, Some(op.without_data())));
@@ -1963,8 +2053,9 @@ impl CoreLogic for NodeLogic {
         let began = Instant::now();
         let next = data.poll_io(&mut self.core, now);
         took(Stage::CoreLsmWork, began);
-        // Completions that came with it (an export, an ingestion) may have moved the core.
-        self.pump();
+        // Completions that came with it (an export, an ingestion) may have moved the core. A turn asks for
+        // operations until there are none: whoever may go on does so in `resume`, and not once per operation.
+        self.pump_and_move(0);
         let (op, owner, class) = next?;
         let slot = match class {
             IoClass::Background => IoSlot::Background(owner),
@@ -1981,14 +2072,18 @@ impl CoreLogic for NodeLogic {
             IoSlot::Log => {
                 self.core.on_io_done(done, now);
                 took(Stage::CoreLogDone, began);
+                self.requests_step();
             }
             IoSlot::Data(owner) | IoSlot::Background(owner) => {
                 let data = self.data.as_mut().expect("the owner of a data operation");
                 data.on_io_done(&mut self.core, owner, done, now);
                 took(Stage::CoreDataDone, began);
+                match owner {
+                    IoOwner::Lsm => self.requests_step(),
+                    IoOwner::Transfer | IoOwner::Relocate | IoOwner::Backup => self.data_step(),
+                }
             }
         }
-        self.data_step();
     }
 
     fn next_deadline(&self) -> Option<Nanos> {
@@ -1997,7 +2092,8 @@ impl CoreLogic for NodeLogic {
         if self.data.as_ref().is_some_and(DataCore::has_more) {
             return Some(self.now);
         }
-        self.core.next_deadline()
+        let duties = self.owes_duties.then_some(self.duties_at);
+        duties.into_iter().chain(self.core.next_deadline()).min()
     }
 
     fn io_settled(&self) -> bool {
@@ -2017,14 +2113,16 @@ impl CoreLogic for NodeLogic {
     }
 
     fn runnable(&self) -> bool {
-        self.data.as_ref().is_some_and(DataCore::runnable)
+        self.data.as_ref().is_some_and(|data| data.runnable() || data.can_go_on())
     }
 
     fn resume(&mut self, now: Nanos, wall_ms: u64) {
         self.now = now;
         self.wall_ms = wall_ms;
-        if let Some(data) = &mut self.data {
-            data.resume(&mut self.core, now);
+        let Some(data) = &mut self.data else { return };
+        data.resume(&mut self.core, now);
+        if data.can_go_on() {
+            self.pump();
         }
     }
 
@@ -2053,7 +2151,7 @@ impl CoreLogic for NodeLogic {
                     }
                     Err(m) => m,
                 };
-                match self.liveness.on_peer(&mut self.core, me, msg, now, self.wall_ms) {
+                match self.liveness.on_peer(&mut self.core, me, msg, now) {
                     Some(m) => m,
                     None => return self.pump(),
                 }
@@ -2101,6 +2199,14 @@ impl CoreLogic for NodeLogic {
 
     fn on_message(&mut self, msg: NodeMsg, now: Nanos) {
         self.now = now;
+        let of_a_client = matches!(
+            msg,
+            NodeMsg::Data(..)
+                | NodeMsg::Forwarded(..)
+                | NodeMsg::Relayed(..)
+                | NodeMsg::CommitPart(..)
+                | NodeMsg::Decided(..)
+        );
         match msg {
             NodeMsg::Join(req, reply) => self.join(req, reply),
             NodeMsg::View(reply) => {
@@ -2202,6 +2308,19 @@ impl CoreLogic for NodeLogic {
                 }
             },
             NodeMsg::FetchAnswer((to, req), body) => self.core.answer_forward(to, req, body),
+            NodeMsg::CommitPart(req, deadline, reply) => match &mut self.data {
+                Some(data) => {
+                    let began = Instant::now();
+                    data.join(&mut self.core, (req, deadline), reply, (now, self.wall_ms));
+                    took(Stage::CoreRequest, began);
+                }
+                None => {
+                    self.core.refuse_joint(&req.joint);
+                    let _ = reply.send(Err(RangeError::OutOfRange));
+                }
+            },
+            // What the ranges of this core have ready for it goes to their logs, or they let go of it.
+            NodeMsg::Decided(_) => self.core.step_joined(now),
             NodeMsg::OutsideReads(g) => {
                 if let Some(data) = &mut self.data {
                     data.read_outside(g, now);
@@ -2213,7 +2332,10 @@ impl CoreLogic for NodeLogic {
                 return;
             }
         }
-        self.data_step();
+        match of_a_client {
+            true => self.requests_step(),
+            false => self.data_step(),
+        }
     }
 
     fn take_outbound(&mut self, out: &mut Vec<(NodeId, PeerMsg)>) {
@@ -2254,7 +2376,8 @@ impl CoreLogic for NodeLogic {
     fn peer_unreachable(&mut self, node: NodeId, why: &LinkDown) {
         // The node's log says why: a link between live nodes that drops is told from a node that
         // stopped.
-        crate::link_log::tell(self.core.node_id(), self.core.core_index(), node, why);
+        let (me, core) = (self.core.node_id(), self.core.core_index());
+        crate::link_log::tell(&mut self.dials, me, core, node, why);
         self.core.report_unreachable(node);
         // What this core asked it to embed was lost with the link.
         crate::embed_remote::unreachable(node, self.core.core_index());
@@ -2824,11 +2947,11 @@ mod tests {
         assert_eq!(c.logic(1).flags_at, at);
         routes.publish_nodes(7);
         c.logic(1).sync_cluster_flags();
-        assert_eq!(routes.nodes(), 7, "a sync at the same index published the flags again");
+        assert!(!routes.is_alone(), "a sync at the same index published the flags again");
         let set = CatalogReq::SetSetting { key: b"probe".to_vec(), value: b"1".to_vec() };
         let answered = record(&mut c, set);
         assert!(matches!(answered, Some(CatalogAnswer::Done(_))), "{answered:?}");
-        c.run_until(|_| routes.nodes() == 1);
+        c.run_until(|_| routes.is_alone());
     }
 
     /// 025 FR-080, FR-084: core 0 lists the permanent learners from Group 0 once per index it applies, not on every
@@ -3248,6 +3371,126 @@ mod tests {
         c
     }
 
+    /// Whoever waits for a write in flight goes on in the turn that applies it. The core looked at the requests that
+    /// wait and only then took what its log had applied, so a read behind the last entry of a transaction waited for
+    /// the next tick: 7 of the 10 ms of an update of one row over and over by one session.
+    #[test]
+    fn what_waits_for_a_write_goes_on_in_the_turn_that_applies_it() {
+        use crate::data::DataReply;
+        use crate::data_wire::RemoteReq;
+        use teseladb_meta::bootstrap::DATA_RANGE;
+        use teseladb_range::ack::{W, WriteConcern};
+        use teseladb_range::host::TxnOp;
+        use teseladb_range::intents::TxnId;
+        use teseladb_range::rows::RowOp;
+        use teseladb_range::rows::record::RecordChange;
+        let mut c = Cluster::new();
+        let one = GroupDesc { group: GROUP0, voters: vec![NodeId(1)], learners: Vec::new() };
+        c.add_with_data(1, one, true);
+        c.run_until(|c| range_status(c, 1).role == Some(Role::Leader));
+        let wc = WriteConcern { w: W::Majority, j: true };
+        let put = |value: u8| DataReq::Put { key: vec![1, 7], value: vec![value], wc };
+        assert!(matches!(c.data(1, put(1)), Ok(DataReply::Put(_))));
+        let begin = || {
+            let op = RecordChange::Begin { read_ts: teseladb_hlc::Hlc { physical: 1, logical: 0 } };
+            let op = TxnOp::Rows(Box::new(RowOp::Record { txn: TxnId(5), op }));
+            DataReq::Remote(DATA_RANGE, RemoteReq::Txn { op, deadline: None })
+        };
+
+        let now = c.now;
+        let mut asked = Vec::new();
+        for req in [put(2), DataReq::Get { key: vec![1, 7] }, begin(), begin()] {
+            let (tx, rx) = channel();
+            c.logic(1).on_message(NodeMsg::Data(req, tx), now);
+            asked.push(rx);
+        }
+        // Its log and nothing else: no tick, no message.
+        let (_, l, disk) = &mut c.nodes[0];
+        while let Some((op, class)) = l.poll_io(now) {
+            let done = disk.execute(op);
+            l.on_io_done(done, class, now);
+        }
+
+        let mut answers = asked.iter().map(|rx| rx.try_recv().expect("answered without a tick"));
+        assert!(matches!(answers.next(), Some(Ok(DataReply::Put(_)))));
+        assert_eq!(answers.next(), Some(Ok(DataReply::Get(Some(vec![2])))));
+        for a in answers {
+            assert!(matches!(a, Ok(DataReply::Remote(_))), "{a:?}");
+        }
+    }
+
+    /// A turn moves so many of those who waited for one write and says that it can go on: the shard runs its other tasks
+    /// between two of them.
+    #[test]
+    fn those_over_the_share_of_a_turn_go_on_in_the_next_one() {
+        use crate::data::DataReply;
+        use teseladb_range::ack::{W, WriteConcern};
+        let mut c = Cluster::new();
+        let one = GroupDesc { group: GROUP0, voters: vec![NodeId(1)], learners: Vec::new() };
+        c.add_with_data(1, one, true);
+        c.run_until(|c| range_status(c, 1).role == Some(Role::Leader));
+        let wc = WriteConcern { w: W::Majority, j: true };
+        let put = |value: u8| DataReq::Put { key: vec![1, 7], value: vec![value], wc };
+        assert!(matches!(c.data(1, put(1)), Ok(DataReply::Put(_))));
+
+        let now = c.now;
+        let (tx, _written) = channel();
+        c.logic(1).on_message(NodeMsg::Data(put(2), tx), now);
+        let mut reads = Vec::new();
+        for _ in 0..GO_ON_MOST + 10 {
+            let (tx, rx) = channel();
+            c.logic(1).on_message(NodeMsg::Data(DataReq::Get { key: vec![1, 7] }, tx), now);
+            reads.push(rx);
+        }
+        let (_, l, disk) = &mut c.nodes[0];
+        while let Some((op, class)) = l.poll_io(now) {
+            let done = disk.execute(op);
+            l.on_io_done(done, class, now);
+        }
+        let read = Ok(Ok(DataReply::Get(Some(vec![2]))));
+        let answered = reads.iter().take_while(|rx| rx.try_recv() == read).count();
+        assert_eq!(answered, GO_ON_MOST);
+        assert!(l.runnable());
+        l.resume(now, now.0 / 1_000_000);
+        assert!(!l.runnable());
+        assert!(reads[GO_ON_MOST + 1..].iter().all(|rx| rx.try_recv() == read));
+    }
+
+    /// The upkeep of the ranges goes over all of them: the requests of the clients do not bring it with each step, and it
+    /// comes at its time though nothing else reaches the core.
+    #[test]
+    fn the_requests_of_the_clients_leave_the_upkeep_of_the_ranges_for_its_time() {
+        use crate::data::DataReply;
+        use teseladb_range::ack::{W, WriteConcern};
+        let mut c = Cluster::new();
+        let one = GroupDesc { group: GROUP0, voters: vec![NodeId(1)], learners: Vec::new() };
+        c.add_with_data(1, one, true);
+        c.run_until(|c| range_status(c, 1).role == Some(Role::Leader));
+        let wc = WriteConcern { w: W::Majority, j: true };
+        let started = c.now;
+        let (_, l, disk) = &mut c.nodes[0];
+        // The first request after the time of the upkeep brings it, and leaves its next time.
+        let began = started.max(l.duties_at);
+        let due = began + DUTIES_EVERY;
+        let mut now = began;
+        for value in 0..20 {
+            let (tx, rx) = channel();
+            let put = DataReq::Put { key: vec![1, 7], value: vec![value], wc };
+            l.on_message(NodeMsg::Data(put, tx), now);
+            assert_eq!(l.duties_at, due, "write {value}");
+            while let Some((op, class)) = l.poll_io(now) {
+                let done = disk.execute(op);
+                l.on_io_done(done, class, now);
+            }
+            assert!(matches!(rx.try_recv(), Ok(Ok(DataReply::Put(_)))), "{value}");
+            now = now + Nanos::from_micros(10);
+        }
+        assert_eq!((l.duties_at, l.owes_duties), (due, true), "no step did the upkeep");
+        assert!(l.next_deadline().is_some_and(|at| at <= due), "the core wakes up for it");
+        let _first = l.poll_io(due);
+        assert_eq!((l.duties_at, l.owes_duties), (due + DUTIES_EVERY, false));
+    }
+
     /// A worker tells the core now and then that it served reads of a range without it (005 FR-028), so that the
     /// range's group stays awake. The report moves nothing else, and each one ran a whole step of the core's data:
     /// every range of the core gone over and all their views published again (025 campaign, profiled pass t2-all:
@@ -3395,7 +3638,7 @@ mod tests {
     }
 
     #[test]
-    fn a_merge_a_cut_off_node_cannot_confirm_is_given_up_and_retried_once_it_is_back() {
+    fn a_merge_waits_for_a_node_cut_off_before_it_and_is_given_up_with_one_cut_off_after() {
         use crate::data::DataReply;
         use teseladb_meta::bootstrap::DATA_RANGE;
         use teseladb_range::ack::{W, WriteConcern};
@@ -3415,9 +3658,18 @@ mod tests {
         c.logic(1).send_group0(Group0Command::SplitRange { group: DATA_RANGE, at: vec![1, 4] });
         c.run_until(|c| ranges(c) == 2);
         let right = c.logic(1).group0().unwrap().range_for(&[1, 6]).unwrap().group;
-        // Node 3 is cut off: its replica of the right range never confirms the freeze, and the
-        // left range's leader gives the merge up in its log; Group 0 aborts it and the right range
-        // thaws.
+        let asked = |c: &mut Cluster| c.logic(1).group0().is_some_and(|sm| !sm.merges.is_empty());
+        // Node 3 is cut off: nobody asks for a merge that it could not confirm, cold and small as both are.
+        c.cut.insert(NodeId(3));
+        for _ in 0..1_000 {
+            c.step();
+            assert!(!asked(&mut c), "a merge that would leave its ranges frozen");
+        }
+        c.cut.clear();
+        c.run_until(asked);
+        // It is cut off again with the merge asked for: its replica of the right range never confirms the freeze, and
+        // the left range's leader gives the merge up in its log as soon as it hears nothing of it. Group 0 aborts it and
+        // the right range thaws.
         c.cut.insert(NodeId(3));
         let gave_up = |c: &mut Cluster| {
             (1..=2).any(|id| {
@@ -3437,18 +3689,14 @@ mod tests {
                     .is_some_and(|sm| sm.frozen_for().is_none())
             })
         };
-        for _ in 0..3 {
+        // The silence that tells, and an election if node 3 led one of them.
+        for _ in 0..500 {
             if gave_up(&mut c) {
                 break;
             }
-            for _ in 0..2_000 {
-                if gave_up(&mut c) {
-                    break;
-                }
-                c.step();
-            }
+            c.step();
         }
-        assert!(gave_up(&mut c));
+        assert!(gave_up(&mut c), "it waited for the 30 s of a node that answers");
         c.run_until(|c| thawed(c) || ranges(c) == 1);
         assert_eq!(ranges(&mut c), 2);
         // Back, node 3 confirms the next intent, which the left leader asks for only once the

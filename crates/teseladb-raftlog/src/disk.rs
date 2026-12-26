@@ -28,6 +28,16 @@ pub enum IoErrno {
     Other(i32),
 }
 
+/// A part of a commit that writes an entry in the logs of several ranges (033 FR-022): the log that the cores of a node share
+/// puts all of them in one record (012 FR-047).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    /// The commit.
+    pub joint: u128,
+    /// How many parts it has.
+    pub of: u16,
+}
+
 /// Disk operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IoOp {
@@ -57,6 +67,20 @@ pub enum IoOp {
         data: Bytes,
         /// Batch it belongs to (for tracing).
         batch: u64,
+    },
+    /// A [`WriteAt`](IoOp::WriteAt) with the parts of joint commits that its data has. It is answered as a `WriteAt`, which is
+    /// what it is for a disk: only the log that the cores of a node share looks at its parts.
+    WriteJoint {
+        /// File.
+        file: FileId,
+        /// Offset.
+        offset: u64,
+        /// Data.
+        data: Bytes,
+        /// Batch it belongs to (for tracing).
+        batch: u64,
+        /// The parts.
+        parts: Vec<Part>,
     },
     /// Reads `len` bytes at `offset`; the result arrives as [`IoDone::Read`] with `token`.
     ReadAt {
@@ -127,7 +151,7 @@ impl IoOp {
         match self {
             IoOp::Create { .. } => "create",
             IoOp::Open { .. } => "open",
-            IoOp::WriteAt { .. } => "write",
+            IoOp::WriteAt { .. } | IoOp::WriteJoint { .. } => "write",
             IoOp::ReadAt { .. } => "read",
             IoOp::Sync { .. } => "sync",
             IoOp::SyncDir { .. } => "sync_dir",
@@ -144,7 +168,8 @@ impl IoOp {
     #[must_use]
     pub fn without_data(&self) -> IoOp {
         match self {
-            IoOp::WriteAt { file, offset, batch, .. } => {
+            IoOp::WriteAt { file, offset, batch, .. }
+            | IoOp::WriteJoint { file, offset, batch, .. } => {
                 IoOp::WriteAt { file: *file, offset: *offset, data: Bytes::new(), batch: *batch }
             }
             other => other.clone(),

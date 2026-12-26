@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use teseladb_rel_catalog::lease::Host;
-use teseladb_rel_session::node::activity;
+use teseladb_rel_session::node::{Ask, activity};
 use teseladb_rel_txn::port::Cluster;
 use teseladb_sqlwire::rel::frame::Message;
 
@@ -125,6 +125,35 @@ fn a_write_of_a_row_that_others_change_starts_again_from_what_they_left() {
         when_it_waits(&third.cluster, || panic!("it waits for a row that nobody has"));
         assert!(!third.send("update k set n = 1; delete from k").contains("ERROR"));
     }
+}
+
+/// Who loses a row to another one hears what that one left, and asks for the row by it: the row is free meanwhile, and the
+/// others wait for as long as that takes.
+#[test]
+fn a_write_that_waited_for_a_row_does_not_read_it_again() {
+    let mut c = Client::new();
+    c.send("create table k (a int primary key, n int)");
+    c.send("insert into k select i, 0 from generate_series(1, 1000) i");
+    c.send("analyze k");
+    let text = "update k set n = n + 1 where a = 1";
+    let mut other = c.another();
+    // What the first ones look for is in memory then.
+    for _ in 0..2 {
+        c.send(text);
+        other.send(text);
+    }
+    other.send(&format!("begin; {text}"));
+    let cluster = c.cluster.clone();
+    when_it_waits(&c.cluster, move || {
+        assert_eq!(other.send("commit"), "[COMMIT]\n");
+        cluster.heard();
+    });
+    assert_eq!(c.send(text), "[UPDATE 1]\n");
+    let asked: Vec<_> = c.cluster.heard().into_iter().map(|(kind, _)| kind).collect();
+    let of_the_row = |kind: &&str| ["peek", "scan", "lock", "write"].contains(kind);
+    let of_the_row: Vec<_> = asked.into_iter().filter(of_the_row).collect();
+    assert_eq!(of_the_row, ["write", "lock", "write"]);
+    assert_eq!(c.send("select n from k where a = 1"), "n\n6\n[SELECT 1]\n");
 }
 
 #[test]
@@ -296,7 +325,7 @@ fn whoever_sleeps_holds_no_change_of_another_node_back() {
             let database = own.session.database;
             let leases = own.core.leases();
             let next = leases.host.committed(&mut own.session, database).unwrap() + 1;
-            leases.told(&mut own.session, database, next).unwrap();
+            leases.told(&mut own.session, &Ask::Changing(database, next)).unwrap();
             let before = far.cluster.now().physical;
             let made = far.send(text);
             assert!(!made.contains("ERROR"), "{text}: {made}");

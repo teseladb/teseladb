@@ -7,8 +7,8 @@ use teseladb_range::intents::TxnId;
 use teseladb_range::push::{Known, TxnView};
 use teseladb_range::rows::Undone;
 use teseladb_range::written::Tally;
-use teseladb_rel_core::HashMap;
 use teseladb_rel_core::error::SqlResult;
+use teseladb_rel_core::{HashMap, HashSet};
 
 use crate::port::{Cluster, Held, Read};
 
@@ -37,9 +37,9 @@ pub fn measure(
     while keys < looked {
         let (rows, next) = match cluster.scan((&at, to), &read, PAGE, false)? {
             Ok(page) => page,
-            Err(RangeError::ReadIntent { owner, .. }) if met < MET => {
+            Err(RangeError::ReadIntent { owners, .. }) if met < MET => {
                 met += 1;
-                read.view.known.insert(owner.txn, Known::Pushed);
+                read.view.known.extend(owners.iter().map(|o| (o.txn, Known::Pushed)));
                 continue;
             }
             Err(_) => return Ok(held(keys, bytes, true)),
@@ -117,10 +117,47 @@ impl Size {
     }
 }
 
+/// An interval, by its ends.
+type Ends = (Vec<u8>, Vec<u8>);
+
+/// What is known of an interval: the size for everyone, and the one of the last that measured with what it had written, which
+/// is of no use to the others.
+#[derive(Debug, Default)]
+struct Measured {
+    all: Option<Size>,
+    own: Option<Size>,
+}
+
 /// The sizes that the sessions of a core share, for their plans. One is measured again when what was written since may have
 /// changed its pages.
 #[derive(Debug, Default)]
-pub struct Sizes(RefCell<HashMap<(Vec<u8>, Vec<u8>), Size>>);
+pub struct Sizes {
+    known: RefCell<HashMap<Ends, Measured>>,
+    /// The intervals that a session is measuring.
+    measuring: RefCell<HashSet<Ends>>,
+}
+
+/// What a session that needs a size does.
+#[derive(Debug)]
+pub enum Turn<'a> {
+    /// It measures it. Another one does not begin while this is kept.
+    Measure(Option<Measuring<'a>>),
+    /// Another one is measuring it: the keys and the bytes it had.
+    Known(u64, u64),
+}
+
+/// The turn of a session that measures an interval.
+#[derive(Debug)]
+pub struct Measuring<'a> {
+    sizes: &'a Sizes,
+    ends: Ends,
+}
+
+impl Drop for Measuring<'_> {
+    fn drop(&mut self) {
+        self.sizes.measuring.borrow_mut().remove(&self.ends);
+    }
+}
 
 impl Sizes {
     /// The keys and the bytes of an interval, if they are still good for who has written `by` there, or nothing.
@@ -131,10 +168,23 @@ impl Sizes {
         by: Option<&Measurer>,
         writes: Writes,
     ) -> Option<(u64, u64)> {
-        let sizes = self.0.borrow();
+        let sizes = self.known.borrow();
         let known = sizes.get(&(start.to_vec(), end.to_vec()))?;
-        let is_seen = known.by.is_none() || known.by.as_ref() == by;
-        (is_seen && known.is_good(writes)).then_some((known.keys, known.bytes))
+        let own = known.own.as_ref().filter(|size| by.is_some() && size.by.as_ref() == by);
+        let size = [own, known.all.as_ref()].into_iter().flatten().find(|s| s.is_good(writes))?;
+        Some((size.keys, size.bytes))
+    }
+
+    /// Asks to measure an interval whose size is no longer good. While a session measures it the others go on with the one
+    /// there was for everyone: with many of them writing, each one would measure it again, and find it old once it ended.
+    pub fn turn(&self, (start, end): (&[u8], &[u8])) -> Turn<'_> {
+        let ends = (start.to_vec(), end.to_vec());
+        if self.measuring.borrow_mut().insert(ends.clone()) {
+            return Turn::Measure(Some(Measuring { sizes: self, ends }));
+        }
+        let known = self.known.borrow();
+        let all = known.get(&ends).and_then(|known| known.all.as_ref());
+        all.map_or(Turn::Measure(None), |size| Turn::Known(size.keys, size.bytes))
     }
 
     /// Keeps what was measured. `writes` is of before.
@@ -145,11 +195,13 @@ impl Sizes {
         writes: Writes,
         (keys, bytes): (u64, u64),
     ) {
-        let mut sizes = self.0.borrow_mut();
+        let mut sizes = self.known.borrow_mut();
         if sizes.len() >= KEPT {
             sizes.clear();
         }
-        sizes.insert((start.to_vec(), end.to_vec()), Size { keys, bytes, writes, by });
+        let known = sizes.entry((start.to_vec(), end.to_vec())).or_default();
+        let kept = if by.is_some() { &mut known.own } else { &mut known.all };
+        *kept = Some(Size { keys, bytes, writes, by });
     }
 }
 
@@ -216,5 +268,26 @@ mod tests {
         assert_eq!(sizes.get(SPAN, None, now), None);
         sizes.keep(SPAN, None, now, (10, 1_000));
         assert!(sizes.get(SPAN, eight.as_ref(), now).is_some());
+        // Nor does it take from the others the one they have.
+        sizes.keep(SPAN, seven.clone(), now, (20, 2_000));
+        assert_eq!(sizes.get(SPAN, None, now), Some((10, 1_000)));
+        assert_eq!(sizes.get(SPAN, eight.as_ref(), now), Some((10, 1_000)));
+        assert_eq!(sizes.get(SPAN, seven.as_ref(), now), Some((20, 2_000)));
+    }
+
+    #[test]
+    fn a_size_is_measured_by_one_session_while_the_others_use_the_one_there_was() {
+        let sizes = Sizes::default();
+        // Nobody knows it yet: each one measures it.
+        let first = sizes.turn(SPAN);
+        assert!(matches!(&first, Turn::Measure(Some(_))), "{first:?}");
+        assert!(matches!(sizes.turn(SPAN), Turn::Measure(None)));
+        sizes.keep(SPAN, None, here(0, 0, 0), (10, 1_000));
+        assert!(matches!(sizes.turn(SPAN), Turn::Known(10, 1_000)));
+        assert!(matches!(sizes.turn((b"b", b"c")), Turn::Measure(Some(_))));
+        // Once it ends, also with an error, it is the turn of another one.
+        drop(first);
+        assert!(matches!(sizes.turn(SPAN), Turn::Measure(Some(_))));
+        assert!(matches!(sizes.turn(SPAN), Turn::Measure(Some(_))));
     }
 }

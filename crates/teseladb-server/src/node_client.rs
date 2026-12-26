@@ -23,6 +23,7 @@ use teseladb_meta::embedding_models::ModelError;
 use teseladb_meta::embedding_providers::{KeyUse, SealedSecret};
 use teseladb_meta::group0::Group0Error;
 use teseladb_range::host::{RangeError, Reply, TxnOp};
+use teseladb_rel_core::{SqlError, states};
 use teseladb_types::GroupId;
 
 use crate::authz_lease::DEADLINE_SKEW;
@@ -85,11 +86,16 @@ impl NodeClient {
         NodeClient { until, ..self }
     }
 
-    /// The same, whose waits end once `flag` is set: a pass of a task that waited its whole deadline for ranges without a
-    /// leader kept a node that stops from ending.
+    /// The same for a task, whose waits end once `flag` is set, the one it is in too: a pass that waited its whole deadline
+    /// for ranges without a leader kept a node that stops from ending.
     #[must_use]
     pub fn cancelled_by(self, flag: Arc<AtomicBool>) -> NodeClient {
-        NodeClient { cancel: Some(flag), ..self }
+        let told = flag.clone();
+        let watch = Watch::new(move || match told.load(Ordering::Acquire) {
+            true => Err(SqlError::new(states::ADMIN_SHUTDOWN, "the task was told to stop")),
+            false => Ok(()),
+        });
+        NodeClient { cancel: Some(flag), ..self.watched(Rc::new(watch)) }
     }
 
     /// The same for a statement, which looks at its session with `watch` while it waits.
@@ -467,7 +473,6 @@ mod tests {
 
     use teseladb_io::engine::{CoreReceiver, core_channel};
     use teseladb_multiraft::NodeClock;
-    use teseladb_rel_core::{SqlError, states};
     use teseladb_types::NodeId;
 
     use super::*;
@@ -501,6 +506,25 @@ mod tests {
         let client = client.with_deadline(STRETCH * 5 / 2).watched(Rc::new(watch));
         let late = client.models().expect_err("nobody answers");
         assert_eq!((late.code, looks.get()), (NETWORK_INTERFACE_EXCEEDED_TIME_LIMIT, 3));
+    }
+
+    #[test]
+    fn a_task_that_is_told_to_stop_ends_the_wait_it_is_in() {
+        let (client, _mailbox) = client();
+        let stop = Arc::new(AtomicBool::new(false));
+        let client = client.with_deadline(STRETCH * 30).cancelled_by(stop.clone());
+        let told = std::thread::spawn(move || {
+            std::thread::sleep(STRETCH / 2);
+            stop.store(true, Ordering::Release);
+        });
+        let began = Instant::now();
+        client.models().expect_err("nobody answers");
+        assert!(began.elapsed() < STRETCH * 15, "{:?}", began.elapsed());
+        told.join().unwrap();
+        // Nor does it wait for anything else.
+        let began = Instant::now();
+        client.models().expect_err("nobody answers");
+        assert!(began.elapsed() < STRETCH, "{:?}", began.elapsed());
     }
 
     #[test]

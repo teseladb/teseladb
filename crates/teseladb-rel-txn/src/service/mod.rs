@@ -675,6 +675,7 @@ impl Txn for Txns {
         if alone || !client.make_certain(&snap.mark)? {
             return Ok(None);
         }
+        client.land_for_others()?;
         let shared = Shared {
             xid: client.xid_if_any().unwrap_or(0),
             at: snap.mark.ts(),

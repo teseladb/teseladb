@@ -52,9 +52,11 @@ const READ_TAKES: (u64, u64) = (20, 600);
 const READ_RETRY: (u64, u64) = (50, 150);
 /// The readings a node keeps, as the server's: those of its epoch and the two before.
 const KEPT_READINGS: usize = 3;
-/// The admin's turns, in ms.
+/// The admin's turns, in ms, and how soon it asks again for what the leader refused, as the server does: a node on its own
+/// that gave no mark for a while refuses the first one until the bound of its clock is on disk.
 const ADMIN_EVERY: (u64, u64) = (300, 1_500);
-/// How long a run must last before a write of a tenant can be served: a node lets the first one through once
+const ADMIN_RETRY: (u64, u64) = (20, 20);
+/// How long a node must stay up before a write of a tenant can be served: it lets the first one through once
 /// the base of its epoch comes after its start (`base_epoch(now) >= window_of(start) + 1`), some 5.75 s after it
 /// starts, as the server does (007 FR-031); one epoch more covers the clocks' skew and the writers' pauses.
 const SERVED_BY_MS: u64 = 4 * EPOCH_MS;
@@ -95,6 +97,9 @@ pub struct Tenants {
     data: BTreeMap<u32, u64>,
     pending: BTreeMap<u32, Pending>,
     next_message: u32,
+    /// When each node that is up started, and the longest that a node stayed up.
+    started_at: Vec<Option<Nanos>>,
+    longest_life: Nanos,
     /// Writes served, and commands refused because the tenant is suspended.
     served: u64,
     refused_suspended: u64,
@@ -115,6 +120,8 @@ impl Tenants {
             data: BTreeMap::new(),
             pending: BTreeMap::new(),
             next_message: FIRST_MESSAGE,
+            started_at: vec![None; nodes as usize],
+            longest_life: Nanos::ZERO,
             served: 0,
             refused_suspended: 0,
             violation: None,
@@ -146,15 +153,15 @@ impl Tenants {
     }
 
     /// The admin's turn: creates the tenants and their quotas, then suspends or reactivates the
-    /// second one, through Group 0's leader.
-    fn admin(&mut self, w: &mut World) {
+    /// second one, through Group 0's leader. Gives when its next one is.
+    fn admin(&mut self, w: &mut World) -> (u64, u64) {
         let leader = (0..self.nodes).find(|&n| {
             Self::up(w, n)
                 && w.cluster_core(n, 0)
                     .and_then(|c| c.status(GROUP0))
                     .is_some_and(|s| s.role == Role::Leader)
         });
-        let Some(n) = leader else { return };
+        let Some(n) = leader else { return ADMIN_EVERY };
         let mut cmd = None;
         for name in NAMES {
             cmd = match Self::tenant(w, n, name) {
@@ -172,11 +179,11 @@ impl Tenants {
         {
             cmd = Some(Group0Command::SetTenantSuspended { tenant, suspended: !s.suspended });
         }
-        let Some(cmd) = cmd else { return };
+        let Some(cmd) = cmd else { return ADMIN_EVERY };
         let now = w.local(n);
-        // A refusal (the leader just stepped down) is tried again at the next turn.
-        let _ = w.cluster_core(n, 0).map(|c| c.propose(GROUP0, &cmd.encode(), now));
+        let proposed = w.cluster_core(n, 0).map(|c| c.propose(GROUP0, &cmd.encode(), now));
         w.settle(n, 0);
+        if matches!(proposed, Some(Err(_))) { ADMIN_RETRY } else { ADMIN_EVERY }
     }
 
     /// Writer `writer` of tenant `NAMES[t]` on node `n`: a write if the node serves the tenant
@@ -292,6 +299,14 @@ impl Tenants {
     fn started(&mut self, w: &World, n: u32) {
         let since = window_of(w.local(n).as_millis()) + 1;
         self.views[n as usize] = NodeView { since, ..NodeView::default() };
+        self.started_at[n as usize] = Some(w.now());
+    }
+
+    /// Node `n`'s life ends, or the run does.
+    fn ended(&mut self, w: &World, n: u32) {
+        if let Some(at) = self.started_at[n as usize].take() {
+            self.longest_life = self.longest_life.max(w.now().saturating_since(at));
+        }
     }
 }
 
@@ -327,8 +342,8 @@ impl Workload for Tenants {
         } else if client >= FIRST_READER {
             self.read(w, client - FIRST_READER);
         } else if client == ADMIN {
-            self.admin(w);
-            Self::after(w, ADMIN_EVERY, ADMIN);
+            let next = self.admin(w);
+            Self::after(w, next, ADMIN);
         } else {
             let (n, t) = ((client - 1) / 2, ((client - 1) % 2) as usize);
             self.write(w, client, n, t);
@@ -340,8 +355,9 @@ impl Workload for Tenants {
         w.events.clear();
     }
 
-    fn on_crash(&mut self, _w: &mut World, node: u32) {
+    fn on_crash(&mut self, w: &mut World, node: u32) {
         self.views[node as usize] = NodeView::default();
+        self.ended(w, node);
     }
 
     fn on_restart(&mut self, w: &mut World, node: u32) -> Result<(), Violation> {
@@ -358,8 +374,11 @@ impl Workload for Tenants {
         if let Some(v) = self.violation.take() {
             return Err(v);
         }
-        // A shorter run ends before any node could have read the tenants' data, so no write is owed yet.
-        if self.served == 0 && w.now().as_millis() >= SERVED_BY_MS {
+        for n in 0..self.nodes {
+            self.ended(w, n);
+        }
+        // Until a node stays up that long none can have read the tenants' data, so no write is owed.
+        if self.served == 0 && self.longest_life.as_millis() >= SERVED_BY_MS {
             return Err(Violation::liveness(CHECKER, "no write of a tenant was served"));
         }
         Ok(())
@@ -398,6 +417,21 @@ mod tests {
         assert!(v.detail.contains("past its quota"), "{v:?}");
         wl.served = 0;
         assert!(wl.finish(&mut w).is_err());
+    }
+
+    #[test]
+    fn a_node_that_restarts_before_it_can_serve_a_first_write_owes_none() {
+        let mut wl = Tenants::new(1);
+        let mut w = World::with_clocks(3, 1, 1, false, true, wl.clocks());
+        wl.start(&mut w);
+        crate::drive_until(&mut w, &mut wl, Nanos::from_millis(4_100), |_| false);
+        wl.on_crash(&mut w, 0);
+        wl.on_restart(&mut w, 0).expect("it starts again");
+        crate::drive_until(&mut w, &mut wl, Nanos::from_millis(8_200), |_| false);
+        assert_eq!(wl.served, 0, "neither of its lives was long enough");
+        assert!(wl.finish(&mut w).is_ok());
+        crate::drive_until(&mut w, &mut wl, Nanos::from_secs(20), |_| false);
+        assert!(wl.served > 0, "it serves once it stays up");
     }
 
     #[test]

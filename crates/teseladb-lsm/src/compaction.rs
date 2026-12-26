@@ -521,6 +521,25 @@ struct Closing {
     pieces: Vec<RangeTombstone>,
 }
 
+/// The versions of a key that ended, on their way to the output (FR-030): which of them stay is
+/// decided when the key ends, and they are written a step at a time.
+#[derive(Debug)]
+struct KeyClose {
+    key: Vec<u8>,
+    /// Its versions, newest first, each with whether it stays.
+    versions: std::iter::Zip<std::vec::IntoIter<(Candidate, Val)>, std::vec::IntoIter<bool>>,
+    /// Its newest version kept is a deletion with nothing below the output: it goes to the
+    /// history file with the versions under it (FR-031).
+    whole: bool,
+    /// None of its versions is written yet.
+    first: bool,
+    /// Whether nothing below the output holds the key, once a version asks.
+    below: Option<bool>,
+    /// The version written just before, when it is a `Put` with its value in line: the base of
+    /// the next one's delta in the history file (FR-035).
+    newer: Option<(Vec<u8>, Bytes)>,
+}
+
 /// A version's value as the merge holds it (FR-034).
 #[derive(Clone, Debug)]
 enum Val {
@@ -577,6 +596,8 @@ pub(crate) struct CompactJob {
     surviving: Vec<RangeTombstone>,
     key: Option<Vec<u8>>,
     versions: Vec<(Candidate, Val)>,
+    /// The key that ended, while its versions are written: no entry is taken until it is done.
+    closing_key: Option<KeyClose>,
     /// Which of an output and its history file each version goes to.
     split: Split,
     out: Option<Output>,
@@ -673,6 +694,7 @@ impl CompactJob {
             surviving,
             key: None,
             versions: Vec::new(),
+            closing_key: None,
             split: Split::default(),
             out: None,
             closing: VecDeque::new(),
@@ -963,8 +985,26 @@ impl CompactJob {
         }
     }
 
-    /// Decides the versions of the key in hand and writes the ones that stay.
-    fn finish_key(&mut self, next_file: &mut u64) {
+    /// Hands out the chunks the output in hand has whole: of its file, of its history file and of
+    /// its value file.
+    fn hand_out_chunks(&mut self) {
+        let Some(o) = &mut self.out else { return };
+        self.queued.extend(o.values.full_chunk(self.chunk));
+        if o.writer.pending() >= self.chunk {
+            let (at, chunk) = o.writer.take().expect("pending bytes");
+            self.queued.push_back(write_at(o.number, at, chunk));
+        }
+        if let Some((number, h)) = &mut o.history
+            && h.pending() >= self.chunk
+        {
+            let (at, chunk) = h.take().expect("pending bytes");
+            self.queued.push_back(write_at(*number, at, chunk));
+        }
+    }
+
+    /// Decides the versions of the key in hand, which ended. They are written a step at a time
+    /// ([`CompactJob::close_key_step`]), and nothing else is taken from the inputs meanwhile.
+    fn begin_close(&mut self) {
         let Some(key) = self.key.take() else { return };
         let cands: Vec<Candidate> = self.versions.iter().map(|(c, _)| c.clone()).collect();
         let keep = match &self.export {
@@ -1014,18 +1054,28 @@ impl CompactJob {
                 .find(|(_, k)| **k)
                 .is_some_and(|((c, _), _)| c.kind == Kind::Delete)
             && self.plan.nothing_below(&key);
-        let mut first = true;
-        // Whether nothing below the output holds the key, once a version asks.
-        let mut below: Option<bool> = None;
-        // The version written just before, when it is a `Put` with its value in line: the base
-        // of the next one's delta in the history file (FR-035).
-        let mut newer: Option<(Vec<u8>, Bytes)> = None;
-        for ((c, value), stays) in versions.into_iter().zip(keep) {
+        let versions = versions.into_iter().zip(keep);
+        self.closing_key =
+            Some(KeyClose { key, versions, whole, first: true, below: None, newer: None });
+    }
+
+    /// Writes the versions that stay of the key that ended, until the entries of this step, whose
+    /// bytes `taken` counts, make a step or none is left (FR-030), and hands out what is whole of
+    /// what it wrote. A key with tens of thousands of versions, as a row every transaction
+    /// writes has with a day of history, held its core from 32 to 283 ms when they went in one
+    /// call.
+    fn close_key_step(&mut self, next_file: &mut u64, taken: &mut usize) {
+        let Some(mut close) = self.closing_key.take() else { return };
+        let (key, whole) = (std::mem::take(&mut close.key), close.whole);
+        while *taken < STEP_BYTES {
+            let Some(((c, value), stays)) = close.versions.next() else { break };
+            // A version that goes costs the look at it.
+            *taken += key.len().max(1);
             if !stays {
                 continue;
             }
-            if first {
-                first = false;
+            if close.first {
+                close.first = false;
                 let cut = self.passes_cut(&key);
                 if self.out.as_ref().is_some_and(|o| cut || o.size() >= self.target) {
                     self.finish_output(Some(&key));
@@ -1035,6 +1085,9 @@ impl CompactJob {
                 }
             }
             let ikey = entry::internal_key(&key, c.ts);
+            if let Val::Inline(v) = &value {
+                *taken += v.len();
+            }
             if whole && c.kind == Kind::Delete {
                 self.out.as_mut().expect("started above").writer.cover(&ikey);
             }
@@ -1046,7 +1099,9 @@ impl CompactJob {
             let split = !whole
                 && self.export.is_none()
                 && match c.history {
-                    true => !c.over || *below.get_or_insert_with(|| self.plan.nothing_below(&key)),
+                    true => {
+                        !c.over || *close.below.get_or_insert_with(|| self.plan.nothing_below(&key))
+                    }
                     false => self.split.sets_apart(&ikey, c.kind),
                 };
             if split && c.history {
@@ -1096,7 +1151,7 @@ impl CompactJob {
                 Some((_, h)) if apart => h,
                 _ => &mut o.writer,
             };
-            match (&stored, &value, &newer) {
+            match (&stored, &value, &close.newer) {
                 (Some((file, r)), _, _) => w.add_ref(&ikey, c.kind, *file, r),
                 (None, Val::Inline(v), Some((nkey, nvalue))) if apart => {
                     w.add_old(&ikey, c.kind, v, (nkey, nvalue));
@@ -1104,7 +1159,7 @@ impl CompactJob {
                 (None, Val::Inline(v), _) => w.add(&ikey, c.kind, v),
                 (None, Val::Ref(..), _) => unreachable!("a reference is stored as one"),
             }
-            newer = match (&stored, &value) {
+            close.newer = match (&stored, &value) {
                 (None, Val::Inline(v)) if c.kind == Kind::Put => Some((ikey.clone(), v.clone())),
                 _ => None,
             };
@@ -1112,17 +1167,10 @@ impl CompactJob {
                 t.note(&key, v);
             }
         }
-        let Some(o) = &mut self.out else { return };
-        self.queued.extend(o.values.full_chunk(self.chunk));
-        if o.writer.pending() >= self.chunk {
-            let (at, chunk) = o.writer.take().expect("pending bytes");
-            self.queued.push_back(write_at(o.number, at, chunk));
-        }
-        if let Some((number, h)) = &mut o.history
-            && h.pending() >= self.chunk
-        {
-            let (at, chunk) = h.take().expect("pending bytes");
-            self.queued.push_back(write_at(*number, at, chunk));
+        self.hand_out_chunks();
+        if close.versions.len() > 0 {
+            close.key = key;
+            self.closing_key = Some(close);
         }
     }
 
@@ -1230,6 +1278,15 @@ impl CompactJob {
             if taken >= STEP_BYTES {
                 return Ok(());
             }
+            // The key that ended goes first, a step at a time, and what it wrote is handed out
+            // before another entry is taken.
+            if self.closing_key.is_some() {
+                self.close_key_step(next_file, &mut taken);
+                if !self.queued.is_empty() {
+                    return Ok(());
+                }
+                continue;
+            }
             if let Some(i) = self.lanes.iter().position(Lane::needs_read) {
                 let (op, upto) = self.lanes[i].read_op(self.chunk);
                 self.reading = Some(Reading::Lane(i, upto));
@@ -1248,7 +1305,11 @@ impl CompactJob {
                 }
             }
             let Some(i) = best else {
-                self.finish_key(next_file);
+                // The last key ends with the inputs.
+                if self.key.is_some() {
+                    self.begin_close();
+                    continue;
+                }
                 if self.out.is_none() && !self.surviving.is_empty() {
                     let n = *next_file;
                     *next_file += 1;
@@ -1286,6 +1347,15 @@ impl CompactJob {
                 lane.blocks.clear();
                 continue;
             }
+            // An entry that is taken and is of another key ends the key in hand, whose versions
+            // are written before anything of the entry is.
+            if matches!(outside, None | Some(Outside::In)) && self.key.is_some() {
+                let c = self.lanes[i].cur.as_ref().expect("has an entry");
+                if self.key.as_deref() != Some(entry::split(c.key()).0) {
+                    self.begin_close();
+                    continue;
+                }
+            }
             if outside != Some(Outside::Before) {
                 self.give_base(i)?;
             }
@@ -1308,10 +1378,9 @@ impl CompactJob {
                 }
             };
             let ikey = c.key().to_vec();
-            if self.key.as_deref() != Some(logical) {
-                let logical = logical.to_vec();
-                self.finish_key(next_file);
-                self.key = Some(logical);
+            // The key before it, if there was one, ended above.
+            if self.key.is_none() {
+                self.key = Some(logical.to_vec());
             }
             match self.versions.last_mut() {
                 // Faulty variant (004 T032): the intent survives the `Retract` that resolved it.

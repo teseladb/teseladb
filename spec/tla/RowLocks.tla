@@ -15,6 +15,8 @@
 (* Mutant: "none"; "answer_before_apply" and "locks_in_memory" (ToldAreHeld fails), "ignores_proposed"   *)
 (* (Exclusive fails), "no_mark" (two fail in one cycle) and "one_pass" (fails without a cycle): for both *)
 (* of these VictimsAreInACycle fails.                                                                    *)
+(* Here a lock is held once its entry is applied. A lock that is told before, or that stays in the       *)
+(* memory of the leader until the commit, which proves it, is in FlyingWrites and KeptWrites.            *)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Txns, Keys, Modes, MaxWaits, MaxChanges, Mutant

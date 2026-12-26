@@ -10,8 +10,20 @@ use super::{Host, Lease, Notices};
 #[derive(Default)]
 struct Database {
     version: u64,
-    leases: Vec<Lease>,
+    /// The leases with the number of the row of each one, which no other of its holder has.
+    leases: Vec<(u64, Lease)>,
     notices: Notices,
+}
+
+impl Database {
+    fn write(&mut self, row: u64, lease: Lease) {
+        self.take_out(row, lease.holder);
+        self.leases.push((row, lease));
+    }
+
+    fn take_out(&mut self, row: u64, holder: u64) {
+        self.leases.retain(|(there, l)| (*there, l.holder) != (row, holder));
+    }
 }
 
 #[derive(Default)]
@@ -52,34 +64,34 @@ impl MemoryHost {
 }
 
 impl Host for MemoryHost {
-    fn lease(&self, _: &mut Session, database: Oid, expiry: i64) -> SqlResult<u64> {
+    fn lease(&self, _: &mut Session, database: Oid, row: u64, expiry: i64) -> SqlResult<u64> {
         let holder = self.holder;
         Ok(self.with(database, |d| {
             let version = d.version;
-            d.leases.retain(|l| (l.holder, l.version) != (holder, version));
-            d.leases.push(Lease { holder, version, expiry });
+            d.write(row, Lease { holder, version, expiry });
             version
         }))
     }
 
-    fn renew(&self, _: &mut Session, database: Oid, version: u64, expiry: i64) -> SqlResult<()> {
-        let holder = self.holder;
-        self.with(database, |d| {
-            d.leases.retain(|l| (l.holder, l.version) != (holder, version));
-            d.leases.push(Lease { holder, version, expiry });
-        });
+    fn renew(
+        &self,
+        _: &mut Session,
+        database: Oid,
+        row: u64,
+        version: u64,
+        expiry: i64,
+    ) -> SqlResult<()> {
+        self.with(database, |d| d.write(row, Lease { holder: self.holder, version, expiry }));
         Ok(())
     }
 
-    fn release(&self, _: &mut Session, database: Oid, version: u64) -> SqlResult<()> {
-        self.with(database, |d| {
-            d.leases.retain(|l| (l.holder, l.version) != (self.holder, version));
-        });
+    fn release(&self, _: &mut Session, database: Oid, row: u64) -> SqlResult<()> {
+        self.with(database, |d| d.take_out(row, self.holder));
         Ok(())
     }
 
     fn leases(&self, _: &mut Session, database: Oid) -> SqlResult<Vec<Lease>> {
-        Ok(self.with(database, |d| d.leases.clone()))
+        Ok(self.with(database, |d| d.leases.iter().map(|(_, lease)| *lease).collect()))
     }
 
     fn committed(&self, _: &mut Session, database: Oid) -> SqlResult<u64> {
@@ -99,6 +111,10 @@ impl Host for MemoryHost {
     fn notify(&self, _: &mut Session, database: Oid, version: u64) -> SqlResult<()> {
         self.with(database, |d| d.notices.add(version));
         Ok(())
+    }
+
+    fn want(&self, _: &mut Session, database: Oid, committed: u64) {
+        self.with(database, |d| d.notices.passed(committed));
     }
 
     fn notices(&self, database: Oid) -> Notices {

@@ -51,8 +51,10 @@ impl Client {
         };
         let Some(mine) = sql.trying().filter(|a| a.by == by) else { return Ok(None) };
         let orders = sql.orders_of(mine.number).ok_or_else(overtaken)?;
-        client.own = Some(Own { xid: xid_of(r.txn).unwrap_or(0), id: r.txn, beat: now });
+        let own = Own { xid: xid_of(r.txn).unwrap_or(0), id: r.txn };
+        client.goes_on(own, now, Some(mine.number));
         client.orders = Orders::between(orders, sql.undone.clone());
+        client.pulse.recorded();
         client.trying = Some(Trying { number: mine.number, orders });
         Ok(Some(client))
     }
@@ -75,7 +77,7 @@ impl Client {
     /// Another session undid it.
     pub(super) fn attempting(&mut self) -> SqlResult<()> {
         let Some(Trying { number, .. }) = self.trying else { return Ok(()) };
-        let change = RecordChange::Attempting { number, spans: self.spans.intervals() };
+        let change = RecordChange::Attempting { number, spans: self.pulse.spans().intervals() };
         let r = self.record(change)?.map_err(|e| failed(&e))?;
         let trying = r.sql.as_ref().and_then(|s| s.trying());
         let goes_on = r.status == TxnStatus::Pending && trying.is_some_and(|a| a.number == number);
@@ -86,6 +88,7 @@ impl Client {
     /// meets what is left does the same.
     pub fn give_up(&mut self) {
         let (Some(t), Some(own)) = (self.trying.take(), self.own) else { return };
+        self.pulse.end();
         let undo = RecordChange::UndoAttempt { number: t.number };
         let mut asks = vec![super::change_of(own.id, undo)];
         let release = |key: &Vec<u8>| {

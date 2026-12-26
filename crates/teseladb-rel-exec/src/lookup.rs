@@ -98,6 +98,14 @@ pub(crate) fn strategy_in(
     Ok((place.strategy, place.right))
 }
 
+/// The type of the right side of an operator, when it is the equality of the family of a class.
+pub(crate) fn equal_in(s: &mut Session, operator: Oid, class: Oid) -> SqlResult<Option<Oid>> {
+    let family = s.need(CacheId::Claoid, &[class.into()])?.oid(pg_opclass::OPCFAMILY)?;
+    let found = places(s, operator)?;
+    let place = found.iter().find(|p| p.family == family && p.ordered && p.strategy == EQUAL);
+    Ok(place.map(|p| p.right))
+}
+
 /// The support function of a family for two types, 0 without one.
 pub(crate) fn support(
     s: &mut Session,

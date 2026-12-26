@@ -274,7 +274,10 @@ impl Command {
                 }
             }
             Command::EndTxn { record } | Command::PushTxn { record } => record.encode_into(&mut e),
-            Command::Rows { kind: _, changes, live_delta } => {
+            Command::Rows { kind, changes, live_delta } => {
+                if let RowsKind::Commit(done) = kind {
+                    crate::rows::put_done(&mut e, done);
+                }
                 crate::rows::put_changes(&mut e, changes);
                 e.var(zigzag(*live_delta));
             }
@@ -454,15 +457,18 @@ impl Command {
                 }
                 Command::PutIntents { txn, record_key, intents }
             }
-            KIND_LOCK_ROWS | KIND_RELEASE_LOCKS | KIND_PUT_ROWS => Command::Rows {
-                kind: match kind {
-                    KIND_LOCK_ROWS => RowsKind::Lock,
-                    KIND_RELEASE_LOCKS => RowsKind::Release,
-                    _ => RowsKind::Put,
-                },
-                changes: crate::rows::get_changes(&mut d)?,
-                live_delta: unzigzag(d.var()?),
-            },
+            KIND_LOCK_ROWS | KIND_RELEASE_LOCKS | KIND_PUT_ROWS | KIND_COMMIT_ROWS => {
+                Command::Rows {
+                    kind: match kind {
+                        KIND_COMMIT_ROWS => RowsKind::Commit(crate::rows::get_done(&mut d)?),
+                        KIND_LOCK_ROWS => RowsKind::Lock,
+                        KIND_RELEASE_LOCKS => RowsKind::Release,
+                        _ => RowsKind::Put,
+                    },
+                    changes: crate::rows::get_changes(&mut d)?,
+                    live_delta: unzigzag(d.var()?),
+                }
+            }
             KIND_SEQUENCE_RESERVE => {
                 Command::SequenceReserve { key: d.bytes()?.to_vec(), state: d.bytes()?.to_vec() }
             }

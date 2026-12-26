@@ -15,6 +15,7 @@ use teseladb_rel_core::{Env, FnTable, Session, Severity, SqlError, SqlResult, st
 use teseladb_rel_nodes::explain::{Explaining, MemoryUse};
 use teseladb_rel_session::channel::{self, Channel, Moment, Port, Stop};
 use teseladb_rel_session::dispatch::{self, Flow};
+use teseladb_rel_session::node::leases::Seat;
 use teseladb_rel_session::node::{Answer, Ask, Peers, activity};
 use teseladb_rel_session::start::{Client, Login, Progress};
 use teseladb_rel_session::wiring::{self, Core, Place};
@@ -93,7 +94,7 @@ impl Desk {
         let place = Place {
             cluster: Rc::new(line.seat(Rc::new(Still))),
             peers: Rc::new(crew.clone()),
-            holder: 1 << 16 | number,
+            seat: Seat { holder: 1 << 16 | number, run: 1 },
             root: [ROOT, b"~"].concat(),
             files: files::FILES,
             programs: ServerPrograms::default(),
@@ -156,8 +157,7 @@ impl Desk {
         let port = Rc::new(self.wire(None, 1, Arc::default()));
         let (mut s, _) = self.core.session(Rc::new(self.line.seat(Rc::new(Still))), port);
         let leases = self.core.leases();
-        let mut done: SqlResult<()> =
-            told.iter().try_for_each(|(d, version)| leases.told(&mut s, *d, *version));
+        let mut done: SqlResult<()> = told.iter().try_for_each(|ask| leases.told(&mut s, ask));
         if renews {
             done = done.and_then(|()| leases.renew(&mut s));
         }

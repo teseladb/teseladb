@@ -30,7 +30,9 @@
 //!
 //! [`VIEW_SPAN`]: crate::host::VIEW_SPAN
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -40,7 +42,7 @@ use teseladb_lsm::{
     BlockNeed, Kind, Published, SharedBackScan, SharedColumnStep, SharedLsm, SharedRead,
     SharedScan, SharedStep, ViewCache,
 };
-use teseladb_multiraft::NodeClock;
+use teseladb_multiraft::{NodeClock, StopReads};
 use teseladb_types::{GroupId, Nanos};
 
 use crate::ack::{WriteConcern, met_without_entry};
@@ -50,31 +52,62 @@ use crate::host::Mutation;
 use crate::latch::{KeySlots, SpanKeys};
 use crate::push::Piece;
 use crate::read::ReadConcern;
+use crate::rows::held::HeldRows;
 use crate::sm::{dedup_key, split_value};
-use crate::tscache::word;
+use crate::tscache::{unword, word};
+
+pub mod rows;
+pub mod writes;
 
 /// Whether the views a leader published of the keys it holds still stand (005 FR-028). The core
-/// withdraws them before another leader of those keys can start on the same node: when a cut
-/// takes keys from the range, and when the leader's state goes, because its term ended or its
-/// range left the core. Dropping it withdraws them.
+/// withdraws them before another leader of those keys can start: when a cut takes keys from the
+/// range, when a merge freezes it, when it tells another voter to take its place, and when the
+/// leader's state goes, because its term ended or its range left the core. Dropping it withdraws
+/// them.
 #[derive(Debug, Default)]
-pub(crate) struct Standing(Arc<AtomicBool>);
+pub(crate) struct Standing(Rc<RefCell<Arc<AtomicBool>>>);
 
 impl Standing {
     /// The flag of the views published from now on: set once they are withdrawn.
     pub(crate) fn flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.0.borrow())
     }
 
     /// Withdraws the views published so far; those published after it stand.
     pub(crate) fn renew(&mut self) {
-        *self = Standing::default();
+        withdraw(&self.0);
+        self.0.replace(Arc::default());
     }
+
+    /// What the core runs as the leader tells another voter to take its place: how far its views were read, now that
+    /// they serve nothing more.
+    pub(crate) fn stops(&self, outside: Arc<AtomicU64>) -> StopReads {
+        let flag = Rc::clone(&self.0);
+        Box::new(move || read_up_to(&flag, &outside).physical)
+    }
+
+    /// Withdraws the views published so far, as [`Standing::renew`] does, and tells how far they were read.
+    pub(crate) fn end(&mut self, outside: &AtomicU64) -> Hlc {
+        let read = read_up_to(&self.0, outside);
+        self.renew();
+        read
+    }
+}
+
+fn withdraw(flag: &RefCell<Arc<AtomicBool>>) {
+    flag.borrow().store(true, Ordering::SeqCst);
+}
+
+/// Withdraws the views and only then looks at `outside`, the bound that a read raises to its mark before it looks at
+/// whether its view stands: a read is either under what this gives or not served.
+fn read_up_to(flag: &RefCell<Arc<AtomicBool>>, outside: &AtomicU64) -> Hlc {
+    withdraw(flag);
+    unword(outside.load(Ordering::SeqCst))
 }
 
 impl Drop for Standing {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        withdraw(&self.0);
     }
 }
 
@@ -127,6 +160,10 @@ pub struct RangeView {
     withdrawn: Arc<AtomicBool>,
     /// The cold tier's state when the core published the view (025 FR-065).
     archive: Option<Arc<crate::archive::Archive>>,
+    /// What the transactions of SQL that have not ended have in the memory of the leader (033 FR-021), and its number when
+    /// the core published the view.
+    kept: Arc<HeldRows>,
+    kept_turn: u64,
     lsm: SharedLsm,
     clock: NodeClock,
 }
@@ -214,6 +251,7 @@ pub(crate) struct ViewParts {
     pub(crate) multikey: Arc<AtomicU64>,
     pub(crate) withdrawn: Arc<AtomicBool>,
     pub(crate) archive: Option<Arc<crate::archive::Archive>>,
+    pub(crate) kept: Arc<HeldRows>,
 }
 
 impl RangeView {
@@ -242,6 +280,8 @@ impl RangeView {
             counts: p.counts,
             withdrawn: p.withdrawn,
             archive: p.archive,
+            kept_turn: p.kept.turn(),
+            kept: p.kept,
             lsm,
             clock,
         }
@@ -1230,8 +1270,7 @@ impl RangeView {
                 return true;
             }
             let now = self.released.load(Ordering::SeqCst);
-            now != released
-                && self.spans.released().any_in((released, now), (start, end)).unwrap_or(true)
+            now != released && self.spans.released_in((released, now), (start, end)).unwrap_or(true)
         }
     }
 }

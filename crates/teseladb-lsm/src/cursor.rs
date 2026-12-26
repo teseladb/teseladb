@@ -294,21 +294,11 @@ impl Cursor {
     /// this key alone: then the index takes it to the block of the next key without reading
     /// the blocks that hold only older versions (a document updated often fills blocks with
     /// them). Past the versions it steps over, it searches its own block when the index says
-    /// the next key is there, and the index otherwise. A memtable's cursor steps over as many
-    /// and then seeks.
+    /// the next key is there, and the index otherwise. A memtable's cursor goes on from the way
+    /// to its key, whatever the number of its versions.
     pub(crate) fn skip_versions(&mut self, logical: &[u8], stepped: usize) -> Result<(), LsmError> {
         if let Cursor::Mem(m) = self {
-            let mut past = false;
-            for _ in 0..stepped {
-                m.mem.step(&mut m.place);
-                past = m.mem.at(&m.place).is_none_or(|(k, _)| entry::logical(k) != logical);
-                if past {
-                    break;
-                }
-            }
-            if !past {
-                m.mem.place(&entry::after_all_versions(logical), &mut m.place);
-            }
+            m.mem.pass_key(&mut m.place);
             m.settle();
             return Ok(());
         }

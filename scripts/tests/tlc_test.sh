@@ -66,6 +66,34 @@ ok=1
 [[ $rc -eq 1 && ! -f $results ]] && grep -q "Broken.cfg: TLC found an error" <<<"$out" && ok=0
 check "--all fails without writing RESULTS.md when a model fails (exit $rc)" "$ok" "$out"
 
+# TLC's state files go with it: when it ends, when it finds an error and when it is stopped. In Docker they are in the
+# container, which goes too.
+mkdir -p "$WORK/endless" "$WORK/states"
+sed -e 's/MODULE Broken/MODULE Endless/' -e "s/x < 3 .. x' = x + 1/x' = x + 1/" -e 's/x <= 2/x >= 0/' \
+  "$WORK/broken/Broken.tla" >"$WORK/endless/Endless.tla"
+cp "$WORK/broken/Broken.cfg" "$WORK/endless/Endless.cfg"
+leaves_nothing() {
+  local left
+  left=$(find "$WORK/states" -mindepth 1 | head -3)
+  check "nothing of the states is left after $1" "$([[ -z $left ]] && echo 0 || echo 1)" "$left"
+}
+TMPDIR=$WORK/states scripts/tlc.sh spec/tla/Smoke.tla >/dev/null 2>&1 || true
+leaves_nothing "a run that ends"
+TMPDIR=$WORK/states scripts/tlc.sh "$WORK/broken/Broken.tla" >/dev/null 2>&1 || true
+leaves_nothing "a broken invariant"
+TMPDIR=$WORK/states scripts/tlc.sh "$WORK/endless/Endless.tla" >"$WORK/endless/out" 2>&1 &
+run=$!
+for _ in $(seq 100); do
+  grep -q "^Computing initial states" "$WORK/endless/out" && break
+  sleep 0.2
+done
+kill -TERM "$run"
+wait "$run" && rc=0 || rc=$?
+check "a run told to stop does not go on (exit $rc)" "$([[ $rc -eq 143 ]] && echo 0 || echo 1)" \
+  "$(cat "$WORK/endless/out")"
+check "TLC stops with the run" "$(pgrep -f "$WORK/endless" >/dev/null && echo 1 || echo 0)"
+leaves_nothing "a run told to stop"
+
 # Usage errors.
 usage_error() {
   local rc

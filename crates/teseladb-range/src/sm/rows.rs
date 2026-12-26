@@ -4,8 +4,10 @@
 use teseladb_lsm::{Kind, VersionWrite};
 
 use super::{ApplyCtx, ApplyError, RangeSm};
-use crate::intents::IntentOp;
+use crate::command::{DedupKey, RowsKind};
+use crate::intents::{IntentOp, TxnId};
 use crate::rows::Change;
+use teseladb_types::GroupId;
 
 /// The type of the value that keeps where a sequence is.
 pub const SEQUENCE_VALUE: u8 = 1;
@@ -20,9 +22,20 @@ fn stored(op: &IntentOp) -> (Kind, Vec<u8>) {
     }
 }
 
+/// What names the commit in one entry of a transaction among the idempotence records of its range.
+pub(crate) fn done_name(txn: TxnId) -> DedupKey {
+    DedupKey { lsid: txn.0, txn_number: 0, stmt_id: crate::onepc::COMMIT_STMT }
+}
+
+fn done_key(g: GroupId, txn: TxnId) -> Vec<u8> {
+    let name = done_name(txn);
+    super::dedup_key(g, name.lsid, name.txn_number, name.stmt_id)
+}
+
 impl RangeSm {
     pub(super) fn apply_rows(
         &mut self,
+        kind: &RowsKind,
         changes: &[Change],
         live_delta: i64,
         ctx: &ApplyCtx,
@@ -50,9 +63,24 @@ impl RangeSm {
                 versions.push(VersionWrite { key, ts: at, kind: Kind::Intent, value });
             }
         }
+        // Whoever asks again for a commit whose answer was lost finds that it was done (`spec/tla/KeptWrites.tla`).
+        let decision = match kind {
+            RowsKind::Commit(done) => {
+                let result = crate::onepc::COMMITTED;
+                Some((
+                    done_key(self.range, done.txn),
+                    super::record_value_reaching(ctx.ts, &done.reach, result),
+                ))
+            }
+            _ => None,
+        };
+        if let Some((key, value)) = &decision {
+            versions.push(VersionWrite { key, ts: ctx.ts, kind: Kind::Put, value });
+        }
         // It writes below the mark of the entry, as a resolution does: a scan outside the core that misses it finds the
         // note when it ends (005 FR-031).
-        if changes.iter().any(|c| c.commit.is_some() || c.stays) {
+        let below = |c: &Change| c.stays || c.commit.as_ref().is_some_and(|(ts, _)| *ts < ctx.ts);
+        if changes.iter().any(below) {
             self.resolved.fetch_max(ctx.index, std::sync::atomic::Ordering::SeqCst);
         }
         let live = self.live.saturating_add_signed(live_delta);

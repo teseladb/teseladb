@@ -254,6 +254,17 @@ pub enum LockOutcome {
     Blocked,
 }
 
+/// What came of locking a key that has to be as a write left it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LockedAs {
+    /// The transaction holds it, and it is as that write left it.
+    Same,
+    /// The transaction holds it, and this is what it has.
+    Other(Option<KvValue>),
+    /// Another transaction does and the caller does not wait.
+    Blocked,
+}
+
 /// Where a span is and how much it holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpanStats {
@@ -359,6 +370,24 @@ pub trait Kv {
         mode: RowLock,
         wait: WaitPolicy,
     ) -> SqlResult<Vec<LockOutcome>>;
+    /// Locks a key until the transaction ends, and says whether its last value is still the one of a write: whoever has that
+    /// value does not read it again.
+    fn lock_as(
+        &mut self,
+        key: &[u8],
+        at: ReadAt,
+        (mode, wait): (RowLock, WaitPolicy),
+        version: Version,
+    ) -> SqlResult<LockedAs> {
+        if self.lock(&[key.to_vec()], at, mode, wait)?.contains(&LockOutcome::Blocked) {
+            return Ok(LockedAs::Blocked);
+        }
+        let value = self.get(key, at.seeing(See::Latest))?;
+        Ok(match value {
+            Some(value) if value.version == version => LockedAs::Same,
+            value => LockedAs::Other(value),
+        })
+    }
     /// Lets go of the last lock taken of a key, before the transaction ends: there was nothing to hold.
     fn unlock(&mut self, _key: &[u8], _: ReadAt) -> SqlResult<()> {
         Ok(())
@@ -378,6 +407,12 @@ pub trait Kv {
     /// version of its own, so a read at a mark of before still finds it while they keep their history; the store in
     /// memory of the tests keeps none.
     fn clear(&mut self, span: Span) -> SqlResult<()>;
+    /// Asks for the ranges that are cut inside a span that [`Kv::clear`] left without anything to be joined, and gives how
+    /// many of those cuts are still there: whoever frees the span comes back until there are none (FR-018). A store that
+    /// is not cut into ranges has none.
+    fn join_ranges(&mut self, _: &Span) -> SqlResult<usize> {
+        Ok(0)
+    }
     /// Some keys of a span chosen at random with their values, `most` or all if there are fewer, in the order of the keys.
     /// Ranges with many blocks give those of some of them; the same seed chooses the same ones.
     fn sample(&mut self, span: Span, at: ReadAt, how: (usize, u64)) -> SqlResult<KvSample> {
@@ -397,6 +432,10 @@ pub trait Kv {
     /// changes the plan.
     fn about(&mut self, span: &Span) -> SqlResult<SpanStats> {
         self.stats(span)
+    }
+    /// The nodes that lead the ranges of a span ([`SpanStats::leaders`]), for who does not ask how much it holds.
+    fn leaders(&mut self, span: &Span) -> SqlResult<Vec<u64>> {
+        Ok(self.about(span)?.leaders)
     }
     /// The parts of a span that each range has, in order; none when it is not known.
     fn parts(&mut self, _: &Span) -> SqlResult<Vec<KvPart>> {

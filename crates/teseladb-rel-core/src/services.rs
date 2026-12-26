@@ -204,6 +204,9 @@ pub struct ScanSpec {
     pub exact_order: bool,
     /// About how many rows will be read, to ask for no more; 0 is unknown.
     pub limit: u64,
+    /// The plan scans the table whole and the store is asked, by the index of its key, for the row that the condition
+    /// names: the statistics count it as a scan of the table that read that row.
+    pub counts_as_table: bool,
 }
 
 /// A scan in course.
@@ -540,6 +543,15 @@ pub trait Store {
     /// Those of [`Store::placement`].
     fn about(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Placement> {
         self.placement(s, rel)
+    }
+    /// The node that leads each range of the relation, as [`Placement::leaders`] says them, for who does not ask how large it
+    /// is: no row is read.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::placement`].
+    fn leaders(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Vec<u64>> {
+        Ok(self.about(s, rel)?.leaders)
     }
     /// The rows at `ids`, each in its place; `None` for those the active snapshot does not see. For the rows a bitmap of
     /// several indexes gives.

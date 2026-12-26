@@ -165,6 +165,14 @@ name = "rel_requests"
 harness = false
 
 [[test]]
+name = "rel_joint"
+harness = false
+
+[[test]]
+name = "rel_moves"
+harness = false
+
+[[test]]
 name = "rel_waits"
 harness = false
 

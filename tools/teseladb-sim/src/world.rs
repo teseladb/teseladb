@@ -52,6 +52,7 @@ const FRAME_CHUNK: u8 = 3;
 const FRAME_ACK: u8 = 4;
 const FRAME_FORWARD: u8 = 5;
 const FRAME_FORWARD_RESP: u8 = 6;
+const FRAME_PING: u8 = 7;
 /// Snapshots are taken this often in the simulator, so that transfers and restarts from a
 /// snapshot happen in every run.
 pub const SIM_SNAPSHOT_ENTRIES: u64 = 8;
@@ -93,6 +94,10 @@ pub fn encode_frame(f: &PeerFrame) -> Bytes {
             for r in rs {
                 e.u64(r.group.0).u64(r.term).bool(r.ok).u64(r.lease_seq);
             }
+        }
+        PeerFrame::Ping { wall_ms, hlc, seen_ms, asks } => {
+            e.u8(FRAME_PING).u64(*wall_ms).u64(hlc.physical).u32(hlc.logical).bool(*asks);
+            e.bool(seen_ms.is_some()).i64(seen_ms.unwrap_or_default());
         }
         PeerFrame::SnapshotChunk(c) => {
             e.u8(FRAME_CHUNK).u64(c.group.0).u64(c.index).u64(c.term).u64(c.offset);
@@ -192,6 +197,13 @@ pub fn decode_frame(b: &[u8]) -> PeerFrame {
                 })
                 .collect();
             PeerFrame::HeartbeatResps { wall_ms, hlc, resps: rs }
+        }
+        FRAME_PING => {
+            let wall_ms = d.u64().expect(bad);
+            let hlc = Hlc { physical: d.u64().expect(bad), logical: d.u32().expect(bad) };
+            let (asks, told) = (d.bool().expect(bad), d.bool().expect(bad));
+            let seen_ms = d.i64().expect(bad);
+            PeerFrame::Ping { wall_ms, hlc, seen_ms: told.then_some(seen_ms), asks }
         }
         FRAME_CHUNK => PeerFrame::SnapshotChunk(Chunk {
             group: GroupId(d.u64().expect(bad)),
@@ -349,6 +361,10 @@ pub const CLUSTER_TICK: Nanos = Nanos::from_millis(10);
 /// The longest a node waiting for its clock to pass the HLC bound sleeps before it looks again
 /// (the server's `start_clock` sleeps at most 50 ms at a time).
 pub const START_POLL: Nanos = Nanos::from_millis(50);
+
+/// How long the answer of another core of the node takes to come back, in microseconds: its message waits for the turn of
+/// the core that asked.
+const BACK_US: (u64, u64) = (5, 60);
 
 /// Core of a node, with its disk (each core has its own I/O executor, like the production disk
 /// thread; their files are in different directories).
@@ -999,6 +1015,21 @@ impl World {
         }
     }
 
+    /// The faults are over, those too that the plan left for an operation still to come: a disk that nobody syncs for some
+    /// seconds would fail long after the last one, in the time a workload has to show that everything goes on.
+    pub fn heal(&mut self) {
+        self.healed = true;
+        self.net.heal();
+        for n in &mut self.nodes {
+            n.clock.resync();
+            n.disk_slow = 1;
+            for d in n.disks_mut() {
+                d.set_capacity(u64::MAX);
+                d.forget_errors();
+            }
+        }
+    }
+
     /// The node crashes: it loses its RAM and what was not synced; the pending events of this life
     /// are dropped when they arrive.
     pub fn crash_node(&mut self, node: u32) {
@@ -1223,6 +1254,15 @@ impl World {
         self.pump(node, core);
     }
 
+    /// After a workload handed a request to a cluster core: what the core produced leaves at once, as in the server, whose
+    /// core sends it in the turn that took the request in; and `client` gets a turn once an answer that needs nobody else
+    /// had time to come back from that core.
+    pub fn handed(&mut self, (node, core): (u32, u16), client: u32) {
+        self.settle(node, core);
+        let at = self.now + Nanos::from_micros(self.rng.range(BACK_US.0, BACK_US.1));
+        self.schedule(at, Event::Client { client });
+    }
+
     /// Keeps the first violation a checker reports.
     fn note(&mut self, r: Result<(), Violation>) {
         self.violation = self.violation.take().or(r.err());
@@ -1328,10 +1368,13 @@ impl World {
         if !self.nodes[to as usize].alive || !self.net.accept(from, to, core, epoch) {
             return;
         }
-        let now = self.local(to);
+        let (now, wall) = (self.local(to), self.wall_ms(to));
         let sender = NodeId(u64::from(from) + 1);
         let c = self.nodes[to as usize].cores[core as usize].cluster.as_deref_mut();
         let c = c.expect("powered on");
+        // The turn that reads a frame reads the clocks first, as the server's cores do: the frame's sample of the
+        // sender's clock compares it with a reading of after it came (005 FR-006).
+        c.on_clock(now, wall);
         c.on_peer_message(sender, decode_frame(frame), now);
         let strays = c.take_strays();
         self.flush(to, core);

@@ -7,12 +7,13 @@ use std::rc::{Rc, Weak};
 
 use teseladb_names::rel::PRODUCT_LOWER;
 use teseladb_rel_catalog::bootstrap::{Initial, initial};
-use teseladb_rel_catalog::lease::Host;
+use teseladb_rel_catalog::lease::Notices;
 use teseladb_rel_core::server_file::{ServerFiles, ServerPrograms};
 use teseladb_rel_core::{Oid, Session, SqlError, SqlResult};
 use teseladb_rel_session::channel::{self, Moment, Port};
 use teseladb_rel_session::dispatch::{self, Flow};
-use teseladb_rel_session::node::Peers;
+use teseladb_rel_session::node::leases::{Seat, clean};
+use teseladb_rel_session::node::{Ask, Peers};
 use teseladb_rel_session::start::{Client, Login, Of, Progress, Site};
 use teseladb_rel_session::wiring::{Core, Place};
 use teseladb_rel_txn::port::Cluster;
@@ -23,6 +24,7 @@ use teseladb_sqlwire::rel::frame::Message;
 use teseladb_sqlwire::rel::hba::{self, Rule};
 use teseladb_sqlwire::rel::start::{Replication, Startup};
 
+use crate::workloads::rel_cluster::driver::LATE_MS;
 use crate::workloads::rel_cluster::remote::Remote;
 
 /// Where what the nodes share is kept.
@@ -30,11 +32,14 @@ const ROOT: &[u8] = b"\x01~";
 /// The database of the sessions.
 pub const DATABASE: Oid = Oid(5);
 /// Those whose schema a session uses: its own and that of the shared catalogs.
-const SCHEMAS: [Oid; 2] = [Oid::INVALID, DATABASE];
+pub const SCHEMAS: [Oid; 2] = [Oid::INVALID, DATABASE];
 /// The milliseconds from 1970 to 2000.
 const EPOCH_MS: i64 = 946_684_800_000;
 /// How long a session thinks at most without looking at its leases, in milliseconds.
 const SLICE_MS: u64 = 50;
+/// How long a range has to do what a session asks for: far less than in the server, so that a core that comes back gives
+/// back the leases it had long before a run ends.
+pub const DEADLINE_MS: u64 = 1_500;
 /// How often a core renews its leases, in microseconds.
 pub const RENEWS: i64 = 1_000_000;
 const RULES: &str = "host all all 127.0.0.1/32 trust";
@@ -183,9 +188,11 @@ struct Desk {
     core: Core,
     /// The one that tends the leases.
     own: RefCell<Session>,
-    /// How many times the node had been told of a change of each schema when this core last looked.
-    seen: Cell<[u64; 2]>,
+    /// What the node had been told of each schema when this core last looked.
+    seen: Cell<[Notices; 2]>,
     renewed: Cell<i64>,
+    /// When it began.
+    began: i64,
     /// Whether the leases of who had this place before are given back.
     placed: Cell<bool>,
 }
@@ -198,16 +205,17 @@ impl Desk {
         let place = Place {
             cluster: remote.clone(),
             peers: remote.clone(),
-            holder: holder(&remote),
+            seat: Seat { holder: holder(&remote), run: remote.who.session },
             root: ROOT.to_vec(),
             files: ServerFiles::default(),
             programs: ServerPrograms::default(),
         };
         let core = Core::new(place, initial)?;
         let (own, _) = core.session(Rc::new(remote.aside()), wire.clone());
-        let (renewed, seen) = (Cell::new(wire.now()), SCHEMAS.map(|d| remote.changes(d).count));
+        let (began, seen) = (wire.now(), SCHEMAS.map(|d| remote.changes(d)));
+        let renewed = Cell::new(began);
         let (own, seen, placed) = (RefCell::new(own), Cell::new(seen), Cell::new(false));
-        let desk = Rc::new(Desk { remote, wire, core, own, seen, renewed, placed });
+        let desk = Rc::new(Desk { remote, wire, core, own, seen, renewed, began, placed });
         desk.wire.desk.replace(Rc::downgrade(&desk));
         Ok(desk)
     }
@@ -222,23 +230,24 @@ impl Desk {
 
     fn look(&self, own: &mut Session) -> SqlResult<()> {
         let leases = self.core.leases();
-        if !self.placed.get() {
-            for database in SCHEMAS {
-                for lease in leases.host.leases(own, database)? {
-                    if lease.holder == holder(&self.remote) {
-                        leases.host.release(own, database, lease.version)?;
-                    }
-                }
-            }
+        // While a range can still do what who was here before asked for, a transaction of it may commit.
+        let outlived =
+            (self.wire.now() - self.began) / 1_000 > (DEADLINE_MS + LATE_MS).cast_signed();
+        if outlived && !self.placed.get() {
+            let (cluster, mine): (Rc<dyn Cluster>, _) = (self.remote.clone(), holder(&self.remote));
+            clean(&cluster, ROOT, self.remote.who.session, &|holder| holder == mine)?;
             self.placed.set(true);
         }
         for (at, database) in SCHEMAS.into_iter().enumerate() {
-            let (changes, mut seen) = (self.remote.changes(database), self.seen.get());
-            if changes.count != seen[at] {
-                leases.told(own, database, changes.version)?;
-                seen[at] = changes.count;
-                self.seen.set(seen);
+            let (told, mut seen) = (self.remote.changes(database), self.seen.get());
+            let before = std::mem::replace(&mut seen[at], told);
+            if told.count != before.count {
+                leases.told(own, &Ask::Changing(database, told.version))?;
             }
+            if told.committed != before.committed {
+                leases.told(own, &Ask::Changed(database, told.committed))?;
+            }
+            self.seen.set(seen);
         }
         if self.wire.now() - self.renewed.get() >= RENEWS {
             leases.renew(own)?;
@@ -290,11 +299,6 @@ impl Node {
     /// Sends a statement and reads what comes back.
     fn send(&mut self, text: &str) -> Result<Rows, Failure> {
         if self.session.is_none() {
-            if !self.desk.placed.get() {
-                // It would give back its own leases with those of who was here before.
-                let message = "the leases of the core are not there".to_owned();
-                return Err(Failure { message, ..Failure::default() });
-            }
             self.enter()?;
         }
         let Some((s, _)) = self.session.as_mut() else { return Err(Failure::default()) };

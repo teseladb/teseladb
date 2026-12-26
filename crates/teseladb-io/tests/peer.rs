@@ -154,6 +154,8 @@ fn all() -> Vec<PeerMsg> {
         })),
         PeerMsg::JoinResponse(Err("fingerprint denied".into())),
         PeerMsg::ClockReport { node: NodeId(2), offset_ms: -250 },
+        PeerMsg::Ping { wall_ms: 1_800_000_000_321, hlc: HLC, seen_ms: Some(-7), asks: true },
+        PeerMsg::Ping { wall_ms: 1_800_000_000_322, hlc: HLC, seen_ms: None, asks: false },
         PeerMsg::NodeSuspect { node: NodeId(3), suspect: true },
         PeerMsg::AuthLeaseAsk { node: NodeId(3), seq: 9, applied: 41 },
         PeerMsg::AuthLeaseGrant { node: NodeId(3), seq: 9, commit: 42, fenced: 40 },
@@ -195,8 +197,8 @@ fn every_kind_round_trips() {
         assert_eq!(decode_frame(&f), Ok(Some((m.clone(), f.len()))), "{m:?}");
         kinds.insert(m.kind());
     }
-    // 25 since a join with the node's inference is `0x43` (026 T082).
-    assert_eq!(kinds.len(), 25);
+    // 26 since the pings have a kind of their own, `0x05` (005 FR-006).
+    assert_eq!(kinds.len(), 26);
     // A `RaftBatch` that does not fit a frame of 1 MiB travels in `RaftChunk` pieces (005 FR-023).
     kinds.insert(RAFT_CHUNK_KIND);
     // The frames of the native SQL (025 FR-046); their own round trips are in the server's
@@ -306,7 +308,7 @@ fn length_limits() {
 fn unknown_kinds_and_flags() {
     // Unknown: rejected as soon as the kind byte arrives.
     for kind in [
-        0x00u8, 0x05, 0x0f, 0x10, 0x18, 0x19, 0x1b, 0x22, 0x37, 0x4a, 0x4b, 0x60, 0x63, 0x66, 0x7e,
+        0x00u8, 0x06, 0x0f, 0x10, 0x18, 0x19, 0x1b, 0x22, 0x37, 0x4a, 0x4b, 0x60, 0x63, 0x66, 0x7e,
         0x80, 0xff,
     ] {
         assert_eq!(

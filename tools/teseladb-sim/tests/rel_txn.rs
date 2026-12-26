@@ -9,12 +9,16 @@ use teseladb_sim::world::{Event, World};
 use teseladb_sim::{SimConfig, Verdict, run_workload};
 use teseladb_types::Nanos;
 
-fn passes(faults: FaultPlan, seeds: std::ops::RangeInclusive<u64>) {
+fn passes_with(nodes: u32, faults: FaultPlan, seeds: std::ops::RangeInclusive<u64>) {
     for seed in seeds {
-        let cfg = SimConfig { workload: "rel-txn".into(), faults, ..SimConfig::default() };
-        let r = run_workload(&cfg, seed, RelTxn::boxed(3, 2));
-        assert_eq!(r.verdict, Verdict::Pass, "{faults:?} seed {seed}");
+        let cfg = SimConfig { workload: "rel-txn".into(), faults, nodes, ..SimConfig::default() };
+        let r = run_workload(&cfg, seed, RelTxn::boxed(nodes, 2));
+        assert_eq!(r.verdict, Verdict::Pass, "{faults:?} seed {seed} with {nodes} nodes");
     }
+}
+
+fn passes(faults: FaultPlan, seeds: std::ops::RangeInclusive<u64>) {
+    passes_with(3, faults, seeds);
 }
 
 #[test]
@@ -25,6 +29,34 @@ fn every_level_gives_what_it_says_with_faults() {
 #[test]
 fn and_with_heavy_ones() {
     passes(FaultPlan::Heavy, 1..=4);
+}
+
+/// On one node its sessions write most of their rows in the table of the range by themselves (033 FR-021).
+#[test]
+fn every_level_gives_what_it_says_on_a_node_alone() {
+    passes_with(1, FaultPlan::Default, 1..=8);
+    passes_with(1, FaultPlan::Heavy, 1..=4);
+}
+
+/// A transaction locked a key straight in the log, and another one that read an interval was told that nobody had it (26-12-2026).
+#[test]
+fn what_went_straight_to_the_log_is_seen_seed_18() {
+    passes(FaultPlan::Default, 18..=18);
+}
+
+/// A node that had just handed its range over said that the record of a transaction was not there (26-12-2026).
+#[test]
+fn a_node_that_no_longer_leads_says_nothing_of_a_record_seed_755() {
+    passes(FaultPlan::Default, 755..=755);
+}
+
+/// Two serializable transactions read the same two keys and each wrote one of them. One was being prepared, and the other did
+/// not see its name while it went from the memory of the leader to the log (25-12-2026).
+#[test]
+fn a_name_on_its_way_to_the_log_is_seen_seeds_12_21_74() {
+    for seed in [12, 21, 74] {
+        passes(FaultPlan::Default, seed..=seed);
+    }
 }
 
 /// The clock of a node goes back more than a second while a transaction is about to take its mark: it waits, and does not

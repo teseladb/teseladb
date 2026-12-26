@@ -13,7 +13,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use teseladb_hlc::Hlc;
-use teseladb_lsm::{BackScan, ColumnStep, Columns, Found, Kind, Lookup, Lsm, Scan, Step, TimeScan};
+use teseladb_lsm::{
+    BackScan, ColumnStep, Columns, Found, Kind, Lookup, Lsm, Scan, Step, Stop, TimeScan, View,
+};
 
 use crate::intents::{Intent, IntentOp, IntentOwner, TxnId, pred};
 use crate::sm::split_value;
@@ -50,6 +52,9 @@ pub struct RowView {
     pub below: Option<u32>,
     /// The orders that transactions undid, its own among them.
     pub undone: BTreeMap<TxnId, crate::rows::Undone>,
+    /// Its own transaction has nothing in what it reads, so nobody looks for it: that takes a second scan of every version
+    /// above the mark.
+    pub elsewhere: bool,
 }
 
 /// What a read does with an intent it met at or below its mark.
@@ -69,8 +74,8 @@ pub enum Decision {
 /// Why a visible version could not be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadFault {
-    /// An intent of a transaction the reader knows nothing about.
-    Intent(IntentOwner),
+    /// The first intent of each of some transactions the reader knows nothing about, one at least.
+    Intents(Vec<IntentOwner>),
     /// The LSM failed, or an intent does not decode.
     Unavailable,
     /// A version above the read's mark and inside its uncertainty window, at this mark (008
@@ -121,6 +126,11 @@ impl TxnView {
 }
 
 impl TxnView {
+    /// The reader's own transaction, if it may have something in what it reads.
+    pub(crate) fn own_here(&self) -> Option<TxnId> {
+        self.own.filter(|_| !self.rows.elsewhere)
+    }
+
     /// What an intent of a transaction this reader sees gives it: `None` for the version below it.
     fn op_of(&self, intent: Intent) -> Option<IntentOp> {
         let Some(rows) = &intent.rows else { return Some(intent.op) };
@@ -167,7 +177,7 @@ pub fn resolve_found(
     match view.decide(key, intent, f.ts, mark) {
         Decision::Value(op) => Ok(Ok(op_value(op))),
         Decision::Below(at) => Ok(Err(pred(at))),
-        Decision::Push(owner) => Err(ReadFault::Intent(owner)),
+        Decision::Push(owner) => Err(ReadFault::Intents(vec![owner])),
         Decision::Uncertain(c) => Err(ReadFault::Uncertain(c)),
     }
 }
@@ -180,7 +190,21 @@ pub fn read_visible(
     (read_ts, uncertain_to): (Hlc, Option<Hlc>),
     view: &TxnView,
 ) -> Option<Result<Visible, ReadFault>> {
-    if let Some(own) = view.own {
+    // It looks from one mark down to the next and starts again at a miss: the blocks just read are held until it has
+    // its version (004 FR-058).
+    lsm.borrow_mut().hold_blocks();
+    let read = visible_at(lsm, key, (read_ts, uncertain_to), view);
+    lsm.borrow_mut().release_blocks(read.is_some());
+    read
+}
+
+fn visible_at(
+    lsm: &RefCell<Lsm>,
+    key: &[u8],
+    (read_ts, uncertain_to): (Hlc, Option<Hlc>),
+    view: &TxnView,
+) -> Option<Result<Visible, ReadFault>> {
+    if let Some(own) = view.own_here() {
         // Its own intent, at whatever mark it was written.
         match lookup(lsm, key, NEWEST)? {
             Ok(Some(f)) if f.kind == Kind::Intent => match Intent::decode(&f.value) {
@@ -222,6 +246,49 @@ fn read_from(
     }
 }
 
+/// The most owners a read says at once.
+pub const OWNERS: usize = 256;
+
+/// The owners of the intents that a read met and has to know of. It goes on past the first one to find the others, so
+/// that its reader asks about all of them together and reads again once, and not once for each. What it reads after the
+/// first one is only for that, so it goes on for as much again as it had taken: the reads of an interval with `n` owners
+/// take a few times its entries, and not `n` times.
+#[derive(Debug, Default)]
+pub(crate) struct Met {
+    owners: Vec<IntentOwner>,
+    /// How many entries the read has taken when it stops looking.
+    until: u64,
+}
+
+impl Met {
+    /// The read met some once it had taken `taken` entries.
+    pub(crate) fn add(&mut self, owners: Vec<IntentOwner>, taken: u64) {
+        if self.owners.is_empty() {
+            self.until = taken.saturating_mul(2).max(taken.saturating_add(SCAN_STEP_ENTRIES));
+        }
+        for owner in owners {
+            if self.owners.iter().all(|o| o.txn != owner.txn) {
+                self.owners.push(owner);
+            }
+        }
+    }
+
+    /// Whether it met one, and what it gives is not the answer.
+    pub(crate) fn any(&self) -> bool {
+        !self.owners.is_empty()
+    }
+
+    /// Whether it looks no further.
+    pub(crate) fn enough(&self, taken: u64) -> bool {
+        self.any() && (taken >= self.until || self.owners.len() >= OWNERS)
+    }
+
+    /// The fault of the read, once it looked.
+    pub(crate) fn take(&mut self) -> Option<ReadFault> {
+        self.any().then(|| ReadFault::Intents(std::mem::take(&mut self.owners)))
+    }
+}
+
 /// A document a scan returns: its key and its `(value type, value)`.
 pub type Row = (Vec<u8>, (u8, Vec<u8>));
 
@@ -246,14 +313,62 @@ pub struct Passed {
     pub docs: usize,
 }
 
-/// The intents of the reader's own transaction in a scan's interval, above its read mark.
+/// The intents of the reader's own transaction in a scan's interval, above its read mark. They are looked for as far as the
+/// main scan is, so that the first rows of a long interval do not read all of it.
 struct OwnScan {
     txn: TxnId,
+    view: View,
     scan: TimeScan,
     next: Option<(Vec<u8>, Visible)>,
+    /// Whether `scan` ended.
     done: bool,
-    /// A backward scan's intents, read whole and taken from the last one (a transaction has few).
+    /// Of a backward scan, the start of its interval and the key where what it has looked at begins: each part goes
+    /// from where the main scan is to there, read whole.
+    start: Vec<u8>,
+    from: Vec<u8>,
+    /// The intents of a part of a backward scan, taken from the last one (a transaction has few).
     rest: Vec<(Vec<u8>, Visible)>,
+    /// The entries that the scans of the parts before took.
+    before: u64,
+}
+
+impl OwnScan {
+    fn new(
+        txn: TxnId,
+        view: View,
+        (start, end): (&[u8], &[u8]),
+        read_ts: Hlc,
+        backward: bool,
+    ) -> OwnScan {
+        OwnScan {
+            txn,
+            scan: view.scan_time(start, end, read_ts, NEWEST),
+            view,
+            next: None,
+            done: backward,
+            start: start.to_vec(),
+            from: end.to_vec(),
+            rest: Vec::new(),
+            before: 0,
+        }
+    }
+
+    /// The entries it took so far.
+    fn walked(&self) -> u64 {
+        self.before + self.scan.walked()
+    }
+
+    /// Goes on with the part of a backward scan from `key`, once what it found after it is taken.
+    fn go_back_to(&mut self, key: &[u8], read_ts: Hlc) {
+        if !self.done || !self.rest.is_empty() || self.next.is_some() || self.from.as_slice() <= key
+        {
+            return;
+        }
+        self.before += self.scan.walked();
+        self.scan = self.view.scan_time(key, &self.from, read_ts, NEWEST);
+        self.from = key.to_vec();
+        self.done = false;
+    }
 }
 
 /// The LSM's scan of a [`ScanState`], in key order or from the last key down (H-003).
@@ -327,32 +442,67 @@ pub fn core_scan_totals() -> CoreScans {
     CoreScans { entries: at(0), items: at(1), documents: at(2), metas: at(3) }
 }
 
-/// The keys of `[start, end)` that hold an intent of `txn`, in key order, at most `limit` of them
-/// (the reaper's search of an interval it cannot list key by key, 008 record GC); `None` while a
-/// block is being read.
+/// What a search of the intents of a transaction in an interval found ([`intent_keys`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IntentKeys {
+    /// The keys with an intent of the transaction, in key order.
+    pub keys: Vec<Vec<u8>>,
+    /// Where the search goes on: it found nothing and stopped before the end of the interval.
+    pub goes_on: Option<Vec<u8>>,
+}
+
+/// The keys of `[start, end)` that hold an intent of `txn`, in key order (the reaper's search of an interval it cannot
+/// list key by key, 008 record GC): at most `limit` of them, looking at `stretch` versions at most. A search that found
+/// nothing in its stretch, or before a block that is being read, says where it goes on: whoever asks does so from there,
+/// and no search goes over what another one saw. `None` while the first block it needs is being read.
+///
+/// It went over the whole interval at every call, and began again at each block that it missed: over a table of hundreds
+/// of thousands of rows it kept its core busy 200 ms at a time for minutes (26-12-2026).
 pub fn intent_keys(
     lsm: &RefCell<Lsm>,
     (start, end): (&[u8], &[u8]),
     txn: TxnId,
-    limit: usize,
-) -> Option<Result<Vec<Vec<u8>>, ReadFault>> {
+    (limit, stretch): (usize, usize),
+) -> Option<Result<IntentKeys, ReadFault>> {
     let zero = Hlc { physical: 0, logical: 0 };
     let mut scan = lsm.borrow().view().scan_time(start, end, zero, NEWEST);
     let mut keys: Vec<Vec<u8>> = Vec::new();
-    while keys.len() < limit {
+    // The last key it saw a version of. Its newest one came first, so the search goes on after the key.
+    let mut last: Option<Vec<u8>> = None;
+    let mut seen = 0;
+    let is_whole = loop {
+        if keys.len() >= limit {
+            break true;
+        }
+        if seen >= stretch {
+            break false;
+        }
         match scan.next(&mut lsm.borrow_mut()) {
-            Step::Item(i) if i.kind == Kind::Intent => match Intent::decode(&i.value) {
-                Ok(intent) if intent.is_of(txn) && keys.last() != Some(&i.key) => keys.push(i.key),
-                Ok(_) => {}
-                Err(_) => return Some(Err(ReadFault::Unavailable)),
-            },
-            Step::Item(_) => {}
-            Step::Done => break,
-            Step::Miss(_) => return None,
+            Step::Item(i) => {
+                seen += 1;
+                let of_it = match i.kind == Kind::Intent {
+                    true => Intent::decode(&i.value).map(|intent| intent.is_of(txn)),
+                    false => Ok(false),
+                };
+                match of_it {
+                    Ok(true) if keys.last() != Some(&i.key) => keys.push(i.key.clone()),
+                    Ok(_) => {}
+                    Err(_) => return Some(Err(ReadFault::Unavailable)),
+                }
+                last = Some(i.key);
+            }
+            Step::Done => break true,
+            // With nothing seen it waits for the block: it has nowhere else to go on from.
+            Step::Miss(_) if last.is_none() => return None,
+            Step::Miss(_) => break false,
             Step::Failed(_) => return Some(Err(ReadFault::Unavailable)),
         }
-    }
-    Some(Ok(keys))
+    };
+    let goes_on = last.filter(|_| !is_whole && keys.is_empty()).map(|mut key| {
+        key.push(0);
+        key
+    });
+    Some(Ok(IntentKeys { keys, goes_on }))
 }
 
 /// A scan in progress for a reader with a [`TxnView`]: the LSM's scan at the read mark, where
@@ -387,6 +537,8 @@ pub struct ScanState {
     /// next document when it is one the reader does not keep.
     keep: Option<RowKeep>,
     ruled_out: Option<Vec<u8>>,
+    /// The owners it met.
+    met: Met,
     /// What it took and has not added to the process's counts yet ([`core_scan_totals`]): the
     /// documents and the metas, and the main scan's entries and items already added.
     tally: Tally,
@@ -449,13 +601,9 @@ impl ScanState {
         backward: bool,
     ) -> ScanState {
         let v = lsm.borrow().view();
-        let own = view.own.map(|txn| OwnScan {
-            txn,
-            scan: v.scan_time(start, end, read_ts, NEWEST),
-            next: None,
-            done: false,
-            rest: Vec::new(),
-        });
+        let own = view
+            .own_here()
+            .map(|txn| OwnScan::new(txn, v.clone(), (start, end), read_ts, backward));
         let main = match backward {
             true => MainScan::Backward(v.scan_back(start, end, read_ts)),
             false => MainScan::Forward(Box::new(v.scan(start, end, read_ts))),
@@ -478,6 +626,7 @@ impl ScanState {
             prune: None,
             keep: None,
             ruled_out: None,
+            met: Met::default(),
             tally: Tally::default(),
         }
     }
@@ -571,6 +720,7 @@ impl ScanState {
     /// Fills `main_next`: `Some(Ok(()))` once it is there or the scan ended, `None` while a block
     /// is being read.
     fn fill_main(&mut self, lsm: &RefCell<Lsm>, view: &TxnView) -> Option<Result<(), ReadFault>> {
+        self.main_done |= self.met.enough(self.main.took());
         while self.main_next.is_none()
             && self.main_batch.is_none()
             && self.ruled_out.is_none()
@@ -579,6 +729,7 @@ impl ScanState {
             if let Some((key, at)) = self.below.clone() {
                 match read_from(lsm, &key, at, (self.read_ts, self.uncertain_to), view)? {
                     Ok(v) => self.main_next = Some((key, v)),
+                    Err(ReadFault::Intents(owners)) => self.meet(owners),
                     Err(e) => return Some(Err(e)),
                 }
                 self.below = None;
@@ -611,6 +762,7 @@ impl ScanState {
                     match resolve_found(view, &i.key, found, (self.read_ts, self.uncertain_to)) {
                         Ok(Ok(v)) => self.main_next = Some((i.key, v)),
                         Ok(Err(below)) => self.below = Some((i.key, below)),
+                        Err(ReadFault::Intents(owners)) => self.meet(owners),
                         Err(e) => return Some(Err(e)),
                     }
                 }
@@ -622,27 +774,60 @@ impl ScanState {
         Some(Ok(()))
     }
 
-    /// Fills the next own intent, if the reader has a transaction: the next in key order, or for
-    /// a backward scan the last one not taken, once all of them are read.
-    fn fill_own(&mut self, lsm: &RefCell<Lsm>, view: &TxnView) -> Option<Result<(), ReadFault>> {
+    /// Notes the owners of an intent, and ends the main scan if it looks no further.
+    fn meet(&mut self, owners: Vec<IntentOwner>) {
+        self.met.add(owners, self.main.took());
+        self.main_done |= self.met.enough(self.main.took());
+    }
+
+    /// Fills the next own intent, if the reader has a transaction and there is one before the main scan's next document or
+    /// on its key: the next in key order, or for a backward scan the last one not taken. It stops, [`ScanState::paused`],
+    /// once its scan has taken `until` entries: the intervals where a transaction wrote little are as long as any other.
+    fn fill_own(
+        &mut self,
+        lsm: &RefCell<Lsm>,
+        view: &TxnView,
+        until: u64,
+    ) -> Option<Result<(), ReadFault>> {
         let backward = self.backward;
-        let Some(o) = self.own.as_mut() else { return Some(Ok(())) };
+        // What it gives after it met the intent of another one is not the answer.
+        let Some(o) = self.own.as_mut().filter(|_| !self.met.any()) else { return Some(Ok(())) };
+        let main = self.main_next.as_ref().map(|(key, _)| key.as_slice());
+        if backward {
+            let start = o.start.clone();
+            o.go_back_to(main.unwrap_or(&start), self.read_ts);
+        }
+        let last = main.filter(|_| !backward);
         while (backward || o.next.is_none()) && !o.done {
-            let step = o.scan.next(&mut lsm.borrow_mut());
+            let limit = until.saturating_sub(o.before);
+            let step = match o.scan.next_up_to(&mut lsm.borrow_mut(), limit, last) {
+                Ok(step) => step,
+                Err(Stop::Past) => break,
+                Err(Stop::Limit) => {
+                    self.paused = true;
+                    return None;
+                }
+            };
             match step {
-                Step::Item(i) if i.kind == Kind::Intent => match Intent::decode(&i.value) {
-                    Ok(intent) if intent.txn == o.txn => {
-                        let Some(op) = view.op_of(intent) else { continue };
-                        let found = (i.key, op_value(op));
-                        match backward {
-                            true => o.rest.push(found),
-                            false => o.next = Some(found),
-                        }
+                Step::Item(i) => {
+                    // Nobody else writes over an intent: under any other version of a key there is none of its own.
+                    o.scan.skip_older();
+                    if i.kind != Kind::Intent {
+                        continue;
                     }
-                    Ok(_) => {}
-                    Err(_) => return Some(Err(ReadFault::Unavailable)),
-                },
-                Step::Item(_) => {}
+                    let Ok(intent) = Intent::decode(&i.value) else {
+                        return Some(Err(ReadFault::Unavailable));
+                    };
+                    if intent.txn != o.txn {
+                        continue;
+                    }
+                    let Some(op) = view.op_of(intent) else { continue };
+                    let found = (i.key, op_value(op));
+                    match backward {
+                        true => o.rest.push(found),
+                        false => o.next = Some(found),
+                    }
+                }
                 Step::Done => o.done = true,
                 Step::Miss(_) => return None,
                 Step::Failed(_) => return Some(Err(ReadFault::Unavailable)),
@@ -710,6 +895,9 @@ impl ScanState {
         }
         self.piece_docs = 0;
         self.count();
+        if let Some(fault) = self.met.take() {
+            return Some(Err(fault));
+        }
         Some(Ok(std::mem::take(&mut self.pieces)))
     }
 
@@ -723,6 +911,7 @@ impl ScanState {
     ) -> Option<Result<Vec<Row>, ReadFault>> {
         self.paused = false;
         let (begun, mut rounds) = (self.main.took(), 0);
+        let own_until = self.own.as_ref().map_or(0, |o| o.walked() + SCAN_STEP_ENTRIES);
         while self.rows.len() < limit {
             if self.spent(begun, rounds) {
                 self.paused = true;
@@ -733,7 +922,7 @@ impl ScanState {
                 self.count();
                 return Some(Err(e));
             }
-            if let Err(e) = self.fill_own(lsm, view)? {
+            if let Err(e) = self.fill_own(lsm, view, own_until)? {
                 self.count();
                 return Some(Err(e));
             }
@@ -774,6 +963,9 @@ impl ScanState {
             }
         }
         self.count();
+        if let Some(fault) = self.met.take() {
+            return Some(Err(fault));
+        }
         Some(Ok(std::mem::take(&mut self.rows)))
     }
 }

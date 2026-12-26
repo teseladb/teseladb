@@ -7,7 +7,7 @@ use crate::disk::{Disk, IoDone, IoErrno, IoOp};
 use crate::sim_disk::{SimDisk, SimDiskConfig};
 
 /// In-memory disk. Like [`SimDisk`] but without torn writes or crashes.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct MemDisk {
     inner: SimDisk,
 }

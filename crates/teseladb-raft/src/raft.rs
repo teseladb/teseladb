@@ -443,9 +443,14 @@ impl RawNode {
             }
             return;
         }
+        self.ask_votes(ty, term, ctx, store);
+    }
+
+    /// Asks the voters that have not answered for their vote in `term`.
+    fn ask_votes(&mut self, ty: MessageType, term: u64, ctx: u64, store: &dyn LogStore) {
         let (last, last_term) = (self.log.last_index(store), self.log.last_term(store));
         for v in self.conf.voters.clone() {
-            if v == self.id {
+            if self.votes.contains_key(&v) {
                 continue;
             }
             let mut m = Message::new(ty, self.id, v, term);
@@ -740,7 +745,7 @@ impl RawNode {
             MessageType::AppendResp => self.handle_append_resp(&m, store),
             MessageType::HeartbeatResp => self.handle_heartbeat_resp(&m, store),
             MessageType::ReadIndexReq => {
-                if self.role == Role::Leader && self.ready_for_reads() {
+                if self.role == Role::Leader && self.ready_for_reads() && !self.lease_disabled {
                     self.register_read(m.ctx, m.from, store);
                 }
             }
@@ -798,6 +803,18 @@ impl RawNode {
             self.election_elapsed = 0;
             self.note(LeaderChangeCause::Reopened);
         }
+    }
+
+    /// A replica that led `term` when another core of its node handed it over stands at once, as in a
+    /// hand-over of that term to itself (005 FR-042): the copy that led serves nothing more, so the
+    /// others vote although they heard it a moment ago. Whether it stood.
+    pub fn lead_again(&mut self, term: u64, store: &dyn LogStore, rng: &mut Rng) -> bool {
+        if term != self.term || self.role != Role::Follower || !self.promotable() {
+            return false;
+        }
+        self.changes.standing = Some(ElectionStart::Transfer);
+        self.campaign(Campaign::Election { transfer_ctx: term }, store, rng);
+        self.role != Role::Follower
     }
 
     /// A replica created now, with a log that starts at the group's first entry (the half of a
@@ -1309,7 +1326,7 @@ impl RawNode {
     }
 
     fn send_timeout_now(&mut self, to: NodeId) {
-        // From here on the leader no longer serves lease reads in this term (guarantee 5).
+        // From here on the leader registers no read in this term, nor serves one with its lease (guarantee 5).
         self.lease_disabled = true;
         let m = self.msg(MessageType::TimeoutNow, to);
         self.send(m);
@@ -1322,6 +1339,17 @@ impl RawNode {
         if self.role != Role::Leader {
             self.changes.standing = Some(ElectionStart::Request);
             self.campaign(Campaign::Election { transfer_ctx: 0 }, store, rng);
+        }
+    }
+
+    /// Stands for election, or asks again for the votes of the election it stands in: the voters that have not
+    /// answered get the request once more, in the same term, so the answers on their way still count. The host calls
+    /// it again and again while the other replicas of a group may not exist yet (the half of a cut).
+    pub fn stand_again(&mut self, store: &dyn LogStore, rng: &mut Rng) {
+        if self.role == Role::Candidate {
+            self.ask_votes(MessageType::VoteReq, self.term, 0, store);
+        } else {
+            self.campaign_now(store, rng);
         }
     }
 
@@ -1361,6 +1389,30 @@ impl RawNode {
         Ok(self.append_entry(EntryKind::Normal, data, store))
     }
 
+    /// Proposes an entry that its leader promised to other groups that it would put in its log (the part of a commit of
+    /// several groups, 033 FR-022): it checked before that it fits, and what waits to be committed does not stop it.
+    ///
+    /// # Errors
+    ///
+    /// [`ProposeError::NotLeader`] when it is not the leader, with the leader it knows, and [`ProposeError::Dropped`]
+    /// during a leadership transfer.
+    pub fn propose_promised(
+        &mut self,
+        data: Bytes,
+        store: &dyn LogStore,
+    ) -> Result<ProposalId, ProposeError> {
+        self.check_leader()?;
+        self.unquiesce(store);
+        self.uncommitted_bytes += data.len();
+        Ok(self.append_entry(EntryKind::Normal, data, store))
+    }
+
+    /// Whether this leader has a configuration change on its way, or does not know yet that it has none.
+    #[must_use]
+    pub fn is_changing_conf(&self) -> bool {
+        self.pending_conf_index > self.log.applied
+    }
+
     fn append_entry(&mut self, kind: EntryKind, data: Bytes, store: &dyn LogStore) -> ProposalId {
         let index = self.log.last_index(store) + 1;
         self.log.append(store, &[Entry { index, term: self.term, kind, data }]);
@@ -1387,7 +1439,7 @@ impl RawNode {
         if self.log.committed < self.noop_index {
             return Err(ProposeError::NotReady);
         }
-        if self.pending_conf_index > self.log.applied {
+        if self.is_changing_conf() {
             return Err(ProposeError::ConfChangePending);
         }
         if cc.kind == ConfChangeKind::PromoteLearner && self.is_permanent_learner(cc.node) {
@@ -1403,12 +1455,16 @@ impl RawNode {
     ///
     /// # Errors
     ///
-    /// [`ProposeError::NotReady`] on a leader whose term's entry is not committed and applied yet, and
-    /// [`ProposeError::NotLeader`] on a follower that knows no leader.
+    /// [`ProposeError::NotReady`] on a leader whose term's entry is not committed and applied yet,
+    /// [`ProposeError::Dropped`] on one that gave way ([`RawNode::gave_way`]), and [`ProposeError::NotLeader`] on a
+    /// follower that knows no leader.
     pub fn read_index(&mut self, ctx: u64, store: &dyn LogStore) -> Result<(), ProposeError> {
         self.unquiesce(store);
         match self.role {
             Role::Leader => {
+                if self.lease_disabled {
+                    return Err(ProposeError::Dropped);
+                }
                 if !self.ready_for_reads() {
                     return Err(ProposeError::NotReady);
                 }
@@ -1454,6 +1510,19 @@ impl RawNode {
             && !self.quiesced
             && self.ready_for_reads()
             && in_lease
+    }
+
+    /// Whether it is handing its leadership to another voter: it takes no proposal until that is done or given up.
+    #[must_use]
+    pub fn is_transferring(&self) -> bool {
+        self.transfer.is_some()
+    }
+
+    /// Whether it leads and told another voter to take its place: it registers no more reads in its term and, if that voter
+    /// does not win, it steps down. So what it had read until then is all that was read in its term (005 FR-005).
+    #[must_use]
+    pub fn gave_way(&self) -> bool {
+        self.role == Role::Leader && self.lease_disabled
     }
 
     /// Transfers leadership to `to` (a voter): once it is up to date, `TimeoutNow` is sent to it.

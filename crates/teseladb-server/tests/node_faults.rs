@@ -83,6 +83,7 @@ impl FaultyDisk {
             | IoOp::SyncDir { path } => return Some(path.clone()),
             IoOp::Rename { to, .. } | IoOp::Link { to, .. } => return Some(to.clone()),
             IoOp::WriteAt { file, .. }
+            | IoOp::WriteJoint { file, .. }
             | IoOp::ReadAt { file, .. }
             | IoOp::Sync { file, .. }
             | IoOp::Truncate { file, .. }
@@ -214,7 +215,7 @@ fn a_group0_whose_voters_name_this_node_as_a_learner_too_stops_the_start() {
     let open = move || Ok(first.lock().unwrap().take().unwrap_or_default());
     let cfg = NodeConfig { cores: Some(1), ..NodeConfig::default() };
     let Err(e) = Node::start(cfg, made(open), None) else { panic!("started with that Group 0") };
-    assert!(e.to_string().starts_with("Group 0"), "{e}");
+    assert!(e.to_string().starts_with("the cluster has this node as a member already"), "{e}");
 }
 
 #[test]

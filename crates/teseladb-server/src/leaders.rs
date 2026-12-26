@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use teseladb_meta::command::Group0Command;
 use teseladb_multiraft::{MultiRaftCore, StateMachine};
 use teseladb_raft::Role;
+use teseladb_range::host::RangeHost;
 use teseladb_types::{GroupId, Nanos, NodeId};
 
 use crate::ranges::Ranges;
@@ -98,6 +99,7 @@ impl Leaders {
     pub fn step<S: StateMachine>(
         &mut self,
         core: &mut MultiRaftCore<S>,
+        host: &mut RangeHost,
         me: NodeId,
         now: Nanos,
     ) -> Vec<Group0Command> {
@@ -109,7 +111,8 @@ impl Leaders {
             match decide(hint, (me, term), asked, self.published.get(g).copied(), now) {
                 Action::Nothing => {}
                 Action::Transfer(to) => {
-                    if core.transfer_leader(*g, to) {
+                    // What it only has in memory goes to the log first (033 FR-004).
+                    if host.may_leave(*g, now) && core.transfer_leader(*g, to) {
                         self.asked.insert(*g, (term, now));
                     }
                 }

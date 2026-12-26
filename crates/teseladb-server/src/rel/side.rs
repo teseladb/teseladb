@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -16,10 +17,12 @@ use teseladb::engine::core::sleep::sleep_steady;
 use teseladb::engine::core::smp::Smp;
 use teseladb_hlc::Hlc;
 use teseladb_io::engine::wait;
+use teseladb_range::host::RangeError;
 use teseladb_rel_catalog::bootstrap::initial;
 use teseladb_rel_core::{Oid, Session, SqlResult};
 use teseladb_rel_session::logical::apply::{self, launcher::Launcher};
 use teseladb_rel_session::logical::workers::{Applying, Job};
+use teseladb_rel_session::node::leases::{self, Seat};
 use teseladb_rel_session::node::shared::Kept;
 use teseladb_rel_session::node::{Activity, Answer, Ask, Kind, Peers, Statements, shared};
 use teseladb_rel_session::stat::statements_are_kept;
@@ -27,10 +30,12 @@ use teseladb_rel_session::wiring::{Core, Place};
 use teseladb_rel_session::{background, channel};
 use teseladb_rel_store::index::derived::Derived;
 use teseladb_rel_store::maintenance::database_span;
+use teseladb_rel_txn::client::Pulses;
 use teseladb_rel_txn::port::Cluster;
 use teseladb_rel_txn::prepared;
 use teseladb_rel_txn::size::Sizes;
 use teseladb_sqlwire::rel::cancel::CancelKey;
+use teseladb_txn::record::HEARTBEAT_EVERY_MS;
 use teseladb_types::NodeId;
 
 use super::cluster::{NodeCluster, leader_of};
@@ -54,6 +59,8 @@ use crate::temp_files::NodeDisk;
 const SETTINGS_WAIT: Duration = Duration::from_secs(5);
 /// How often a shard does what it has to do from time to time.
 const TICK: Duration = Duration::from_secs(1);
+/// How often it looks at which transactions have to say that they go on.
+const BEATS: Duration = Duration::from_millis(HEARTBEAT_EVERY_MS / 4);
 /// The most that the leases of a node that stops wait for the sessions that end.
 const ENDING: Duration = Duration::from_secs(2);
 /// How often they look.
@@ -72,6 +79,8 @@ pub(super) const RUNNING: usize = 128;
 pub(super) const PROTOCOL: u32 = 3 << 16;
 /// What the numbers of the connections of the workers have.
 const WORKERS: u64 = 1 << 63;
+/// The bits of the number of a core in the cluster that tell it from the others of its node.
+const CORE_BITS: u32 = 16;
 
 thread_local! {
     static HERE: RefCell<Option<Rc<Side>>> = const { RefCell::new(None) };
@@ -111,6 +120,11 @@ pub(super) fn leave_schemas() -> Future<()> {
     })
 }
 
+/// The numbers that the cores of a node can have among those of the cluster.
+fn holders(node: NodeId) -> Range<u64> {
+    node.0 << CORE_BITS..(node.0 + 1) << CORE_BITS
+}
+
 /// The layer of a shard.
 pub(super) struct Side {
     pub(super) node: Arc<RelNode>,
@@ -128,11 +142,15 @@ pub(super) struct Side {
     /// The messages that run now, and what tells that one ended.
     pub(super) running: Cell<usize>,
     pub(super) places: Pin<Rc<ConditionVariable>>,
+    /// Those of the transactions of its sessions and of its own.
+    pub(super) pulses: Pulses,
     stopped: Cell<bool>,
     /// Whether its work from time to time runs now.
     ticking: Cell<bool>,
     /// Whether the node is saying that it is there.
     appearing: Cell<bool>,
+    /// Whether the leases that the node left the other times that it ran are out.
+    cleaned: Cell<bool>,
     /// Whether the statistics are being worked out, and when they have to be again, in microseconds.
     analyzing: Cell<bool>,
     analyze_at: Cell<i64>,
@@ -164,14 +182,24 @@ impl Side {
             stopped: Cell::new(false),
             ticking: Cell::new(false),
             appearing: Cell::new(false),
+            cleaned: Cell::new(false),
             analyzing: Cell::new(false),
             analyze_at: Cell::new(now() + background::NAP * 1_000_000),
             launcher: RefCell::new(Some(Launcher::default())),
             zones: Watch::default(),
             next: Cell::new(1),
+            pulses: Pulses::default(),
             cursors: Cursors::default(),
         });
         HERE.set(Some(side.clone()));
+        let own = side.clone();
+        run_in_background(make_coroutine(async move {
+            while !own.stopped.get() {
+                own.beat();
+                sleep_steady(BEATS).await?;
+            }
+            Ok(())
+        }));
         let own = side.clone();
         run_in_background(make_coroutine(async move {
             let mut ticks = 0u32;
@@ -243,7 +271,10 @@ impl Side {
         let place = Place {
             cluster: self.cluster(),
             peers: self.peers(),
-            holder: (self.node.handle.node.0 << 16) | u64::from(self.shard),
+            seat: Seat {
+                holder: holders(self.node.handle.node).start | u64::from(self.shard),
+                run: self.node.run,
+            },
             root: self.node.root.clone(),
             files: SERVER_FILES,
             programs: SERVER_PROGRAMS,
@@ -398,16 +429,14 @@ impl Side {
         self.ranges.tell(0, NodeMsg::HttpAnswer(from, request, answer));
     }
 
-    /// The schema of a database is about to change.
-    pub(super) fn schema_changes(self: Rc<Self>, database: Oid, version: u64) {
+    /// The node was told something of the schema of a database.
+    pub(super) fn told(self: Rc<Self>, ask: Ask) {
         // Without services it has no lease.
         if self.core.borrow().is_none() {
             return;
         }
         crate::engine_jobs::spawn(move || {
-            let told = self
-                .session()
-                .and_then(|(core, mut s)| core.leases().told(&mut s, database, version));
+            let told = self.session().and_then(|(core, mut s)| core.leases().told(&mut s, &ask));
             if let Err(e) = told {
                 defer_failure(Level::Warn, "The leases of a schema were not given back", &e);
             }
@@ -429,6 +458,29 @@ impl Side {
         }
     }
 
+    /// Says that the transactions of its sessions go on, whatever each one does or waits for. Those whose records are in a
+    /// range go together, and nobody waits for the other ranges: one that takes long would leave them silent.
+    fn beat(self: &Rc<Self>) {
+        let mut by_range = BTreeMap::<_, Vec<_>>::new();
+        let handle = &self.node.handle;
+        let now = handle.clock.0.peek().max(Hlc { physical: handle.time_ms(), logical: 0 });
+        for (pulse, ask) in self.pulses.due(now) {
+            let range = handle.routes.lookup(&ask.at).map(|r| r.group);
+            by_range.entry(range).or_default().push((pulse, ask));
+        }
+        for some in by_range.into_values() {
+            let side = self.clone();
+            crate::engine_jobs::spawn(move || {
+                let (pulses, asks): (Vec<_>, Vec<_>) = some.into_iter().unzip();
+                let answers = side.ranges.beat(asks.into_iter().map(|a| (a.at, a.op)).collect());
+                let none = std::iter::repeat_n(Err(RangeError::Timeout), pulses.len());
+                for (pulse, answer) in pulses.iter().zip(answers.into_iter().chain(none)) {
+                    pulse.heard(now, &answer);
+                }
+            });
+        }
+    }
+
     /// The transactions of the sessions that wait for their clients say that they go on, and the cursors that nobody reads end.
     /// A drained node ends them all: their clients would stay with a node that is about to go.
     fn keep_alive(&self) {
@@ -441,6 +493,7 @@ impl Side {
     }
 
     fn tick(self: &Rc<Self>, ticks: u32) {
+        self.ranges.here.rest();
         if self.node.presence.closed() {
             // It does not come back: it says no more that it is there, so that another does the work of the first.
             return;
@@ -475,6 +528,11 @@ impl Side {
         if !self.node.is_there() {
             // Someone else is at it.
             return Ok(());
+        }
+        if !self.cleaned.get() && self.ranges.outlived() {
+            let mine = holders(self.node.handle.node);
+            leases::clean(&self.cluster(), &self.node.root, self.node.run, &|h| mine.contains(&h))?;
+            self.cleaned.set(true);
         }
         if !ready && !self.make_ready()? {
             return Ok(());

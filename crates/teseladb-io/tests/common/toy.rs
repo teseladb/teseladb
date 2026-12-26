@@ -9,12 +9,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use teseladb_io::IoClass;
 use teseladb_io::engine::{
     CoreConfig, CoreDisk, CoreHandle, CoreInput, CoreLogic, CoreSender, DiskWaker, LinkDown,
-    NodeEngine,
+    NodeEngine, StoodStill,
 };
 use teseladb_io::handshake::{self, AcceptorOptions};
 use teseladb_io::peer::{Hello, PeerMsg, Versions};
@@ -49,8 +49,10 @@ pub enum Cmd {
     Bulk(NodeId, usize, usize),
     /// Create a file and write to it, one operation at a time.
     OneByOne,
-    /// Keeps the core busy for this long (a request that costs it CPU).
+    /// Keeps the core from running for this long, asleep (a call that blocks its thread).
     Stall(Duration),
+    /// Keeps the core busy for this long, on a processor.
+    Spin(Duration),
     /// A new request, refused when the core is overloaded.
     Request(u64),
     /// A long scan, in the background class (012 FR-030).
@@ -93,6 +95,10 @@ pub struct Toy {
     pub file_sends: Option<bool>,
     /// Every frame received, with its sender.
     pub frames: Vec<(NodeId, PeerMsg)>,
+    /// The wall clock the core gave last.
+    pub wall_ms: u64,
+    /// How old that was when each of [`Toy::frames`] came, in milliseconds.
+    pub clock_ages: Vec<u64>,
     /// Takes, at the first [`CoreLogic::poll_io`], the bytes of stack below it on a stack of
     /// `teseladb_sys::deep_stack` (0 elsewhere).
     pub first_poll_room: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -102,6 +108,14 @@ pub struct Toy {
     pub turns: u64,
     /// The turn each part of [`Cmd::Parts`] ran in.
     pub part_turns: Vec<u64>,
+    /// The times the core stood still.
+    pub stops: Vec<StoodStill>,
+}
+
+/// The machine's wall clock.
+pub fn wall_ms() -> u64 {
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    u64::try_from(ms).unwrap()
 }
 
 pub fn ack(req: u64) -> PeerMsg {
@@ -130,18 +144,25 @@ impl CoreLogic for Toy {
 
     fn tick(&mut self, _now: Nanos, wall_ms: u64) {
         assert!(wall_ms > 0);
+        self.wall_ms = wall_ms;
         self.ticks += 1;
         self.shared_ticks.store(self.ticks, Ordering::Relaxed);
     }
 
+    fn stood_still(&mut self, stop: &StoodStill, _wall_ms: u64) {
+        self.stops.push(*stop);
+    }
+
     fn wake(&mut self, _now: Nanos, wall_ms: u64) {
         assert!(wall_ms > 0);
+        self.wall_ms = wall_ms;
         self.wakes += 1;
         self.shared_wakes.store(self.wakes, Ordering::Relaxed);
     }
 
     fn clock(&mut self, _now: Nanos, wall_ms: u64) {
         assert!(wall_ms > 0);
+        self.wall_ms = wall_ms;
         self.clocks += 1;
     }
 
@@ -172,6 +193,7 @@ impl CoreLogic for Toy {
 
     fn on_peer(&mut self, from: NodeId, msg: PeerMsg, _now: Nanos) {
         self.frames.push((from, msg.clone()));
+        self.clock_ages.push(wall_ms().saturating_sub(self.wall_ms));
         let PeerMsg::ForwardResp { req, .. } = msg else { return };
         self.last_seen = req;
         self.shared_seen.store(req, Ordering::Relaxed);
@@ -209,6 +231,12 @@ impl CoreLogic for Toy {
                 self.io.push(IoOp::WriteAt { file, offset: 0, data, batch: 1 });
             }
             Cmd::Stall(d) => thread::sleep(d),
+            Cmd::Spin(d) => {
+                let until = Instant::now() + d;
+                while Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+            }
             Cmd::Request(id) | Cmd::Scan(id) => self.served.push(id),
             Cmd::Parts(n) => self.parts_left = n,
             Cmd::Relay(to, msg) => {

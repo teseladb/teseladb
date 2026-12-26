@@ -45,6 +45,10 @@ macro_rules! variants {
 
 variants!(
     ("ack_before_fsync", "durability", Default, 1000),
+    // What goes straight to the log of a range and is answered before it is applied is not seen by who looks at an interval
+    // (033 FR-004): a SERIALIZABLE transaction misses the name of one that is being prepared (`PreparedReads.tla`), and
+    // `rel-txn` finds a cycle between the two.
+    ("answered_unseen", "snapshot-isolation", Default, 1000),
     ("apply_uncommitted", "raft_safety", Default, 1000),
     // Group 0's leader grants authorization leases, its own included, on its Raft role alone
     // (013 FR-012, D-073): cut off from the others it keeps authorizing while the rest elect a
@@ -53,6 +57,10 @@ variants!(
     // A transaction of SQL commits above the mark its reads were validated up to (033 FR-003): someone wrote what it read
     // in between, and `rel-txn` finds a cycle between serializable ones: seed 2, and 126 of the first 300 (24-12-2026).
     ("commit_above_validated", "snapshot-isolation", Default, 1000),
+    // A transaction of SQL commits without asking the ranges whether what it left before a majority had it is there
+    // (033 FR-004, `FlyingWrites.tla` with `commit_without_proof`): a leader that falls takes a write with it, and
+    // `rel-txn` misses an append of a transaction that committed: seed 11, and 63 of the first 300 (25-12-2026).
+    ("commit_before_landing", "snapshot-isolation", Default, 1000),
     // A commit below a push (008 T024): two transactions of `txn-append` close a cycle
     // (`snapshot-isolation`, G-SI), and `search` and `splits` read at a mark above the commit and
     // miss the write (`intents`).
@@ -61,6 +69,10 @@ variants!(
     // reading its record and read below the intent, and the transaction commits at or below that
     // read: seed 6 of `txn-append` closes a cycle (measured 08-11-2026 on t043 d505e97).
     ("commit_below_record_reads", "snapshot-isolation", Default, 1000),
+    // The commit with one entry writes what is left in the memory of the leader, though some of what the transaction did went
+    // to the log or was lost (033 FR-004, `KeptWrites.tla`): `rel-txn` sees half of a transaction: seed 1, and 173 of the
+    // first 300 (25-12-2026).
+    ("commit_what_is_left", "snapshot-isolation", Default, 1000),
     // A recovery that looks for another transaction's record (008): it finds none, answers that
     // the transaction never began and leaves that record aborted; the transaction itself goes on
     // and commits, and `txn_recovery` finds the recovery that answered «not committed».
@@ -109,6 +121,9 @@ variants!(
     // A search index that keeps a document's old version when a newer one comes (011 T018): the
     // `search` workload finds a search whose documents are not those of the collection.
     ("indexer_skips_version", "search_results", Default, 1000),
+    // What goes from the memory of the leader to the log leaves the memory when its entry is proposed, and nobody finds it
+    // until the entry is applied (033 FR-004): seed 107, the only one of the first 300 (25-12-2026).
+    ("kept_until_proposed", "snapshot-isolation", Default, 1000),
     // A permanent learner whose log counts for the majority (025 FR-080, T197): in the
     // `non-voting` family a leader commits with the learner and one voter of three, and the two
     // others elect a leader that never had the entry: two replicas apply different entries at
@@ -198,6 +213,12 @@ variants!(
     // A change of a row does not look at whether the row is still the one it was worked out from (033 FR-001): two
     // appends to one list in `rel-txn` leave only the last one: seed 1, and 242 of the first 300 (24-12-2026).
     ("row_check_skipped", "snapshot-isolation", Default, 1000),
+    // A session that writes or locks a row by itself (033 FR-021, `SharedRows.tla`) and lets one of the steps out.
+    ("session_counts_late", "snapshot-isolation", Default, 1000),
+    ("session_goes_on_blind", "snapshot-isolation", Default, 1000),
+    ("session_ignores_closed", "handed-over", Default, 1000),
+    ("session_ignores_latch", "snapshot-isolation", Default, 1000),
+    ("session_ignores_releases", "snapshot-isolation", Default, 1000),
     // A session of SQL takes its marks from the wall clock of its node whatever the cores say of it (005 FR-006): one that
     // went back reads below commits that were answered before. `rel-txn` finds the clock that it trusted: seed 1, and 153 of the
     // first 300 (25-12-2026).
@@ -219,6 +240,9 @@ variants!(
     // A tenant whose suspension is forgotten (007 T059): `tenants` serves it on a node that
     // applied the suspension.
     ("suspend_ignored", "tenant_limits", Default, 200),
+    // The client says that its transaction was undone when the answer to its commit of one entry is lost, without asking the
+    // range (033 FR-004): seed 3, and 117 of the first 300 (25-12-2026).
+    ("undo_without_asking", "snapshot-isolation", Default, 1000),
     // An insert of a row takes another transaction's intent on its key as free: both transactions
     // insert the one row, and the second to commit leaves the first one's out (`snapshot-isolation`,
     // in the new rows of `rel-txn`).
@@ -244,6 +268,9 @@ variants!(
     // minimum is all the floor carries from one leader to the next (D-083, the same rule as
     // `HlcLease.tla`).
     ("write_below_read", "mvcc", Heavy, 1000),
+    // A write kept in memory does not look at whether what the transaction had in the key is still there (033 FR-004): a lock
+    // lost with the leader lets another one in: seed 14, and 14 of the first 300 (25-12-2026).
+    ("write_without_lock", "snapshot-isolation", Default, 1000),
     // Reads without the uncertainty window (008 FR-008): a transaction that begins on a node whose
     // clock is behind, after another's commit on a node whose clock is ahead was acknowledged,
     // reads below that commit and misses it; the real-time order of `txn-append` finds the cycle

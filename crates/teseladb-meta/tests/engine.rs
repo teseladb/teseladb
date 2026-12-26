@@ -36,6 +36,7 @@ fn group0_runs_on_the_engine_and_survives_a_restart() {
     let mut core = MultiRaftCore::new(CoreConfig::new(me, 0), store, 1);
     let desc = GroupDesc { group: GROUP0, voters: vec![me], learners: vec![] };
     core.create_group(desc, Group0Sm::default()).unwrap();
+    core.on_tick(Nanos::ZERO, 1_000);
     settle(&mut core, &mut disk);
     let boot = Group0Command::Bootstrap {
         cluster_id: [3; 16],

@@ -109,6 +109,13 @@ pub(crate) fn byte_order(ikey: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(version);
 }
 
+/// How many of the bytes [`byte_order`] makes from `ikey` are of its logical key: every version of the key starts with them,
+/// and nothing else does.
+pub(crate) fn byte_order_shared(ikey: &[u8]) -> usize {
+    let logical = logical(ikey);
+    logical.len() + logical.iter().filter(|b| **b == 0).count() + 2
+}
+
 /// The order of the bytes [`byte_order`] makes from `ikey` against the bytes `sort`, without
 /// making them.
 pub(crate) fn byte_order_compare(ikey: &[u8], sort: &[u8]) -> Ordering {

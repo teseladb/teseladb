@@ -92,6 +92,15 @@ impl Load {
         }
     }
 
+    /// From now on the count is against `ops` operations per second. The seconds in a row above another threshold say
+    /// nothing about this one, so they start again; the same threshold changes nothing.
+    pub fn set_threshold(&mut self, ops: u64) {
+        if ops != self.threshold {
+            self.threshold = ops;
+            self.restart();
+        }
+    }
+
     fn random(&mut self) -> u64 {
         // xorshift64*.
         self.rng ^= self.rng >> 12;

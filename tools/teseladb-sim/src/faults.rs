@@ -261,7 +261,36 @@ pub enum FaultAction {
         /// Jump (ns, signed).
         delta_ns: i64,
     },
+    /// The wall clocks of some nodes are set a few milliseconds back or ahead at once and stay in time, as the host of
+    /// their virtual machines does (005 FR-006).
+    ClockSet {
+        /// Nodes.
+        nodes: Vec<u32>,
+        /// How far (ns, signed).
+        delta_ns: i64,
+    },
 }
+
+impl FaultAction {
+    /// Whether it may come to a world of so many nodes, of which so many vote.
+    pub fn fits(&self, nodes: usize, voters: usize) -> bool {
+        match self {
+            FaultAction::LeaseSplit { .. } => voters >= 3,
+            // What a damaged log had has to be in another voter.
+            FaultAction::CorruptCore { .. } => voters >= 2,
+            FaultAction::LeaderLinkDown { .. }
+            | FaultAction::LinkDown { .. }
+            | FaultAction::Cut { .. } => nodes >= 2,
+            _ => true,
+        }
+    }
+}
+
+/// The milliseconds between two times that the `heavy` plan sets some clocks a little.
+const CLOCKS_SET_EVERY_MS: (u64, u64) = (2_000, 6_000);
+/// How far it sets them at most, in milliseconds: one time in two what a busy host is late, and the other what NTP allows
+/// from one end to the other.
+const CLOCKS_SET_MS: (u64, u64) = (10, 100);
 
 /// A fault of the `light` plan: a crash, a partition, some loss or a restart.
 fn light_fault(nodes: u32, node: u32, rng: &mut Rng) -> FaultAction {
@@ -281,6 +310,49 @@ fn light_fault(nodes: u32, node: u32, rng: &mut Rng) -> FaultAction {
 /// Faults of a plan within `[0, window)`, in time order; `rate` multiplies how often they come (1 =
 /// the plan's rhythm, 2 = twice as often).
 pub fn schedule(
+    plan: FaultPlan,
+    nodes: u32,
+    cores: u16,
+    window: Nanos,
+    rate: f64,
+    rng: &mut Rng,
+) -> Vec<(Nanos, FaultAction)> {
+    let mut out = drawn(plan, nodes, cores, window, rate, rng);
+    if plan == FaultPlan::Heavy {
+        // Drawn apart, from what the seed would give next: the rest of a seed's plan, and all that follows it, stay as
+        // they were before these faults.
+        let mut apart = Rng::new(rng.clone().next_u64());
+        out.extend(clocks_set(nodes, window, rate, &mut apart));
+        out.sort_by_key(|(at, _)| *at);
+    }
+    out
+}
+
+/// The clocks set a little of the `heavy` plan, every few seconds: those of any nodes together, half of the time by a few
+/// milliseconds.
+fn clocks_set(nodes: u32, window: Nanos, rate: f64, rng: &mut Rng) -> Vec<(Nanos, FaultAction)> {
+    let gap = |rng: &mut Rng| {
+        let ms = rng.range(CLOCKS_SET_EVERY_MS.0, CLOCKS_SET_EVERY_MS.1 + 1);
+        Nanos(((Nanos::from_millis(ms).0 as f64) / rate).max(1.0) as u64)
+    };
+    let mut out = Vec::new();
+    let mut t = gap(rng);
+    while t < window {
+        let mut some: Vec<u32> = (0..nodes).filter(|_| rng.chance(0.5)).collect();
+        if some.is_empty() {
+            some = (0..nodes).collect();
+        }
+        let most = if rng.chance(0.5) { CLOCKS_SET_MS.0 } else { CLOCKS_SET_MS.1 };
+        let ns = Nanos::from_millis(rng.range(1, most + 1)).0 as i64;
+        let delta_ns = if rng.chance(0.5) { ns } else { -ns };
+        out.push((t, FaultAction::ClockSet { nodes: some, delta_ns }));
+        t = t + gap(rng);
+    }
+    out
+}
+
+/// The faults of a plan but the clocks set a little.
+fn drawn(
     plan: FaultPlan,
     nodes: u32,
     cores: u16,
@@ -391,7 +463,33 @@ mod tests {
                 }
             }
         }
-        assert_eq!(kinds.len(), 16, "the heavy plan uses the sixteen kinds");
+        assert_eq!(kinds.len(), 17, "the heavy plan uses the seventeen kinds");
+    }
+
+    #[test]
+    fn the_clocks_set_a_little_change_nothing_else_of_a_seed() {
+        let w = Nanos::from_secs(15);
+        let mut signs = std::collections::HashSet::new();
+        for seed in 0..50 {
+            let (mut a, mut b) = (Rng::new(seed), Rng::new(seed));
+            let all = schedule(FaultPlan::Heavy, 5, 2, w, 1.0, &mut a);
+            let rest = drawn(FaultPlan::Heavy, 5, 2, w, 1.0, &mut b);
+            assert_eq!(a.next_u64(), b.next_u64(), "what follows the plan");
+            assert!(all.is_sorted_by_key(|(at, _)| *at));
+            let (set, others): (Vec<_>, Vec<_>) =
+                all.into_iter().partition(|(_, f)| matches!(f, FaultAction::ClockSet { .. }));
+            assert_eq!(others, rest);
+            assert!((2..=7).contains(&set.len()), "{}", set.len());
+            for (at, f) in set {
+                let FaultAction::ClockSet { nodes, delta_ns } = f else { unreachable!() };
+                assert!(at < w && !nodes.is_empty() && nodes.iter().all(|n| *n < 5));
+                assert!((1..=CLOCKS_SET_MS.1).contains(&(delta_ns.unsigned_abs() / 1_000_000)));
+                signs.insert(delta_ns.signum());
+            }
+        }
+        assert_eq!(signs.len(), 2, "back and ahead");
+        let light = schedule(FaultPlan::Default, 5, 2, w, 1.0, &mut Rng::new(1));
+        assert!(light.iter().all(|(_, f)| !matches!(f, FaultAction::ClockSet { .. })));
     }
 
     #[test]
@@ -455,6 +553,20 @@ mod tests {
         let ms = |d: i64| d.unsigned_abs() / 1_000_000;
         assert!(heavy.iter().all(|d| (lo..=hi).contains(&ms(*d))), "{heavy:?}");
         assert!(heavy.iter().any(|d| *d > 0) && heavy.iter().any(|d| *d < 0), "both ways");
+    }
+
+    #[test]
+    fn a_fault_that_needs_another_node_does_not_come_to_a_node_alone() {
+        let ms = Nanos::from_millis(1);
+        let split = FaultAction::LeaseSplit { dur: ms };
+        let corrupt = FaultAction::CorruptCore { node: 0, core: 0 };
+        let link = FaultAction::LeaderLinkDown { dur: ms };
+        let crash = FaultAction::Crash { node: 0, down: ms };
+        let fits = |a: &FaultAction| [(1, 1), (2, 1), (2, 2), (3, 3)].map(|(n, v)| a.fits(n, v));
+        assert_eq!(fits(&split), [false, false, false, true]);
+        assert_eq!(fits(&corrupt), [false, false, true, true]);
+        assert_eq!(fits(&link), [false, true, true, true]);
+        assert_eq!(fits(&crash), [true; 4]);
     }
 
     #[test]

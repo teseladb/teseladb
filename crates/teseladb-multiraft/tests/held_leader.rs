@@ -14,9 +14,9 @@ use teseladb_types::NodeId;
 /// The node whose group frames are lost.
 static QUIET: AtomicU64 = AtomicU64::new(0);
 
-/// Loses the group frames of the quiet node and keeps its pings (heartbeats of no group).
+/// Loses the group frames of the quiet node and keeps its pings.
 fn group_frames_of_the_quiet_node(from: NodeId, _to: NodeId, f: &PeerFrame) -> bool {
-    let pings = matches!(f, PeerFrame::Heartbeats { beats, .. } if beats.is_empty());
+    let pings = matches!(f, PeerFrame::Ping { .. });
     from.0 == QUIET.load(Ordering::Relaxed) && !pings
 }
 

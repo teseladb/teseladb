@@ -20,6 +20,7 @@ mod lookup_join;
 mod memoize;
 mod merge_join;
 mod nest_loop;
+mod own_key;
 mod remote_scan;
 mod result;
 mod scan;
@@ -45,6 +46,8 @@ mod gather_tests;
 mod join_tests;
 #[cfg(test)]
 mod near_tests;
+#[cfg(test)]
+mod own_key_tests;
 #[cfg(test)]
 mod remote_tests;
 #[cfg(test)]

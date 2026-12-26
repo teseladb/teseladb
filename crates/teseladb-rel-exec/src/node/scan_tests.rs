@@ -53,7 +53,7 @@ fn scan(list: Vec<Node>, qual: Vec<Node>) -> Scan {
     Scan { plan: Plan { qual, ..plan(list) }, scanrelid: 1 }
 }
 
-fn over(table: Oid, tree: impl Into<Node>, params: usize) -> PlannedStmt {
+pub(super) fn over(table: Oid, tree: impl Into<Node>, params: usize) -> PlannedStmt {
     let entry = RangeTblEntry { relid: table, ..RangeTblEntry::default() };
     PlannedStmt { rtable: vec![entry.into()], ..select(tree, vec![], params) }
 }

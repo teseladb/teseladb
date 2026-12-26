@@ -15,12 +15,14 @@ use teseladb_rel_core::{SqlError, SqlResult};
 use teseladb_rel_store::index::derived::Derived;
 use teseladb_rel_store::kv::{
     Expect, Kept, Kv, KvChanges, KvCursor, KvPages, KvPart, KvPieces, KvSample, KvValue, KvWrite,
-    LockOutcome, Place, ReadAt, ScanOpts, See, Span, SpanStats, Version, WriteBatch, choose,
+    LockOutcome, LockedAs, Place, ReadAt, ScanOpts, See, Span, SpanStats, Version, WriteBatch,
+    choose,
 };
 
-use crate::client::{Client, Mark, Name, Put, Value, Waits, Wants, Written, dependencies};
+use crate::client::{Client, Locked, Mark, Name, Put, Value, Waits, Wants, Written, dependencies};
 use crate::port::{Cluster, Held};
 use crate::service::{Given, Timeouts};
+use crate::size::{Measurer, Turn};
 use changes::Changes;
 use columns::{Pieces, Worked};
 use sample::Several;
@@ -69,8 +71,47 @@ impl TxnKv {
 
     /// How much a span holds for this transaction.
     fn held(&self, span: &Span) -> SqlResult<Held> {
-        let view = self.client.borrow().view(None);
-        self.cluster.held((&span.start, &span.end), &view)
+        // Its leaders count what is in their logs.
+        self.client.borrow_mut().land_in((&span.start, &span.end), None)?;
+        self.held_in_logs(span)
+    }
+
+    fn held_in_logs(&self, span: &Span) -> SqlResult<Held> {
+        let ends = (span.start.as_slice(), span.end.as_slice());
+        let view = self.client.borrow().view_in(ends);
+        self.cluster.held(ends, &view)
+    }
+
+    /// About how much a span holds, as someone who wrote there or nobody measured it before. With `lands` what flies over it
+    /// has to be in the logs to be counted.
+    fn about_in_logs(
+        &self,
+        span: &Span,
+        by: Option<Measurer>,
+        lands: bool,
+    ) -> SqlResult<SpanStats> {
+        let ends = (span.start.as_slice(), span.end.as_slice());
+        let measured = || if lands { self.held(span) } else { self.held_in_logs(span) };
+        let Some(sizes) = self.cluster.sizes() else { return measured().map(stats_of) };
+        // Asked before it is measured: what is written meanwhile makes it doubtful, and never better known than it is.
+        let Some(writes) = self.cluster.writes(ends)? else { return measured().map(stats_of) };
+        if let Some((keys, bytes)) = sizes.get(ends, by.as_ref(), writes) {
+            let (leaders, here) = self.cluster.leaders(ends)?;
+            return Ok(SpanStats { leaders, here, keys, bytes });
+        }
+        // Only one session of the core measures it at a time: the others plan with what was known of it.
+        let _turn = match sizes.turn(ends) {
+            Turn::Measure(turn) => turn,
+            Turn::Known(keys, bytes) => {
+                let (leaders, here) = self.cluster.leaders(ends)?;
+                return Ok(SpanStats { leaders, here, keys, bytes });
+            }
+        };
+        let held = measured()?;
+        if !held.is_cut {
+            sizes.keep(ends, by, writes, (held.keys, held.bytes));
+        }
+        Ok(stats_of(held))
     }
 
     fn waits(&self, wait: WaitPolicy) -> Waits {
@@ -237,6 +278,26 @@ impl Kv for TxnKv {
         Ok(got.into_iter().map(outcome).collect())
     }
 
+    fn lock_as(
+        &mut self,
+        key: &[u8],
+        at: ReadAt,
+        (lock, wait): (RowLock, WaitPolicy),
+        version: Version,
+    ) -> SqlResult<LockedAs> {
+        let (keys, wants) = ([key.to_vec()], [Wants::Name(Name(version.0))]);
+        let (looks, waits) = ((&wants[..], false), self.waits(wait));
+        let got = self.client.borrow_mut().lock_seeing(&keys, looks, mode(lock), waits)?.pop();
+        let value = match got.unwrap_or(Locked::Blocked) {
+            Locked::Blocked => return Ok(LockedAs::Blocked),
+            Locked::Done | Locked::Has { expected: true, .. } => return Ok(LockedAs::Same),
+            Locked::Has { value, .. } => value.map(found),
+            Locked::Unsure => self.get(key, at.seeing(See::Latest))?,
+        };
+        let is_same = value.as_ref().is_some_and(|v| v.version == version);
+        Ok(if is_same { LockedAs::Same } else { LockedAs::Other(value) })
+    }
+
     fn unlock(&mut self, key: &[u8], _: ReadAt) -> SqlResult<()> {
         self.client.borrow_mut().unlock_last(key)
     }
@@ -264,6 +325,10 @@ impl Kv for TxnKv {
         self.cluster.clear((&span.start, &span.end))
     }
 
+    fn join_ranges(&mut self, span: &Span) -> SqlResult<usize> {
+        self.cluster.join_ranges((&span.start, &span.end))
+    }
+
     fn place(&mut self, _: ReadAt) -> SqlResult<Place> {
         let orders = self.given.borrow().orders();
         let mut client = self.client.borrow_mut();
@@ -288,19 +353,18 @@ impl Kv for TxnKv {
 
     fn about(&mut self, span: &Span) -> SqlResult<SpanStats> {
         let ends = (span.start.as_slice(), span.end.as_slice());
-        let Some(sizes) = self.cluster.sizes() else { return self.stats(span) };
-        // Asked before it is measured: what is written meanwhile makes it doubtful, and never better known than it is.
-        let Some(writes) = self.cluster.writes(ends)? else { return self.stats(span) };
-        let by = self.client.borrow().whose_in(ends);
-        if let Some((keys, bytes)) = sizes.get(ends, by.as_ref(), writes) {
-            let (leaders, here) = self.cluster.leaders(ends)?;
-            return Ok(SpanStats { leaders, here, keys, bytes });
-        }
-        let held = self.held(span)?;
-        if !held.is_cut {
-            sizes.keep(ends, by, writes, (held.keys, held.bytes));
-        }
-        Ok(stats_of(held))
+        // What it wrote is added here while no log has it, and the size is that of everyone.
+        let flown = self.client.borrow().flown_in(ends);
+        let by = self.client.borrow().whose_in(ends).filter(|_| flown.is_none());
+        let of = self.about_in_logs(span, by, flown.is_none())?;
+        let (keys, bytes) = flown.unwrap_or_default();
+        let (keys, bytes) =
+            (of.keys.saturating_add_signed(keys), of.bytes.saturating_add_signed(bytes));
+        Ok(SpanStats { keys, bytes, ..of })
+    }
+
+    fn leaders(&mut self, span: &Span) -> SqlResult<Vec<u64>> {
+        Ok(self.cluster.leaders((&span.start, &span.end))?.0)
     }
 
     fn parts(&mut self, span: &Span) -> SqlResult<Vec<KvPart>> {

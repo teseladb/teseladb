@@ -1694,6 +1694,33 @@ fn a_merge_waits_until_no_read_outside_can_take_a_mark_through_the_last_view() {
     assert!(n.host.views_settled(GroupId(99), n.now));
 }
 
+/// Frozen, the range serves nothing more: its leader withdraws its last view instead of waiting for it to run out. The
+/// wait was 50 of the 60 ms that a merge kept the statements on the range waiting.
+#[test]
+fn a_range_frozen_for_a_merge_withdraws_its_views_at_once() {
+    let mut n = Node::new();
+    n.mutate(b"\x01count", Box::new(Inc), MAJORITY);
+    n.settle();
+    let view = n.host.views().get(G).expect("its view");
+    let read = |n: &Node| {
+        let mut cache = ViewCache::default();
+        view.read(&mut cache, b"\x01count", n.wall(), || n.now, ReadConcern::Local)
+    };
+    let FastRead::Found { ts: before, .. } = read(&n) else { panic!("served without the core") };
+    assert!(n.host.freeze(G, 3));
+    n.settle();
+    assert!(n.host.views_settled(G, n.now), "nothing to wait for");
+    assert!(matches!(read(&n), FastRead::Core), "its time is not over, but it was withdrawn");
+    // The clock that the merge hears from this node is above every mark read through it.
+    assert!(n.core.read_mark(n.now).is_some_and(|clock| clock > before));
+    // Given up, the range serves without the core again.
+    let now = n.now;
+    assert!(n.host.thaw(&mut n.core, G, now));
+    n.settle();
+    assert!(matches!(read(&n), FastRead::Core), "a view withdrawn stays so");
+    assert!(n.host.views().get(G).is_some() && !n.host.views_settled(G, n.now));
+}
+
 /// The index of the newest entry of the range's log on this node.
 fn last_index(n: &Node) -> u64 {
     n.core.status(G).expect("the range").last_index

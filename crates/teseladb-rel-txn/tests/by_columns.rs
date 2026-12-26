@@ -117,6 +117,23 @@ fn check(t: &mut Client, mark: &Mark, sum: i128) -> usize {
     in_blocks
 }
 
+/// Looking for what the reader wrote goes row by row, and is for the pages where it did.
+#[test]
+fn a_transaction_that_wrote_in_another_interval_reads_by_columns() {
+    let c = seeded();
+    let mut t = Client::new(c.seat());
+    let elsewhere = Put { key: b"\x01elsewhere".to_vec(), ..put(0, 1) };
+    write(&mut t, &[elsewhere]);
+    t.orders.advance();
+    let blocks = check(&mut t, &now(&c), ALL);
+    assert!(blocks > 150, "{blocks} rows came in blocks");
+    write(&mut t, &[put(7, 1_007)]);
+    t.orders.advance();
+    let left = check(&mut t, &now(&c), ALL + 1_000);
+    assert!((1..=blocks - 100).contains(&left), "{left} of {blocks} rows came in blocks");
+    t.commit(None, false).unwrap();
+}
+
 #[test]
 fn a_transaction_sees_its_writes_but_not_those_it_undid_nor_those_of_its_command() {
     let c = seeded();

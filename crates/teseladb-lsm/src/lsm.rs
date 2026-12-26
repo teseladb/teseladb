@@ -738,7 +738,7 @@ impl Lsm {
 
     /// Publishes the current version to readers on other threads; the core calls it after each
     /// batch it applies. Writes to the active memtable are seen without it; a new memtable or new
-    /// files are not.
+    /// files are not ([`crate::SharedView::lacks_a_memtable`]).
     pub fn publish(&self) {
         // The zones of the memtables first: a scan of another thread that takes the version
         // finds them at least as new (FR-039).
@@ -857,6 +857,22 @@ impl Lsm {
             self.clears.len(),
             self.export_passed,
         )
+    }
+
+    /// Makes the reads from here to [`Lsm::release_blocks`] the steps of one read, which holds the blocks just read
+    /// for it until it has read them all (FR-058).
+    pub fn hold_blocks(&mut self) {
+        self.reader.hold();
+    }
+
+    /// Ends the read that [`Lsm::hold_blocks`] began; `done` if it missed no block.
+    pub fn release_blocks(&mut self, done: bool) {
+        self.reader.release(done);
+    }
+
+    /// The last block reads asked for and what the reader holds, for a request that goes on missing blocks.
+    pub fn block_reads_probe(&self) -> String {
+        self.reader.probe()
     }
 
     /// What a read that just missed blocks waits for: [`Lsm::block_reads_back`] tells when the

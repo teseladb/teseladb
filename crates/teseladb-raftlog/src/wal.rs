@@ -24,7 +24,7 @@ use teseladb_crypto::at_rest::{Encryption, FileKey, TRAILER_LEN};
 use teseladb_hash::crc32c;
 use teseladb_types::{Bytes, GroupId};
 
-use crate::disk::{FileId, IoOp};
+use crate::disk::{FileId, IoOp, Part};
 use crate::format::wal::{BATCH_RESUMED, WalPayload, WalRecord, record_len};
 use crate::format::{BLOCK, FileHeader, FileKind};
 use crate::paths;
@@ -139,6 +139,8 @@ pub struct WalWriter {
     /// to).
     pub force_new: bool,
     records: Vec<u8>,
+    /// The parts of joint commits in the open batch ([`WalWriter::join`]).
+    parts: Vec<Part>,
     /// (group, highest index) and groups with hard state in the open batch.
     pending_groups: BTreeMap<GroupId, u64>,
     pending_state: BTreeSet<GroupId>,
@@ -198,6 +200,7 @@ impl WalWriter {
             resumed: false,
             force_new: false,
             records: Vec::new(),
+            parts: Vec::new(),
             pending_groups: BTreeMap::new(),
             pending_state: BTreeSet::new(),
             encryption: None,
@@ -267,6 +270,11 @@ impl WalWriter {
     /// Sets the next segment number (after recovery).
     pub fn set_next_file_seq(&mut self, seq: u64) {
         self.next_file_seq = self.next_file_seq.max(seq);
+    }
+
+    /// The entries of the open batch are these parts of joint commits: the write of its region says so.
+    pub fn join(&mut self, parts: Vec<Part>) {
+        self.parts = parts;
     }
 
     /// Adds a record to the open batch.
@@ -416,11 +424,12 @@ impl WalWriter {
         data.extend_from_slice(&region);
 
         let (&seq, seg) = self.segments.iter_mut().next_back().expect("active segment");
-        out.writes.push(IoOp::WriteAt {
-            file: seg.file,
-            offset: seg.size_used,
-            data: Bytes::from_vec(data),
-            batch: batch_seq,
+        let (file, offset, batch) = (seg.file, seg.size_used, batch_seq);
+        let (data, parts) = (Bytes::from_vec(data), core::mem::take(&mut self.parts));
+        out.writes.push(if parts.is_empty() {
+            IoOp::WriteAt { file, offset, data, batch }
+        } else {
+            IoOp::WriteJoint { file, offset, data, batch, parts }
         });
         out.syncs.push(IoOp::Sync { file: seg.file, batch: batch_seq });
         if sync_dir {

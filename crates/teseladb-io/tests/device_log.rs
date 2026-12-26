@@ -16,7 +16,7 @@ mod cases {
     use teseladb_io::device_log::{DeviceLog, DeviceLogConfig, LogBound, LogDisk};
     use teseladb_io::engine::{EngineConfig, NodeEngine};
     use teseladb_raftlog::format::wal::EntryKind;
-    use teseladb_raftlog::{CoreStore, Disk, LogEntry, MemDisk, StorageConfig};
+    use teseladb_raftlog::{CoreStore, Disk, LogEntry, MemDisk, Part, StorageConfig};
     use teseladb_stages::Stage;
     use teseladb_types::{Bytes, Durability, GroupId, Nanos};
 
@@ -48,6 +48,14 @@ mod cases {
 
     /// Every core writes `ENTRIES` entries at once from a thread of its own; the batches.
     fn write_from_every_core(ports: Vec<teseladb_io::device_log::LogPort>) -> u64 {
+        write_from_every_core_with(ports, |_| Vec::new())
+    }
+
+    /// [`write_from_every_core`] with entry `i` of each core being `parts(i)` of joint commits.
+    fn write_from_every_core_with(
+        ports: Vec<teseladb_io::device_log::LogPort>,
+        parts: fn(u64) -> Vec<Part>,
+    ) -> u64 {
         let writers: Vec<_> = ports
             .into_iter()
             .map(|mut port| {
@@ -58,7 +66,7 @@ mod cases {
                     let mut s = CoreStore::recover(&cfg(), core, &mut disk).unwrap().0;
                     s.create_group(G, Bytes::new(), Durability::Strict).unwrap();
                     for i in 1..=ENTRIES {
-                        s.append_raft(G, &[entry(core, i)], None, Durability::Strict).unwrap();
+                        s.append_joint(G, &[entry(core, i)], None, &parts(i)).unwrap();
                         for (_, r) in s.run_io(&mut disk, Nanos::ZERO).tickets {
                             r.unwrap();
                         }
@@ -161,6 +169,33 @@ mod cases {
         every_core_finds_its_entries(ports);
         assert!(log.stop().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Entry `i` of every core is a part of the same commit: each core waits until all of them are durable, one sync makes
+    /// them so, whichever writer the log has, and the time that the log held each back is counted (012 FR-047).
+    fn the_parts_of_a_commit_take_one_sync(e: &NodeEngine) {
+        let part_of = |i: u64| vec![Part { joint: u128::from(i), of: CORES }];
+        for on_thread in [false, true] {
+            let name = format!("teseladb-devlog-joint-{on_thread}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            let open = || match on_thread {
+                true => start_on_thread(&dir, Arc::default()),
+                false => start(e, LogDisk::Files(dir.clone()), Arc::default()),
+            };
+            let held = teseladb_stages::count(Stage::LogHeld);
+            let (log, ports) = open();
+            write_from_every_core_with(ports, part_of);
+            // Those of the groups' creation, a file and a directory for each core at most, and one per commit.
+            let most = ENTRIES + 2 * u64::from(CORES);
+            assert!(log.syncs() <= most, "{} syncs for {ENTRIES} commits", log.syncs());
+            assert!(teseladb_stages::count(Stage::LogHeld) > held);
+            assert!(log.stop().is_none());
+            let (log, ports) = open();
+            every_core_finds_its_entries(ports);
+            assert!(log.stop().is_none());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// The bound offered rides in the records the thread's writer writes, too (D-172), and a log
@@ -291,7 +326,7 @@ mod cases {
     pub fn run() {
         let e = NodeEngine::start(&EngineConfig { shards: 2, ..EngineConfig::default() })
             .expect("the engine starts");
-        let cases: [(&str, fn(&NodeEngine)); 7] = [
+        let cases: [(&str, fn(&NodeEngine)); 8] = [
             (
                 "the_writer_runs_on_a_deep_stack_of_its_own",
                 the_writer_runs_on_a_deep_stack_of_its_own,
@@ -313,6 +348,7 @@ mod cases {
                 "the_log_on_a_thread_of_its_own_keeps_every_core_s_entries",
                 the_log_on_a_thread_of_its_own_keeps_every_core_s_entries,
             ),
+            ("the_parts_of_a_commit_take_one_sync", the_parts_of_a_commit_take_one_sync),
             (
                 "an_offered_bound_is_durable_with_the_writes_of_the_thread_and_found_again",
                 an_offered_bound_is_durable_with_the_writes_of_the_thread_and_found_again,

@@ -576,6 +576,15 @@ pub fn push_txn(
     })
 }
 
+/// Whether [`Push::AbortIfAbandoned`] would undo a transaction whose record is `record` at `now`: who finds that it would not
+/// has no reason to send it, which is one entry of the log.
+pub fn is_abandoned(record: Option<&TxnRecord>, txn: TxnId, intent_ts: Hlc, now: Hlc) -> bool {
+    match record {
+        Some(r) => r.abandoned_at(now),
+        None => fresh(txn, TxnStatus::Pending, intent_ts).abandoned_at(now),
+    }
+}
+
 /// The answer of a [`push_txn`] at mark `at` that leaves the record as it was. `None` when there is something to write, as
 /// the first push of a transaction without a record, whose silence is counted from it.
 pub fn unmoved(stored: Option<&[u8]>, txn: TxnId, push: Push, at: Hlc) -> Option<TxnRecord> {

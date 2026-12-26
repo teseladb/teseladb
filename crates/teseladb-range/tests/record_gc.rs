@@ -6,8 +6,9 @@
 mod txn_node;
 
 use teseladb_hlc::Hlc;
-use teseladb_range::host::{CONTINUES, RangeError, Reply, TxnOp};
+use teseladb_range::host::{CONTINUES, FIND_BATCH, FIND_STRETCH, RangeError, Reply, TxnOp};
 use teseladb_range::intents::{RecordOp, TxnRecord, TxnStatus, record_key};
+use teseladb_range::push::{IntentKeys, intent_keys};
 use txn_node::*;
 
 fn record(r: Result<Reply, RangeError>) -> TxnRecord {
@@ -92,9 +93,61 @@ fn the_intents_of_an_interval_are_found_range_by_range() {
     // A key the transaction wrote twice is found once; the search stops at its limit.
     intents_mark(n.txn(intents(T1, read_ts, &[(A, put(b"5"))])));
     let lsm = n.host.lsm();
-    let search = |span, limit| teseladb_range::push::intent_keys(lsm, span, T1, limit);
-    let once = search((A, B), teseladb_range::host::FIND_BATCH).expect("in memory").unwrap();
-    assert_eq!(once, vec![A.to_vec()]);
-    let first = search((b"\x01", b"\x02"), 1).expect("in memory").unwrap();
-    assert_eq!(first, vec![A.to_vec()]);
+    let search = |span, limit| {
+        let found = intent_keys(lsm, span, T1, (limit, FIND_STRETCH));
+        found.expect("in memory").unwrap()
+    };
+    assert_eq!(search((A, B), FIND_BATCH), IntentKeys { keys: vec![A.to_vec()], goes_on: None });
+    assert_eq!(search((b"\x01", b"\x02"), 1).keys, vec![A.to_vec()]);
+}
+
+/// A search looks at a stretch of versions and says where it goes on. One over a table of hundreds of thousands of rows
+/// with nothing of its transaction went over all of them at every step, and began again at each block that it missed: a
+/// core was busy 200 ms at a time for five minutes of a load (26-12-2026).
+#[test]
+fn a_search_of_a_long_interval_goes_by_stretches() {
+    let mut n = Node::new();
+    let key = |i: u8| [A, &[i][..]].concat();
+    let mut read_ts = n.write(A, b"v");
+    for i in 0..10 {
+        read_ts = n.write(&key(i), b"v");
+    }
+    // Its transaction, which read after all that, wrote at the end of the interval.
+    intents_mark(n.txn(intents(T1, read_ts, &[(key(9).as_slice(), put(b"1"))])));
+    let lsm = n.host.lsm();
+    let search = |start: &[u8], stretch| {
+        let found = intent_keys(lsm, (start, END), T1, (FIND_BATCH, stretch));
+        found.expect("in memory").unwrap()
+    };
+    // In one stretch it finds it.
+    assert_eq!(search(START, 100), IntentKeys { keys: vec![key(9)], goes_on: None });
+    // By stretches of four versions it says where it goes on, each time further, until it finds it.
+    let (mut at, mut stretches) = (START.to_vec(), 0);
+    let found = loop {
+        let found = search(&at, 4);
+        let Some(on) = found.goes_on.clone() else { break found };
+        assert!(found.keys.is_empty() && on > at, "it goes on at {on:?} after {at:?}");
+        (at, stretches) = (on, stretches + 1);
+    };
+    assert_eq!(found.keys, vec![key(9)]);
+    assert!((2..=4).contains(&stretches), "{stretches} stretches");
+    // What the range has fits in the stretch that it looks at: it answers that nothing is there.
+    let find = TxnOp::FindIntents { txn: T2, start: START.to_vec(), end: END.to_vec() };
+    assert_eq!(n.txn(find), Ok(Reply::Batch(Vec::new())));
+}
+
+/// Who asks the range is told where the search goes on inside it too, as when the interval goes past its end.
+#[test]
+fn a_range_says_where_a_search_goes_on_after_a_stretch() {
+    let mut n = Node::new();
+    let key = |i: usize| [A, &i.to_be_bytes()[..]].concat();
+    for i in 0..FIND_STRETCH + 8 {
+        n.write(&key(i), b"v");
+    }
+    let find = |start: Vec<u8>| TxnOp::FindIntents { txn: T1, start, end: END.to_vec() };
+    let Ok(Reply::Batch(rows)) = n.txn(find(START.to_vec())) else { panic!("no rows") };
+    let [(on, (_, mark))] = &rows[..] else { panic!("{} rows", rows.len()) };
+    assert_eq!(mark.as_slice(), CONTINUES);
+    assert!(*on > key(FIND_STRETCH - 2) && *on < key(FIND_STRETCH + 8), "{on:?}");
+    assert_eq!(n.txn(find(on.clone())), Ok(Reply::Batch(Vec::new())), "nothing of it is left");
 }

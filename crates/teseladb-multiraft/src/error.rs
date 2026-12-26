@@ -32,8 +32,11 @@ pub enum OpError {
     ConfChangePending,
     /// The configuration change is not valid for the current configuration.
     InvalidConfChange,
-    /// Something of the group is in flight with the disk (`close_group`): asked again later.
+    /// Something of the group is in flight with the disk (`close_group`), or it is ready for a joint commit
+    /// (`propose_conf_change`): asked again later.
     Busy,
+    /// Another group could not do its part of a joint commit, or it waited too long for one: no group did any.
+    Refused,
     /// A request forwarded to a node whose connection dropped and that has not been heard from
     /// since: nothing was sent.
     Unreachable,
@@ -53,7 +56,8 @@ impl fmt::Display for OpError {
             OpError::NotReady => f.write_str("the leader has not committed an entry of its term"),
             OpError::ConfChangePending => f.write_str("a configuration change is in flight"),
             OpError::InvalidConfChange => f.write_str("invalid configuration change"),
-            OpError::Busy => f.write_str("the group has disk work in flight"),
+            OpError::Busy => f.write_str("the group has work in flight"),
+            OpError::Refused => f.write_str("a group of the commit refused it"),
             OpError::Unreachable => f.write_str("the node is unreachable"),
         }
     }
@@ -81,6 +85,7 @@ mod tests {
             OpError::ConfChangePending,
             OpError::InvalidConfChange,
             OpError::Busy,
+            OpError::Refused,
             OpError::Unreachable,
         ];
         for e in all {

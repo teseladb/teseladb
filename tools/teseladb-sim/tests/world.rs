@@ -124,6 +124,32 @@ fn frozen_cores_and_stale_events() {
     }
 }
 
+/// The plan left it for the next sync of a disk that nobody was writing to.
+#[test]
+fn no_disk_fails_after_the_last_fault() {
+    use teseladb_raftlog::{Disk, FileId, IoDone, IoErrno, IoOp};
+    let mut w = World::new(5, 1, 1, false);
+    let node = &mut w.nodes[0];
+    node.disk_slow = 9;
+    for d in node.disks_mut() {
+        d.inject_error("sync_dir", IoErrno::Io);
+        d.set_capacity(0);
+    }
+    w.heal();
+    assert!(w.healed);
+    let node = &mut w.nodes[0];
+    assert_eq!(node.disk_slow, 1);
+    for d in node.disks_mut() {
+        for op in [
+            IoOp::SyncDir { path: "".into() },
+            IoOp::Create { file: FileId(77), path: "f".into(), prealloc: 1 },
+        ] {
+            let done = d.execute(op);
+            assert!(!matches!(done, IoDone::Err { .. }), "{done:?}");
+        }
+    }
+}
+
 #[test]
 fn with_every_node_down_any_node_is_picked() {
     let mut w = World::new(3, 3, 1, false);
@@ -176,6 +202,18 @@ fn every_frame_crosses_the_simulated_network_unchanged() {
             wall_ms: 1_800_000_000_456,
             hlc: teseladb_hlc::Hlc { physical: 1_800_000_000_457, logical: 2 },
             resps: vec![GroupHeartbeatResp { group: GroupId(2), term: 4, ok: false, lease_seq: 6 }],
+        },
+        PeerFrame::Ping {
+            wall_ms: 1_800_000_000_457,
+            hlc: teseladb_hlc::Hlc { physical: 1_800_000_000_458, logical: 1 },
+            seen_ms: Some(-3),
+            asks: true,
+        },
+        PeerFrame::Ping {
+            wall_ms: 1_800_000_000_459,
+            hlc: teseladb_hlc::Hlc { physical: 1_800_000_000_460, logical: 0 },
+            seen_ms: None,
+            asks: false,
         },
         PeerFrame::SnapshotChunk(split(GroupId(3), 9, 2, b"state")[0].clone()),
         PeerFrame::SnapshotAck { group: GroupId(3), index: 9, offset: 5, ok: true },

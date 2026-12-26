@@ -57,8 +57,9 @@ fn every_repetition_counts_as_a_scan_and_its_rows_as_read() {
     );
     assert_eq!(values(&answer), ["1 3", "2 3", "3 3", "4 3"]);
     let after = counts(&mut c, "kept_t");
-    // One for the rows of the statement and one for each repetition, all of them of nine rows.
-    assert_eq!([after[0] - before[0], after[1] - before[1]], [5, 45]);
+    // One for the rows of the statement and one for each product, all of them of nine rows: the fourth row has the product of
+    // the first, whose count is known.
+    assert_eq!([after[0] - before[0], after[1] - before[1]], [4, 36]);
 }
 
 #[test]
@@ -142,7 +143,7 @@ fn a_repetition_by_columns_counts_all_its_rows() {
         format!("explain (analyze, costs off, timing off, summary off, buffers off) {query}");
     let shown = c.send(&plan);
     assert!(shown.contains("Custom Scan (Columns)"), "{shown}");
-    assert!(shown.contains("Seq Scan on by_c t (actual rows=1000.00 loops=30)"), "{shown}");
+    assert!(shown.contains("Seq Scan on by_c t (actual rows=1000.00 loops=10)"), "{shown}");
     assert!(shown.contains("Rows Removed by Filter: 9000\n"), "{shown}");
     // With room for the rows and without it.
     for work_mem in ["set local work_mem = '4MB'", "set local work_mem = '64kB'"] {
@@ -150,7 +151,7 @@ fn a_repetition_by_columns_counts_all_its_rows() {
         let before = counts(&mut c, "by_c");
         assert_eq!(values(&c.send(query)), ["18"]);
         let after = counts(&mut c, "by_c");
-        assert_eq!([after[0] - before[0], after[1] - before[1]], [31, 310_000], "{work_mem}");
+        assert_eq!([after[0] - before[0], after[1] - before[1]], [11, 110_000], "{work_mem}");
         made(&mut c, &["commit"]);
     }
 }

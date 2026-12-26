@@ -11,7 +11,7 @@ use std::path::Path;
 
 use common::{open, small, ts};
 use teseladb_lsm::{Lsm, LsmConfig, Polled};
-use teseladb_raftlog::{Disk, MemDisk};
+use teseladb_raftlog::{Disk, IoOp, MemDisk};
 use teseladb_types::{GroupId, Nanos};
 
 const G: GroupId = GroupId(1);
@@ -142,6 +142,70 @@ fn the_end_of_a_file_of_many_keys_goes_in_steps() {
         let key = format!("k{i:06}");
         let found = common::get(&mut lsm, &mut disk, &view, key.as_bytes(), ts(N + 1, 0));
         assert!(found.is_some(), "{key} flushed and read back");
+    }
+}
+
+/// The end of a key goes in steps too: a compaction that reaches the end of a key with many
+/// versions decides them and writes them 64 KiB at a time, and hands out what it wrote as it
+/// goes. With a day of history and a row that every transaction writes, each of the ten rows of
+/// a table had some 60 000 versions and the end of each one held its core from 32 to 283 ms.
+#[test]
+fn the_end_of_a_key_of_many_versions_goes_in_steps() {
+    const VERSIONS: u64 = 4_000;
+    const VALUE: usize = 1024;
+    let cfg = LsmConfig { memtable_bytes: 64 << 20, target_file_bytes: 64 << 20, ..small() };
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg, &mut disk);
+    // Values no codec makes small, each one its own: what a step writes is as large as what it
+    // reads.
+    let mut seed = 7u64;
+    let mut value = || -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(VALUE);
+        while bytes.len() < VALUE {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            bytes.extend_from_slice(&seed.to_le_bytes()[4..]);
+        }
+        bytes
+    };
+    let values: Vec<Vec<u8>> = (0..VERSIONS).map(|_| value()).collect();
+    lsm.put(G, 1, b"a", ts(1, 0), b"v").unwrap();
+    for (i, v) in (0u64..).zip(&values) {
+        lsm.put(G, i + 2, b"hot", ts(i + 2, 0), v).unwrap();
+    }
+    lsm.put(G, VERSIONS + 2, b"z", ts(VERSIONS + 2, 0), b"v").unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, NOW);
+    lsm.compact_all();
+    let (mut yields, mut largest) = (0u64, 0usize);
+    loop {
+        match lsm.poll_io_step(NOW) {
+            Polled::Op(op) => {
+                if let IoOp::WriteAt { data, .. } = &op {
+                    largest = largest.max(data.len());
+                }
+                let done = disk.execute(op);
+                lsm.on_io_done(done, NOW);
+            }
+            Polled::More => yields += 1,
+            Polled::Idle => break,
+        }
+    }
+    // Four megabytes of versions of one key: a step for each 64 KiB the compaction takes from
+    // its inputs and another for each 64 KiB it writes of them.
+    let steps = VERSIONS * VALUE as u64 / (64 << 10);
+    assert!(yields >= 2 * steps - steps / 4, "{yields} yields for {steps} steps of entries");
+    // No write is larger than a chunk and what a step adds to it.
+    assert!(largest <= cfg.io_chunk_bytes + (128 << 10), "a write of {largest} bytes");
+    let view = lsm.view();
+    let newest = common::get(&mut lsm, &mut disk, &view, b"hot", ts(VERSIONS + 9, 0));
+    assert_eq!(newest.map(|row| row.3).as_ref(), values.last(), "the newest version");
+    let old = common::get(&mut lsm, &mut disk, &view, b"hot", ts(100, 0));
+    assert_eq!(old.map(|row| (row.1, row.3)), Some((ts(100, 0), values[98].clone())), "an old one");
+    for key in [&b"a"[..], b"z"] {
+        let found = common::get(&mut lsm, &mut disk, &view, key, ts(VERSIONS + 9, 0));
+        assert_eq!(found.map(|row| row.3), Some(b"v".to_vec()), "the keys beside it");
     }
 }
 

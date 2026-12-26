@@ -94,6 +94,9 @@ pub enum Stage {
     LogAppendToDurable,
     /// A core's sync in its queue to the node's device log until the log's writer takes it.
     LogQueueWait,
+    /// What a core asked of the device log, from a part of a joint commit whose others were not there until the log had
+    /// them all (012 FR-047).
+    LogHeld,
     /// A sync the device log's writer took until the sync of its group starts: the oldest of the
     /// group's.
     LogTurnWait,
@@ -238,7 +241,7 @@ pub enum Stage {
 
 impl Stage {
     /// Every stage, in the order `/metrics` gives them.
-    pub const ALL: [Stage; 81] = [
+    pub const ALL: [Stage; 82] = [
         Stage::WriteLatchWait,
         Stage::WriteProposeToApplied,
         Stage::WriteRange,
@@ -270,6 +273,7 @@ impl Stage {
         Stage::MailboxWait,
         Stage::LogAppendToDurable,
         Stage::LogQueueWait,
+        Stage::LogHeld,
         Stage::LogTurnWait,
         Stage::LogWrite,
         Stage::LogSync,
@@ -356,6 +360,7 @@ impl Stage {
             Stage::MailboxWait => "mailbox_wait",
             Stage::LogAppendToDurable => "log_append_to_durable",
             Stage::LogQueueWait => "log_queue_wait",
+            Stage::LogHeld => "log_held",
             Stage::LogTurnWait => "log_turn_wait",
             Stage::LogWrite => "log_write",
             Stage::LogSync => "log_sync",

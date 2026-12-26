@@ -27,7 +27,7 @@
 //! it is latched and no write was released meanwhile; a write released between its read and its
 //! check would hide from both (H-049 of the native tests, `spec/tla/HlcKeyLatches.tla`).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -101,47 +101,29 @@ impl KeySlots {
 /// bound (`spec/tla/HlcKeyLatches.tla`).
 pub struct SpanKeys {
     published: Published<Vec<Key>>,
-    /// The keys, first and last, of the last writes released, each with its number in the count
-    /// of releases: published before the count goes up, so a scan that sees a release counted
-    /// finds it here, and goes to the core only if one of them was in what it read.
-    recent: Published<Released>,
+    /// The last writes released, each in the place of its number in the count of releases: published before the count goes
+    /// up, so a scan that sees a release counted finds it here, and goes to the core only if one of them was in what it
+    /// read. A release takes the place of the one [`RECENT_RELEASES`] before it and leaves the others as they are.
+    recent: Box<[Published<Option<Released>>]>,
 }
 
-/// The last [`RECENT_RELEASES`] writes released with counted keys: number, and a key at or
-/// below their first key and one at or above their last, each of at most
-/// [`crate::load::SAMPLE_KEY`] bytes (whole keys of many MiB, kept for 256 writes, held them all).
-#[derive(Debug, Default)]
-pub struct Released {
-    writes: VecDeque<(u64, Arc<[u8]>, Arc<[u8]>)>,
+/// A write released with counted keys: its number, and a key at or below its first key and one at or above its last, each
+/// of at most [`crate::load::SAMPLE_KEY`] bytes (whole keys of many MiB, kept for 256 writes, held them all).
+#[derive(Debug)]
+struct Released {
+    number: u64,
+    first: Key,
+    last: Key,
 }
 
 /// Writes released that [`SpanKeys`] keeps for the scans outside the core.
 pub const RECENT_RELEASES: usize = 256;
 
-impl Released {
-    /// Bytes of the keys it keeps.
-    pub fn key_bytes(&self) -> usize {
-        self.writes.iter().map(|(_, f, l)| f.len() + l.len()).sum()
-    }
-
-    /// Whether a write numbered in `(after, upto]` had a key in `[start, end)`; `None` when it
-    /// does not keep all of them.
-    pub fn any_in(&self, (after, upto): (u64, u64), (start, end): (&[u8], &[u8])) -> Option<bool> {
-        let oldest = self.writes.front().map_or(u64::MAX, |(n, _, _)| *n);
-        if after < upto && oldest > after + 1 {
-            return None;
-        }
-        Some(self.writes.iter().any(|(n, first, last)| {
-            *n > after && *n <= upto && &first[..] < end && start <= &last[..]
-        }))
-    }
-}
-
 impl Default for SpanKeys {
     fn default() -> SpanKeys {
         SpanKeys {
             published: Published::new(Arc::new(Vec::new())),
-            recent: Published::new(Arc::new(Released::default())),
+            recent: (0..RECENT_RELEASES).map(|_| Published::new(Arc::new(None))).collect(),
         }
     }
 }
@@ -168,24 +150,48 @@ impl SpanKeys {
         self.published.store(Arc::new(held.keys().cloned().collect()));
     }
 
-    /// The writes released last, for a scan that saw the count of releases go up.
-    pub fn released(&self) -> Arc<Released> {
-        self.recent.load()
+    /// Whether a write released with a number in `(after, upto]` had a key in `[start, end)`; `None` when not all of them
+    /// are kept.
+    pub fn released_in(
+        &self,
+        (after, upto): (u64, u64),
+        (start, end): (&[u8], &[u8]),
+    ) -> Option<bool> {
+        if upto.saturating_sub(after) > RECENT_RELEASES as u64 {
+            return None;
+        }
+        let mut any = false;
+        for number in after + 1..=upto {
+            let kept = self.recent[place(number)].load();
+            let write = kept.as_ref().as_ref().filter(|w| w.number == number)?;
+            any |= &write.first[..] < end && start <= &write.last[..];
+        }
+        Some(any)
     }
 
-    /// Records write number `n` released, with its keys from `first` to `last`.
-    fn record_release(&self, n: u64, first: &Key, last: &Key) {
-        let now = self.recent.load();
-        let mut writes = now.writes.clone();
-        let bound =
-            |k: &Key, b: Vec<u8>| if b.len() == k.len() { Arc::clone(k) } else { Arc::from(b) };
-        let (lo, hi) = (crate::load::at_or_below(first), crate::load::at_or_above(last));
-        writes.push_back((n, bound(first, lo), bound(last, hi)));
-        while writes.len() > RECENT_RELEASES {
-            writes.pop_front();
-        }
-        self.recent.store(Arc::new(Released { writes }));
+    /// Bytes of the keys it keeps of the writes released.
+    pub fn released_key_bytes(&self) -> usize {
+        let of = |w: &Published<Option<Released>>| {
+            w.load().as_ref().as_ref().map_or(0, |w| w.first.len() + w.last.len())
+        };
+        self.recent.iter().map(of).sum()
     }
+
+    /// Records write `number` released, with its keys from `first` to `last`.
+    fn record_release(&self, number: u64, first: &Key, last: &Key) {
+        let short = |k: &Key, cut: fn(&[u8]) -> Vec<u8>| match k.len() <= crate::load::SAMPLE_KEY {
+            true => Arc::clone(k),
+            false => Arc::from(cut(k)),
+        };
+        let (first, last) =
+            (short(first, crate::load::at_or_below), short(last, crate::load::at_or_above));
+        self.recent[place(number)].store(Arc::new(Some(Released { number, first, last })));
+    }
+}
+
+/// Where the write released with a number is kept.
+fn place(number: u64) -> usize {
+    usize::try_from(number % RECENT_RELEASES as u64).unwrap_or(0)
 }
 
 /// A held set of latches.

@@ -59,8 +59,8 @@ impl SchemaSeen for Rope {
     }
 }
 
-/// The databases whose schema is about to change and the version it makes, for a core that has not looked yet.
-pub type Told = Arc<Mutex<Vec<(Oid, u64)>>>;
+/// What the node was told of the schemas, for a core that has not looked yet.
+pub type Told = Arc<Mutex<Vec<Ask>>>;
 
 /// The only node.
 #[derive(Clone)]
@@ -81,9 +81,8 @@ impl Crew {
         let mut sessions = lock(&self.sessions);
         let answer = sessions.answer(ask, 0);
         match ask {
-            Ask::Changing(database, version) => {
-                let change = (*database, *version);
-                lock(&self.cores).iter().for_each(|told| lock(told).push(change));
+            Ask::Changing(..) | Ask::Changed(..) => {
+                lock(&self.cores).iter().for_each(|told| lock(told).push(ask.clone()));
             }
             Ask::Notified(database, _) => {
                 let listeners: Vec<i32> = sessions.listeners(*database).collect();

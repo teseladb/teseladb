@@ -46,10 +46,11 @@ impl Shape {
             return Shape::Free;
         }
         match op {
-            IoOp::WriteAt { file, .. } if whole_file => {
+            IoOp::WriteAt { file, .. } | IoOp::WriteJoint { file, .. } if whole_file => {
                 Shape::Access { file: *file, start: 0, end: u64::MAX, write: true }
             }
-            IoOp::WriteAt { file, offset, data, .. } => Shape::Access {
+            IoOp::WriteAt { file, offset, data, .. }
+            | IoOp::WriteJoint { file, offset, data, .. } => Shape::Access {
                 file: *file,
                 start: *offset,
                 end: offset.saturating_add(data.len() as u64),

@@ -13,6 +13,7 @@
 
 mod clock;
 pub mod guard;
+mod pair;
 mod persist;
 mod standing;
 mod timestamp;
@@ -21,7 +22,10 @@ pub use clock::{
     BadNode, HlcClock, LOGICAL_BITS, MAX_NODE, MAX_PHYSICAL, MAX_SEQ, NODE_BITS, Next, SEQ_BITS,
     node_of, seq_of, succ,
 };
-pub use guard::{ClockGuard, MAX_CLOCK_OFFSET_MS, PEER_WINDOW, PeerClocks, may_lead};
+pub use guard::{
+    ClockBounds, ClockGuard, ClockReasons, MAX_CLOCK_OFFSET_MS, PEER_WINDOW, may_lead, shown,
+};
+pub use pair::ClockPairs;
 pub use persist::{AHEAD_MS, LOG_RENEW_MS, MAX_RECEIVED_AHEAD_MS, RENEW_MS, wait_on_start};
 pub use standing::Says;
 pub use teseladb_keys::Hlc;

@@ -1,6 +1,8 @@
 //! The numbers of the rows and of the values apart. A session takes them from the ranges by blocks, that grow while it
 //! goes on writing, and the ones it does not use are lost.
 
+use std::cell::RefCell;
+
 use teseladb_keys::rel::{COUNTERS, TableSpace};
 use teseladb_rel_core::{HashMap, Session, SqlResult};
 
@@ -20,12 +22,35 @@ pub enum Counter {
     Changes,
 }
 
-/// How many rows a session has changed of each table: those it has not told yet, and those it has.
+/// How many rows the sessions of a core have changed of each table: those they have not told yet, and those they have. They
+/// tell them together: many that change a few each would keep them all for themselves, and nobody would see the statistics
+/// grow old.
 #[derive(Default)]
-struct Changed(HashMap<TableSpace, (u64, u64)>);
+pub(crate) struct Changed(RefCell<HashMap<TableSpace, (u64, u64)>>);
 
-/// A session tells its changes when they are one in so many of those it has told.
+/// The changes are told when they are so many and one in so many of those that were: the cores together have fewer to tell
+/// than what makes the statistics of the smallest table old.
+const FIRST_TOLD: u64 = 8;
 const TOLD_FOR_ONE: u64 = 16;
+/// The tables a core counts for: with more it starts again, and what it had not told of each is lost.
+const MOST_TABLES: usize = 10_000;
+
+impl Changed {
+    /// Counts some changes, and gives those to tell now.
+    pub(super) fn count(&self, space: TableSpace, count: u64) -> Option<u64> {
+        let mut tables = self.0.borrow_mut();
+        if tables.len() >= MOST_TABLES && !tables.contains_key(&space) {
+            tables.clear();
+        }
+        let (pending, told) = tables.entry(space).or_default();
+        *pending += count;
+        if *pending < FIRST_TOLD.max(*told / TOLD_FOR_ONE) {
+            return None;
+        }
+        *told += *pending;
+        Some(std::mem::take(pending))
+    }
+}
 
 /// The numbers a session has for itself.
 #[derive(Default)]
@@ -44,7 +69,7 @@ fn key(space: TableSpace, counter: Counter) -> Vec<u8> {
     key
 }
 
-/// How many times the rows of a table have changed, but for those a session has not told yet.
+/// How many times the rows of a table have changed, but for those that the cores have not told yet.
 pub fn changes(kv: &KvHandle, space: TableSpace) -> SqlResult<u64> {
     kv.borrow_mut().counted(&key(space, Counter::Changes))
 }
@@ -56,19 +81,13 @@ pub fn changes_at_most(kv: &KvHandle, spaces: &[TableSpace], at: ReadAt) -> SqlR
 }
 
 /// Counts changes of rows, also if their transaction is undone.
-pub fn count_changes(
-    s: &mut Session,
+pub(crate) fn count_changes(
+    changed: &Changed,
     kv: &KvHandle,
     space: TableSpace,
     count: usize,
 ) -> SqlResult<()> {
-    let (pending, told) = s.slot::<Changed>().0.entry(space).or_default();
-    *pending += count as u64;
-    if *pending < FIRST_BLOCK.max(*told / TOLD_FOR_ONE) {
-        return Ok(());
-    }
-    let count = std::mem::take(pending);
-    *told += count;
+    let Some(count) = changed.count(space, count as u64) else { return Ok(()) };
     kv.borrow_mut().reserve(&key(space, Counter::Changes), count).map(|_| ())
 }
 

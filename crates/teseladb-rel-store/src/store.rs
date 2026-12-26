@@ -12,7 +12,7 @@ use teseladb_rel_core::services::{
 use teseladb_rel_core::{Datum, Oid, Relation, Row, Session, SqlError, SqlResult, Store};
 
 use crate::build;
-use crate::heap::{KeptRows, Reader, Writer, decode, split_id};
+use crate::heap::{Changed, KeptRows, Reader, Writer, decode, split_id};
 use crate::index::unique;
 use crate::kv::{KvSource, See, SpanStats, account};
 use crate::made;
@@ -31,6 +31,8 @@ pub struct RelStore {
     disk: Rc<dyn TempDisk>,
     /// How a table is given out among the sessions that read it together.
     division: Option<Rc<Division>>,
+    /// What the sessions of the core have changed.
+    changed: Rc<Changed>,
 }
 
 /// The store of a session, for the functions and the commands that ask for more than [`Store`] has.
@@ -45,7 +47,8 @@ impl RelStore {
 
     /// The same, where what is only of a session goes to a disk when it does not fit in its memory.
     pub fn with_disk(ranges: Rc<dyn KvSource>, disk: Rc<dyn TempDisk>) -> RelStore {
-        RelStore { source: Rc::new(Sources { ranges, disk: disk.clone() }), disk, division: None }
+        let source = Rc::new(Sources { ranges, disk: disk.clone() });
+        RelStore { source, disk, division: None, changed: Rc::default() }
     }
 
     /// Where its keys are.
@@ -136,7 +139,8 @@ impl RelStore {
         let txn = s.txn();
         // The first number of a transaction gives it its place in the ranges, so it goes before the moment.
         let xid = txn.xid(s)?;
-        Ok(Writer { reader: self.reader(s, rel, None)?, xid })
+        let changed = self.changed.clone();
+        Ok(Writer { reader: self.reader(s, rel, None)?, xid, changed })
     }
 }
 
@@ -448,6 +452,10 @@ impl Store for RelStore {
         let stats = size::about(&self.source, s, rel)?;
         let SpanStats { leaders, here, keys, bytes } = stats;
         Ok(Placement { leaders, here, rows: keys as f64, bytes })
+    }
+
+    fn leaders(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Vec<u64>> {
+        size::leaders(&self.source, s, rel)
     }
 
     fn fetch_many(

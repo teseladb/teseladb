@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use teseladb_raftlog::paths;
-use teseladb_raftlog::{Disk, FileId, IoDone, IoErrno, IoOp};
+use teseladb_raftlog::{Disk, FileId, IoDone, IoErrno, IoOp, Part};
 use teseladb_types::Bytes;
 
 use crate::state::LogState;
@@ -37,6 +37,8 @@ pub enum LogReq {
         offset: u64,
         /// The bytes.
         data: Bytes,
+        /// The parts of joint commits that they have: the log puts all the parts of a commit in one record (012 FR-047).
+        parts: Vec<Part>,
     },
     /// WAL segment `wal` ends at `len`.
     Truncate {
@@ -55,14 +57,17 @@ pub enum LogReq {
 }
 
 impl LogReq {
-    /// Hands it to the log `state` as core `core`'s.
+    /// Hands it to the log `state` as core `core`'s, which may hold it back until it has every part of a joint commit.
     pub fn apply(self, state: &mut LogState, core: u16) {
+        state.take(core, self);
+    }
+
+    /// The parts of joint commits that it has.
+    #[must_use]
+    pub fn parts(&self) -> &[Part] {
         match self {
-            LogReq::Create { wal, len } => state.create(core, wal, len),
-            LogReq::Write { wal, offset, data } => state.write(core, wal, offset, &data),
-            LogReq::Truncate { wal, len } => state.truncate(core, wal, len),
-            LogReq::Remove { wal } => state.remove(core, wal),
-            LogReq::Sync(op) => state.sync(core, op),
+            LogReq::Write { parts, .. } => parts,
+            _ => &[],
         }
     }
 }
@@ -130,6 +135,7 @@ impl PortBook {
             }
             IoOp::SyncDir { path } | IoOp::RemoveDir { path } => self.is_wal_dir(path),
             IoOp::WriteAt { file, .. }
+            | IoOp::WriteJoint { file, .. }
             | IoOp::ReadAt { file, .. }
             | IoOp::Sync { file, .. }
             | IoOp::Truncate { file, .. }
@@ -168,9 +174,14 @@ impl PortBook {
                 }
                 _ => err(&op, IoErrno::NotFound),
             },
-            IoOp::WriteAt { file, offset, data, .. } => {
-                let wal = self.files[file];
-                let sent = link.send(LogReq::Write { wal, offset: *offset, data: data.clone() });
+            IoOp::WriteAt { file, offset, data, .. }
+            | IoOp::WriteJoint { file, offset, data, .. } => {
+                let parts = match &op {
+                    IoOp::WriteJoint { parts, .. } => parts.clone(),
+                    _ => Vec::new(),
+                };
+                let (wal, offset, data) = (self.files[file], *offset, data.clone());
+                let sent = link.send(LogReq::Write { wal, offset, data, parts });
                 if sent { done } else { err(&op, IoErrno::Io) }
             }
             IoOp::Truncate { file, len } => {

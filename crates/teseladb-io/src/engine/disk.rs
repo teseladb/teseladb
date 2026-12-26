@@ -406,7 +406,7 @@ fn launch_one(inner: &Rc<RefCell<Inner>>, l: Launch) {
 /// Whether `op` is a write the executor reads, patches and writes back as whole blocks: one of
 /// other bytes than whole blocks to a file open with `O_DIRECT`.
 fn patched(files: &HashMap<FileId, OpenFile>, op: &IoOp) -> bool {
-    matches!(op, IoOp::WriteAt { file, offset, data, .. }
+    matches!(op, IoOp::WriteAt { file, offset, data, .. } | IoOp::WriteJoint { file, offset, data, .. }
         if !data.is_empty()
             && !ops::is_aligned(*offset, data.len() as u64)
             && files.get(file).is_some_and(|f| f.direct))
@@ -416,6 +416,7 @@ fn patched(files: &HashMap<FileId, OpenFile>, op: &IoOp) -> bool {
 fn file_of(op: &IoOp) -> Option<FileId> {
     match op {
         IoOp::WriteAt { file, .. }
+        | IoOp::WriteJoint { file, .. }
         | IoOp::ReadAt { file, .. }
         | IoOp::Sync { file, .. }
         | IoOp::Truncate { file, .. }

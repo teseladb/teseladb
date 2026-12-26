@@ -15,7 +15,7 @@ use teseladb_lsm::{Kind, Lsm, Step, TimeScan};
 use teseladb_types::{DecodeError, Decoder, Encoder};
 
 use crate::intents::{Intent, IntentOp, pred};
-use crate::push::{Decision, Known, ReadFault, SCAN_STEP_ENTRIES, TxnView};
+use crate::push::{Decision, Known, Met, ReadFault, SCAN_STEP_ENTRIES, TxnView};
 use crate::rows::NOBODY;
 use crate::sm::split_value;
 
@@ -109,6 +109,8 @@ pub(crate) struct ChangedScan {
     key: Vec<u8>,
     settled: bool,
     paused: bool,
+    /// The owners it met.
+    met: Met,
 }
 
 impl ChangedScan {
@@ -135,6 +137,7 @@ impl ChangedScan {
             key: Vec::new(),
             settled: false,
             paused: false,
+            met: Met::default(),
         }
     }
 
@@ -181,7 +184,10 @@ impl ChangedScan {
                 Ok(())
             }
             Decision::Below(_) => Ok(()),
-            Decision::Push(owner) => Err(ReadFault::Intent(owner)),
+            Decision::Push(owner) => {
+                self.met.add(vec![owner], self.cursor.walked());
+                Ok(())
+            }
             Decision::Uncertain(c) => Err(ReadFault::Uncertain(c)),
         }
     }
@@ -201,12 +207,18 @@ impl ChangedScan {
             };
             let item = match step {
                 Step::Item(item) => item,
-                Step::Done => return Some(Ok(self.page.clone())),
+                Step::Done => {
+                    return Some(self.met.take().map_or_else(|| Ok(self.page.clone()), Err));
+                }
                 Step::Miss(_) => return None,
                 Step::Failed(_) => return Some(Err(ReadFault::Unavailable)),
             };
             if item.key != self.key {
-                if self.page.rows.len() >= self.limit || self.bytes >= BYTES {
+                let full = self.page.rows.len() >= self.limit || self.bytes >= BYTES;
+                if full || self.met.enough(self.cursor.walked()) {
+                    if let Some(fault) = self.met.take() {
+                        return Some(Err(fault));
+                    }
                     self.page.next = Some(item.key);
                     return Some(Ok(self.page.clone()));
                 }

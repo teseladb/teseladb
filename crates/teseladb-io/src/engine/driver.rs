@@ -1,8 +1,10 @@
 //! The task of a shard that drives its core's logic (023 FR-009): a turn takes what arrived (the
 //! bytes of the core's connections, the results of its disk and of the node's device log, its
-//! messages), feeds the logic, ticks it, and hands out what the logic asks for; between turns the
-//! task waits on an engine timer at the logic's next deadline or until something arrives. With
-//! the same inputs the logic gets the same calls in the same order as with the loop this replaces.
+//! messages), reads the clocks, feeds the logic, ticks it, and hands out what the logic asks for;
+//! between turns the task waits on an engine timer at the logic's next deadline or until something
+//! arrives. The clocks are read once all that the turn takes is there and the logic gets them
+//! before any of it: the time a frame carries is compared with a reading of after it came (005
+//! FR-006).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -15,6 +17,7 @@ use teseladb::engine::core::preempt::need_preempt;
 use teseladb::engine::core::reactor::yield_;
 use teseladb::engine::core::temporary_buffer::TemporaryBuffer;
 use teseladb::engine::core::timer::{Clock, SteadyClockType, SteadyTimePoint, Timer};
+use teseladb_hlc::ClockPairs;
 use teseladb_raftlog::IoDone;
 use teseladb_types::{Nanos, NodeId};
 
@@ -22,6 +25,7 @@ use super::core_loop::{CoreInput, CoreLogic, REST_AFTER, REST_TICK, STOP_SETTLE_
 use super::disk_port::CoreDisk;
 use super::peers::Net;
 use super::post::{CoreIo, Inbox};
+use super::stood_still::ThreadWatch;
 use crate::IoClass;
 use crate::admission::Admission;
 use crate::device_log::LogPort;
@@ -66,10 +70,15 @@ impl TurnParts {
         self.last = now;
     }
 
+    /// The time from the start to the end of the last part.
+    fn whole(&self) -> Duration {
+        self.last.saturating_duration_since(self.began)
+    }
+
     /// Records the parts of a turn of [`LONG_TURN`] or more.
     fn record(&self) {
         use teseladb_stages::Stage;
-        if self.last.saturating_duration_since(self.began) < LONG_TURN {
+        if self.whole() < LONG_TURN {
             return;
         }
         let stages = [
@@ -120,8 +129,12 @@ pub(crate) struct Driver<L: CoreLogic, X: CoreDisk> {
     inbox: Rc<Inbox<L::Msg>>,
     log: Option<LogPort>,
     origin: Instant,
+    /// What the logic got of the wall clock and the monotonic one.
+    pairs: ClockPairs,
     step: Nanos,
     next_tick: Nanos,
+    /// What its thread does between two ticks.
+    watch: ThreadWatch,
     /// The last turn with work, or that handed something to the disk or the network.
     busy_at: Nanos,
     /// It ticks every [`REST_TICK`].
@@ -187,8 +200,10 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
             inbox,
             log,
             origin,
+            pairs: ClockPairs::default(),
             step,
             next_tick: Nanos(now.0 + step.0),
+            watch: ThreadWatch::start(now),
             busy_at: now,
             resting: false,
             stopped: false,
@@ -218,6 +233,44 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
 
     fn now(&self) -> Nanos {
         Nanos(nanos(self.origin.elapsed()))
+    }
+
+    /// The monotonic clock and the wall clock, as of one moment.
+    fn clocks(&mut self) -> (Nanos, u64) {
+        let origin = self.origin;
+        self.pairs.read(|| Nanos(nanos(origin.elapsed())), wall_ms)
+    }
+
+    /// The logic gets the clocks for a turn with work, read once everything the turn takes is there.
+    fn begin_work(&mut self) -> Nanos {
+        let (now, wall_ms) = self.clocks();
+        self.busy_at = now;
+        if self.resting {
+            // The rest ends with the clock part of a tick before the work, as every mark comes
+            // from a wall clock read and checked then; the whole tick comes at its time.
+            self.resting = false;
+            self.logic.wake(now, wall_ms);
+            self.next_tick = Nanos(now.0 + self.step.0);
+        } else {
+            self.logic.clock(now, wall_ms);
+        }
+        now
+    }
+
+    /// The logic's tick, after which the core may rest.
+    fn tick(&mut self) -> Nanos {
+        let (now, wall_ms) = self.clocks();
+        // How late it runs (012 FR-015): its groups' beats go out with it.
+        let late = now.saturating_since(self.next_tick);
+        teseladb_stages::record(teseladb_stages::Stage::CoreTickLate, late.0);
+        if let Some(stop) = self.watch.tick(now, late) {
+            self.logic.stood_still(&stop, wall_ms);
+        }
+        self.logic.tick(now, wall_ms);
+        self.resting = self.logic.resting() && now.0.saturating_sub(self.busy_at.0) >= REST_AFTER.0;
+        let step = if self.resting { Nanos(nanos(REST_TICK)) } else { self.step };
+        self.next_tick = Nanos(self.next_tick.0 + step.0).max(Nanos(now.0 + 1));
+        now
     }
 
     /// Runs turns until a [`CoreInput::Stop`], then settles the logic's writes.
@@ -282,43 +335,28 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
 
     /// One turn.
     pub(crate) fn turn(&mut self) {
-        let woke = self.now();
         // Where a long turn goes (012 FR-015): each part's end, read once a part.
         let mut parts = TurnParts::start();
-        self.net.collect();
-        // What the connections read goes first, as a poller's reads did.
-        let mut worked = self.net.read(&mut self.logic, woke);
-        parts.end(TurnPart::Net);
+        let mut worked = self.net.collect();
         self.disk.reap(&mut self.reaped);
         let file_reads = std::mem::take(&mut *self.file_reads.borrow_mut());
-        worked |= !file_reads.is_empty();
+        self.io.take_log(&mut self.logs);
+        self.inbox.drain_into(&mut self.inputs);
+        worked |= !self.reaped.is_empty()
+            || !file_reads.is_empty()
+            || !self.logs.is_empty()
+            || !self.inputs.is_empty()
+            || !self.background.is_empty();
+        let now = if worked { self.begin_work() } else { self.now() };
+        // What the connections read goes first, as a poller's reads did.
+        self.net.read(&mut self.logic, now);
         for (node, send, data) in file_reads {
             match data {
                 Some(d) => self.net.send_file_bytes(node, &send, d.as_slice(), &mut self.logic),
                 None => self.net.send_to(node, &send.fallback(), &mut self.logic),
             }
         }
-        self.io.take_log(&mut self.logs);
-        self.inbox.drain_into(&mut self.inputs);
-        worked |= !self.reaped.is_empty()
-            || !self.logs.is_empty()
-            || !self.inputs.is_empty()
-            || self.net.has_inputs()
-            || !self.background.is_empty();
-        if worked {
-            let now = self.now();
-            self.busy_at = now;
-            if self.resting {
-                // The rest ends with the clock part of a tick before the work, as every mark
-                // comes from a wall clock read and checked then; the whole tick comes at its time.
-                self.resting = false;
-                self.logic.wake(now, wall_ms());
-                self.next_tick = Nanos(now.0 + self.step.0);
-            } else {
-                self.logic.clock(now, wall_ms());
-            }
-        }
-        let now = self.now();
+        parts.end(TurnPart::Net);
         for (done, class) in std::mem::take(&mut self.reaped) {
             self.logic.on_io_done(done, class, now);
         }
@@ -345,22 +383,16 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
         // of a collection wait for hundreds of turns: four fifths of its time (002 run p52).
         let from = Instant::now();
         while self.logic.runnable() {
-            self.logic.resume(self.now(), wall_ms());
+            let (now, wall_ms) = self.clocks();
+            self.logic.resume(now, wall_ms);
             if need_preempt() || !self.inbox.is_empty() || from.elapsed() >= self.turn_quota {
                 break;
             }
         }
         parts.end(TurnPart::Resume);
-        let now = self.now();
+        let mut now = self.now();
         if now >= self.next_tick {
-            // How late it runs (012 FR-015): its groups' beats go out with it.
-            let late = now.0.saturating_sub(self.next_tick.0);
-            teseladb_stages::record(teseladb_stages::Stage::CoreTickLate, late);
-            self.logic.tick(now, wall_ms());
-            self.resting =
-                self.logic.resting() && now.0.saturating_sub(self.busy_at.0) >= REST_AFTER.0;
-            let step = if self.resting { Nanos(nanos(REST_TICK)) } else { self.step };
-            self.next_tick = Nanos(self.next_tick.0 + step.0).max(Nanos(now.0 + 1));
+            now = self.tick();
         }
         self.net.backoffs_done(&self.logic);
         parts.end(TurnPart::Tick);
@@ -369,8 +401,7 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
         parts.end(TurnPart::Pump);
         parts.record();
         if worked {
-            let busy = self.now().0.saturating_sub(woke.0);
-            teseladb_stages::record(teseladb_stages::Stage::CoreStep, busy);
+            teseladb_stages::record(teseladb_stages::Stage::CoreStep, nanos(parts.whole()));
         }
     }
 

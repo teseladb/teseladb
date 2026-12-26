@@ -3,13 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use teseladb_range::host::{Reply, TxnOp};
-use teseladb_range::intents::{IntentOp, Push, TxnId, record_key};
+use teseladb_range::intents::{IntentOp, TxnId};
 use teseladb_range::rows::sequence::{Options, State};
 use teseladb_range::rows::{
-    Expect, Holder, LockMode, Refusal, RowEnd, RowOp, RowReply, RowWrite, Writer,
+    Expect, Holder, LockMode, Refusal, RowEnd, RowOp, RowReply, RowWrite, Sight, Writer,
 };
 use teseladb_rel_core::error::{SqlError, SqlResult};
 
+use super::flying::{Flight, gone};
 use super::read::{Value, value};
 use super::wait::Waits;
 use super::{Client, TRIES, again, failed, unexpected};
@@ -95,6 +96,30 @@ pub enum Written {
     },
 }
 
+/// What came of locking a key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Locked {
+    /// Others hold it and it does not wait.
+    Blocked,
+    /// It is locked. It has what was expected, or nothing was.
+    Done,
+    /// It is locked, and it has this.
+    Has {
+        /// Its value.
+        value: Option<Value>,
+        /// Whether the transaction itself wrote it.
+        own: bool,
+        /// Whether it is what was expected.
+        expected: bool,
+    },
+    /// It is locked, and only a read says what it has: another transaction that lets this one through wrote it.
+    Unsure,
+}
+
+/// What a lock looks for in its keys: what each one is expected to have, none when nothing is, and whether it asks for the
+/// values of all of them.
+type Looks<'a> = (&'a [Wants], bool);
+
 /// What became of a part of a batch in its range.
 enum Part {
     Done,
@@ -112,17 +137,24 @@ enum Why {
 }
 
 impl Client {
-    fn writer(&self, order: u32, snapshots: &[u32]) -> SqlResult<Writer> {
+    /// Who writes, for a request over some keys of one of so many.
+    fn writer(
+        &self,
+        order: u32,
+        snapshots: &[u32],
+        (keys, of): (&[Vec<u8>], usize),
+    ) -> SqlResult<Writer> {
         let own = self.own.ok_or_else(|| SqlError::internal("a write without a transaction"))?;
         let undone = self.orders.undone().clone();
         // What was there before the batch itself too: it may be undone, or sent again.
         let keep = self.orders.keep(snapshots.iter().copied().chain([order]));
-        Ok(Writer { txn: own.id, order, undone, keep })
+        let (in_memory, had) = (self.in_memory(of), self.flying.left_in(keys));
+        Ok(Writer { txn: own.id, order, undone, keep, in_memory, had })
     }
 
     /// Notes a key before anything is sent: an answer that is lost may have taken effect.
     pub(super) fn touch(&mut self, key: &[u8], order: u32) {
-        self.spans.add(key);
+        self.pulse.touch(key);
         self.keys.insert(key.to_vec(), order);
     }
 
@@ -141,6 +173,7 @@ impl Client {
         let mut order = self.orders.take()?;
         puts.iter().for_each(|p| self.touch(&p.key, order));
         self.attempting()?;
+        self.land_much()?;
         let mut left: Vec<usize> = (0..puts.len()).collect();
         // Those that are not sent until the ones before them are written.
         let mut later: Vec<usize> = Vec::new();
@@ -160,19 +193,22 @@ impl Client {
             let parts = self.by_range(&keys)?;
             // Each range says which is the first that cannot be, in the order of the caller.
             parts.iter().for_each(|p| left[p.clone()].sort_unstable());
-            let by = self.writer(order, snapshots)?;
             let asks = parts.iter().map(|p| {
+                let by = self.writer(order, snapshots, (&keys[p.clone()], left.len()))?;
                 let writes = left[p.clone()].iter().map(|i| stored(&puts[*i], name)).collect();
-                let op = RowOp::Write { by: by.clone(), writes };
-                Ask { at: keys[p.start].clone(), op: TxnOp::Rows(Box::new(op)) }
+                let op = TxnOp::Rows(Box::new(RowOp::Write { by, writes }));
+                Ok(Ask { at: keys[p.start].clone(), op })
             });
-            let answers = self.cluster.send(asks.collect())?;
+            let asks = asks.collect::<SqlResult<_>>()?;
+            let (answers, flies) = self.leave_behind(asks, left.len())?;
             let mut rest = Vec::new();
             // The first that cannot be, and the first of those nobody has answered for.
             let (mut first, mut unknown) = (None, usize::MAX);
             for (p, answer) in parts.into_iter().zip(answers) {
                 match self.part(&left[p.clone()], &keys[p.start], answer)? {
                     Part::Done => {
+                        let wrote = left[p.clone()].iter().filter(|_| flies);
+                        self.flew(wrote.map(|i| Flight::write(order, stored(&puts[*i], name))));
                         last = last.max(left[p].last().copied());
                         self.wrote = true;
                         continue;
@@ -258,6 +294,8 @@ impl Client {
                 return Ok(Part::Done);
             }
             RowReply::Refused(at, why) => (at, why),
+            // What it had in one of the keys was lost with the leader.
+            RowReply::Proved(None) => return Err(gone()),
             other => return Err(SqlError::internal(format!("unexpected {other:?}"))),
         };
         let at = usize::try_from(at).ok().and_then(|at| places.get(at)).copied();
@@ -275,18 +313,38 @@ impl Client {
 
     /// Locks keys, each on its own: whether it holds each one. Only without waiting can one be left out.
     pub fn lock(&mut self, keys: &[Vec<u8>], mode: LockMode, waits: Waits) -> SqlResult<Vec<bool>> {
-        let got = self.lock_all(keys, mode, waits);
+        let got = self.lock_seeing(keys, (&[], false), mode, waits)?;
+        Ok(got.into_iter().map(|got| got != Locked::Blocked).collect())
+    }
+
+    /// Locks keys as [`Client::lock`] does, and says what those have that do not have what was expected, or all of them:
+    /// whoever locks a row that it read does not have to read it again.
+    pub fn lock_seeing(
+        &mut self,
+        keys: &[Vec<u8>],
+        looks: Looks<'_>,
+        mode: LockMode,
+        waits: Waits,
+    ) -> SqlResult<Vec<Locked>> {
+        let got = self.lock_all(keys, looks, mode, waits);
         let got = got.and_then(|got| self.go_on().map(|()| got));
         self.settled(got)
     }
 
-    fn lock_all(&mut self, keys: &[Vec<u8>], mode: LockMode, waits: Waits) -> SqlResult<Vec<bool>> {
+    fn lock_all(
+        &mut self,
+        keys: &[Vec<u8>],
+        (wants, give): Looks<'_>,
+        mode: LockMode,
+        waits: Waits,
+    ) -> SqlResult<Vec<Locked>> {
         self.own()?;
         let order = self.orders.take()?;
         let mut left: Vec<usize> = (0..keys.len()).collect();
         left.sort_by(|a, b| keys[*a].cmp(&keys[*b]));
         keys.iter().for_each(|k| self.touch(k, order));
-        let mut got = vec![true; keys.len()];
+        self.land_much()?;
+        let mut got = vec![Locked::Done; keys.len()];
         let mut since = BTreeMap::new();
         for _ in 0..TRIES {
             if left.is_empty() {
@@ -294,18 +352,22 @@ impl Client {
             }
             let sorted: Vec<Vec<u8>> = left.iter().map(|i| keys[*i].clone()).collect();
             let parts = self.by_range(&sorted)?;
-            let by = self.writer(order, &[])?;
             let asks = parts.iter().map(|p| {
-                let op = RowOp::Lock { by: by.clone(), mode, keys: sorted[p.clone()].to_vec() };
-                Ask { at: sorted[p.start].clone(), op: TxnOp::Rows(Box::new(op)) }
+                let by = self.writer(order, &[], (&sorted[p.clone()], left.len()))?;
+                let expect = left[p.clone()].iter().filter_map(|i| wants.get(*i)).map(expected);
+                let (keys, expect) = (sorted[p.clone()].to_vec(), expect.collect());
+                let op = RowOp::Lock { by, mode, keys, expect, give };
+                Ok(Ask { at: sorted[p.start].clone(), op: TxnOp::Rows(Box::new(op)) })
             });
-            let answers = self.cluster.send(asks.collect())?;
+            let asks = asks.collect::<SqlResult<_>>()?;
+            let (answers, flies) = self.leave_behind(asks, left.len())?;
             let mut rest = Vec::new();
             let mut blocked: Vec<(usize, Vec<Holder>)> = Vec::new();
             for (p, answer) in parts.into_iter().zip(answers) {
-                let refused = match answer {
+                let (refused, sights) = match answer {
                     Ok(Reply::Rows(r)) => match *r {
-                        RowReply::Locked(_, refused) => refused,
+                        RowReply::Locked(_, refused, sights) => (refused, sights),
+                        RowReply::Proved(None) => return Err(gone()),
                         other => return Err(SqlError::internal(format!("unexpected {other:?}"))),
                     },
                     Ok(other) => return Err(unexpected(&other)),
@@ -317,10 +379,19 @@ impl Client {
                     }
                     Err(e) => return Err(failed(&e)),
                 };
-                for (at, holders) in refused {
+                let held = |at: usize| !refused.iter().any(|(n, _)| *n as usize == at);
+                let locked = sorted[p.clone()].iter().enumerate().filter(|(at, _)| held(*at));
+                let locked = locked.filter(|_| flies);
+                self.flew(locked.map(|(_, key)| Flight::lock(order, mode, key.clone())));
+                let place = |at: u32| {
                     let at = usize::try_from(at).ok().and_then(|at| left[p.clone()].get(at));
-                    let at = *at.ok_or_else(|| SqlError::internal("a lock nobody asked for"))?;
-                    blocked.push((at, holders));
+                    at.copied().ok_or_else(|| SqlError::internal("a lock nobody asked for"))
+                };
+                for (at, sight) in sights {
+                    got[place(at)?] = seen(sight)?;
+                }
+                for (at, holders) in refused {
+                    blocked.push((place(at)?, holders));
                 }
             }
             if waits.block {
@@ -337,7 +408,7 @@ impl Client {
                 for (at, holders) in blocked {
                     match self.freed((&keys[at], &sorted), &holders, &mut ended)? {
                         true => rest.push(at),
-                        false => got[at] = false,
+                        false => got[at] = Locked::Blocked,
                     }
                 }
             }
@@ -352,6 +423,7 @@ impl Client {
     pub fn unlock(&mut self, key: &[u8], order: u32, then: Option<LockMode>) -> SqlResult<()> {
         let id = self.own()?.id;
         self.orders.strike(order);
+        self.flying.forget((order, order + 1));
         if let Some(mode) = then {
             let held = self.lock(&[key.to_vec()], mode, Waits::default())?;
             if held == [true] {
@@ -404,19 +476,14 @@ impl Client {
         let mut ended = 0;
         for h in holders.iter().filter(|h| !h.ahead) {
             self.beat()?;
-            let push = Push::AbortIfAbandoned { intent_ts: h.ts };
-            let op = TxnOp::PushTxn { txn: h.txn, push };
-            match self.one(record_key(h.txn), op)? {
-                Ok(Reply::Record(r)) if r.status.is_final() => {
+            match self.record_unless_abandoned(h.txn, h.ts)? {
+                Some(r) if r.status.is_final() => {
                     self.learn(&r);
                     self.clean(&r, batch.to_vec());
                     ended += 1;
                 }
-                Ok(Reply::Record(r)) => {
-                    ended += usize::from(self.without_attempts((key, batch), r)?)
-                }
-                Ok(other) => return Err(unexpected(&other)),
-                Err(e) => return Err(failed(&e)),
+                Some(r) => ended += usize::from(self.without_attempts((key, batch), r)?),
+                None => {}
             }
         }
         Ok(ended)
@@ -489,10 +556,22 @@ fn stored(p: &Put, name: Name) -> RowWrite {
         Some(v) => IntentOp::Put { value_type: VALUE, value: [&name.0, v.as_slice()].concat() },
         None => IntentOp::Delete,
     };
-    let expect = match p.wants {
+    RowWrite { key: p.key.clone(), op, expect: expected(&p.wants), mode: p.mode }
+}
+
+fn expected(wants: &Wants) -> Expect {
+    match wants {
         Wants::Any => Expect::Any,
         Wants::Absent => Expect::Absent,
         Wants::Name(n) => Expect::Write(n.0.to_vec()),
-    };
-    RowWrite { key: p.key.clone(), op, expect, mode: p.mode }
+    }
+}
+
+fn seen(sight: Sight) -> SqlResult<Locked> {
+    Ok(match sight {
+        Sight::Unsure => Locked::Unsure,
+        Sight::Value { value: v, own, expected } => {
+            Locked::Has { value: v.map(|v| value(&v, None)).transpose()?, own, expected }
+        }
+    })
 }

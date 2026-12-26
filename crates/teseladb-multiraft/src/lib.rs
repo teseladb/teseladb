@@ -12,6 +12,7 @@ mod core;
 pub mod envelope;
 mod error;
 mod frame;
+mod joint;
 mod lease_clock;
 pub mod log_store;
 mod state_machine;
@@ -22,14 +23,15 @@ pub use crate::config::{
     SNAPSHOT_ENTRIES, SNAPSHOT_MIN_RATE, SNAPSHOT_TIMEOUT_BASE, snapshot_timeout,
 };
 pub use crate::core::{
-    Actions, Done, Durable, ExportBase, Forwarded, GroupImport, MultiRaftCore, Observation, OpId,
-    ProposeAt, first_request_id,
+    Actions, ClockTurn, Done, Durable, ExportBase, Forwarded, GroupImport, JointEntry, JointPart,
+    MultiRaftCore, Observation, OpId, ProposeAt, StopReads, first_request_id,
 };
 pub use crate::error::OpError;
 pub use crate::frame::{
     GroupHeartbeat, GroupHeartbeatResp, PeerFrame, coalesce, expand_heartbeat_resps,
     expand_heartbeats, route_stray,
 };
+pub use crate::joint::{Joint, Stands};
 pub use crate::state_machine::{ApplyCtx, ApplyError, RestoreError, StateMachine};
 
 /// Batches of a core's Raft log in flight at once (001 FR-004, D-159), for the stores of the server

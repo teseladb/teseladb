@@ -360,7 +360,9 @@ impl SplitsWorkload {
                 rd.next += 1;
                 self.read_next(w, client);
             }
-            Err(RangeError::ReadIntent { owner, .. }) => {
+            Err(RangeError::ReadIntent { owners, .. }) => {
+                // One key has one intent of others.
+                let owner = owners.into_iter().next().expect("the owner of an intent");
                 let op = push_for(&owner, rd.at);
                 let Some(g) = self.engine.range_of(&owner.record_key) else {
                     self.readers.remove(&client);
@@ -779,7 +781,7 @@ mod tests {
         // A record outside the data space: no range holds it.
         let owner =
             IntentOwner { txn: TxnId(1), record_key: vec![0xff], key: txn_key(0), ts: at(20) };
-        wl.read_done(&mut w, 7, Err(RangeError::ReadIntent { owner, at: at(30) }));
+        wl.read_done(&mut w, 7, Err(RangeError::ReadIntent { owners: vec![owner], at: at(30) }));
         assert!(wl.readers.is_empty());
     }
 

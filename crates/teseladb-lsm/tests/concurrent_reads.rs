@@ -283,6 +283,28 @@ fn a_reader_sees_what_its_mark_sees() {
     assert!(teseladb_lsm::outside_probes().0 >= gets + 4);
 }
 
+/// The core lets go of the latch of a write when it applies it, before it publishes what its batch made: a reader on another
+/// thread knows when the version it has lacks the memtable that takes the writes.
+#[test]
+fn a_version_says_when_the_core_writes_in_a_memtable_it_lacks() {
+    let cfg = small();
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg, &mut disk);
+    let shared = lsm.shared();
+    let (ask, _asks) = mpsc::channel();
+    lsm.put(GroupId(1), 1, b"a", ts(1, 0), b"one").expect("write");
+    let before = shared.view();
+    assert!(!before.lacks_a_memtable());
+    lsm.flush();
+    lsm.put(GroupId(1), 2, b"b", ts(2, 0), b"two").expect("write");
+    assert!(before.lacks_a_memtable() && shared.view().lacks_a_memtable());
+    assert_eq!(get(&shared, &before, &ask, b"b", ts(2, 0)), None);
+    lsm.publish();
+    let after = shared.view();
+    assert!(!after.lacks_a_memtable());
+    assert!(get(&shared, &after, &ask, b"b", ts(2, 0)).is_some());
+}
+
 #[test]
 fn a_cached_view_belongs_to_its_lsm() {
     // Two LSMs at the same published version: a thread's cache taken from one is not the other's

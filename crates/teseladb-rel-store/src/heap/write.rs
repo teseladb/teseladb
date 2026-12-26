@@ -9,11 +9,12 @@ use teseladb_rel_core::services::{RowId, RowLock, StoredRow, WaitPolicy, WriteOu
 use teseladb_rel_core::{HashSet, Oid, Row, Session, Severity, SqlError, SqlResult, states};
 
 use super::{
-    Counter, KeptRows, Reader, count_changes, decode, forwarded, next_number, row_id, split_id,
+    Changed, Counter, KeptRows, Reader, count_changes, decode, forwarded, next_number, row_id,
+    split_id,
 };
 use crate::index::{search, size, tree, unique};
 use crate::kv::{
-    Expect, KvHandle, KvValue, KvWrite, LockOutcome, ScanOpts, See, Span, Version, WriteBatch,
+    Expect, KvHandle, KvValue, KvWrite, LockedAs, ScanOpts, See, Span, Version, WriteBatch,
 };
 use crate::large;
 use crate::row::Encoded;
@@ -28,6 +29,8 @@ pub struct Writer {
     pub reader: Reader,
     /// The transaction.
     pub xid: u64,
+    /// What the sessions of the core have changed.
+    pub(crate) changed: Rc<Changed>,
 }
 
 /// A batch in which each write knows whose it is.
@@ -192,7 +195,7 @@ impl Writer {
             // Two of them have the same key: one by one, the second finds the first.
             return self.insert_each(s, rows);
         }
-        self.count(s, rows.len())?;
+        self.count(rows.len())?;
         Ok(match self.run(s, plan)? {
             Ran::Done(version) => {
                 Ok(placed.iter().map(|(suffix, _)| row_id(version, suffix)).collect())
@@ -207,8 +210,8 @@ impl Writer {
     }
 
     /// Counts rows that change, for the statistics.
-    pub(super) fn count(&self, s: &mut Session, rows: usize) -> SqlResult<()> {
-        count_changes(s, self.kv(), self.table().space, rows)
+    pub(super) fn count(&self, rows: usize) -> SqlResult<()> {
+        count_changes(&self.changed, self.kv(), self.table().space, rows)
     }
 
     fn insert_each(
@@ -229,7 +232,7 @@ impl Writer {
     fn put(&self, s: &mut Session, row: &Row, first: &[Oid]) -> SqlResult<WriteOutcome> {
         let mut plan = Plan::at(&self.reader);
         let suffix = self.plan_row(s, row, first, &mut plan)?;
-        self.count(s, 1)?;
+        self.count(1)?;
         match self.run(s, plan)? {
             Ran::Done(version) => Ok(WriteOutcome::Done(row_id(version, &suffix))),
             Ran::Duplicate { index, existing, .. } => {
@@ -340,9 +343,18 @@ impl Writer {
     }
 
     /// What happened to a row whose version is no longer the one of its identifier.
-    fn lost(&self, suffix: &[u8], value: Option<KvValue>, own: bool) -> SqlResult<WriteOutcome> {
+    fn lost(
+        &self,
+        s: &mut Session,
+        suffix: &[u8],
+        (value, own): (Option<KvValue>, bool),
+    ) -> SqlResult<WriteOutcome> {
         if own {
             return Ok(WriteOutcome::SelfModified);
+        }
+        // Whoever goes on from what the others left has it.
+        if let Some(value) = value.as_ref().filter(|v| forwarded(v).is_none()) {
+            self.keep(s, &self.table().row_key(suffix), value);
         }
         self.reader.follow(suffix, value)
     }
@@ -358,30 +370,35 @@ impl Writer {
         let (version, suffix) = split_id(id)?;
         let key = self.table().row_key(suffix);
         let latest = self.reader.at.seeing(See::Latest);
-        let same = |v: &KvValue| v.version == version;
         // A row that is known to have changed is not locked: it would hold others for nothing.
-        let read = self.kept(s, &key, version).is_some();
-        if read || self.kv().borrow_mut().get(&key, latest)?.as_ref().is_some_and(same) {
-            let keys = std::slice::from_ref(&key);
-            let locked = self.kv().borrow_mut().lock(keys, latest, lock, wait)?;
-            if locked.contains(&LockOutcome::Blocked) {
-                return Ok(Err(WriteOutcome::WouldBlock));
-            }
-            let value = self.kv().borrow_mut().get(&key, latest)?;
-            if value.is_none() {
+        let read = match self.kept(s, &key, version) {
+            Some(value) => Some(value),
+            None => self.kv().borrow_mut().get(&key, latest)?.filter(|v| v.version == version),
+        };
+        if let Some(value) = read {
+            let locked = self.kv().borrow_mut().lock_as(&key, latest, (lock, wait), version)?;
+            match locked {
+                LockedAs::Blocked => return Ok(Err(WriteOutcome::WouldBlock)),
+                LockedAs::Same => {
+                    self.keep(s, &key, &value);
+                    return Ok(Ok((self.decoded(s, suffix, &value)?, value)));
+                }
                 // Whoever had it removed the row: a new one with its key waits for nobody.
-                self.kv().borrow_mut().unlock(&key, latest)?;
-            }
-            if let Some(value) = value.filter(same) {
-                self.keep(s, &key, &value);
-                return Ok(Ok((self.decoded(s, suffix, &value)?, value)));
+                LockedAs::Other(None) => self.kv().borrow_mut().unlock(&key, latest)?,
+                LockedAs::Other(Some(_)) => {}
             }
         }
-        self.gone(&key, version, wait).map(Err)
+        self.gone(s, &key, version, wait).map(Err)
     }
 
     /// What happened to a row that is no longer as a write left it, once whoever is changing it has ended.
-    fn gone(&self, key: &[u8], version: Version, wait: WaitPolicy) -> SqlResult<WriteOutcome> {
+    fn gone(
+        &self,
+        s: &mut Session,
+        key: &[u8],
+        version: Version,
+        wait: WaitPolicy,
+    ) -> SqlResult<WriteOutcome> {
         let suffix = &key[self.table().row_key(&[]).len()..];
         // A write that expects the version it had is refused, and says who made the last one.
         let mut probe = WriteBatch { at: self.reader.at, wait, ..WriteBatch::default() };
@@ -389,7 +406,7 @@ impl Writer {
         probe.ops[0].lock = RowLock::KeyShare;
         let refused = self.kv().borrow_mut().write(probe)?;
         match refused {
-            KvWrite::Changed { value, own, .. } => self.lost(suffix, value, own),
+            KvWrite::Changed { value, own, .. } => self.lost(s, suffix, (value, own)),
             KvWrite::Blocked { .. } => Ok(WriteOutcome::WouldBlock),
             _ => Err(serialization()),
         }
@@ -418,7 +435,7 @@ impl Writer {
         };
         match value {
             Some(value) => Ok(Ok((self.decoded(s, suffix, &value)?, value))),
-            None => self.gone(&key, version, wait).map(Err),
+            None => self.gone(s, &key, version, wait).map(Err),
         }
     }
 
@@ -631,7 +648,7 @@ impl Writer {
         table.check_order()?;
         let (version, suffix) = split_id(id)?;
         let number = next_number(s, self.kv(), table.space, Counter::Rows)?;
-        self.count(s, 1)?;
+        self.count(1)?;
         let held = match apart {
             true => self.look(s, id)?,
             false => self.read(s, id, (RowLock::NoKeyUpdate, wait))?,
@@ -754,7 +771,7 @@ impl Writer {
         self.plan_removal(s, (version, suffix), &held, trail, &mut plan)?;
         let outcome = self.finish(s, plan, (suffix, suffix))?;
         if matches!(outcome, WriteOutcome::Done(_)) {
-            self.count(s, 1)?;
+            self.count(1)?;
         }
         Ok(outcome)
     }
@@ -784,7 +801,7 @@ impl Writer {
         Ok(match self.run(s, plan)? {
             Ran::Done(version) => WriteOutcome::Done(row_id(version, new_suffix)),
             Ran::Duplicate { index, existing, .. } => WriteOutcome::Duplicate { index, existing },
-            Ran::Changed { value, own } => self.lost(suffix, value, own)?,
+            Ran::Changed { value, own } => self.lost(s, suffix, (value, own))?,
             Ran::Blocked => WriteOutcome::WouldBlock,
         })
     }

@@ -2,14 +2,13 @@
 //!
 //! Writes accumulate in an open batch; `poll_io` closes the batch and emits it in phases:
 //!
-//! 1. **Prepare**: create new files with their space reserved. If it fails for lack of space,
-//!    nothing has been written: the core goes `DiskFull` and retries the phase every second.
-//! 2. **Write**: headers of new files, snapshot files and the WAL region.
-//! 3. **Sync**: snapshot files and WAL (with its directory if it is new).
-//! 4. **After**: rename snapshot files into place and sync their directories.
+//! 1. **Prepare**: create new WAL segments with their space reserved. If it fails for lack of
+//!    space, nothing has been written: the core goes `DiskFull` and retries the phase every second.
+//! 2. **Write**: headers of new segments and the WAL region.
+//! 3. **Sync**: the WAL (with its directory if it is new).
 //!
-//! Maintenance (deleting old WAL segments, snapshots and markers, and syncing their directory)
-//! goes apart, one operation at a time in the order asked: an operation waits until the batch
+//! Maintenance (writing snapshots, deleting old ones, WAL segments and markers, and syncing their
+//! directory) goes apart, one operation at a time in the order asked: an operation waits until the batch
 //! open when it was asked for, and every batch before it, is durable (a segment is released
 //! because that batch holds the checkpoints that replace it), and no batch waits for maintenance.
 //! A directory sync takes as long as the drive's flush, and a batch that carried one held every
@@ -21,6 +20,12 @@
 //! its batch and every one before it are durable. Any other I/O error stops the core
 //! (fail-stop): the tickets of every batch in flight and waiting fail and no more writes are
 //! accepted.
+//!
+//! A batch with a part of a joint commit goes out at once, and so do those before it, whatever is
+//! in flight ([`CoreStore::append_joint`]). Such a commit has parts in the logs of several cores,
+//! and the log that they share syncs none until it has them all (012 FR-047): the syncs in flight
+//! may be waiting for the part that this batch has. That log keeps the order of what a core asks,
+//! so a batch need not wait for a segment that one before it opens.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -28,7 +33,7 @@ use std::path::PathBuf;
 use teseladb_types::{Bytes, Durability, Nanos};
 
 use crate::config::StorageConfig;
-use crate::disk::{FileId, IoDone, IoErrno, IoOp};
+use crate::disk::{FileId, IoDone, IoErrno, IoOp, Part};
 use crate::error::StorageError;
 use crate::format::wal::{FLAG_CARRY, WalEntry, WalPayload, WalRecord, record_len};
 use crate::group_log::{GroupLog, HardState, LogEntry, LogGap, SnapshotMeta};
@@ -72,11 +77,9 @@ impl Completions {
 struct OpenBatch {
     seq: u64,
     tickets: Vec<Ticket>,
-    prepare: Vec<IoOp>,
-    writes: Vec<IoOp>,
     wal: Vec<WalRecord>,
-    syncs: Vec<IoOp>,
-    after: Vec<IoOp>,
+    /// The parts of joint commits that its entries are.
+    parts: Vec<Part>,
     bytes: u64,
     strict: bool,
     opened_at: Option<Nanos>,
@@ -90,10 +93,7 @@ impl OpenBatch {
     }
 
     fn is_empty(&self) -> bool {
-        self.tickets.is_empty()
-            && self.prepare.is_empty()
-            && self.wal.is_empty()
-            && self.after.is_empty()
+        self.tickets.is_empty() && self.wal.is_empty()
     }
 }
 
@@ -164,11 +164,16 @@ struct InFlight {
 }
 
 impl InFlight {
-    /// Whether what it still has to do is waiting for its syncs (or nothing).
-    fn only_syncs_left(&self) -> bool {
+    /// Whether what it still has to do is waiting for its syncs (or nothing). With `dirs`, the sync
+    /// of a directory counts as one.
+    fn only_syncs_left(&self, dirs: bool) -> bool {
         match self.phases.len() {
             0 => true,
-            1 => self.phases[0].iter().all(|(op, _)| matches!(op, IoOp::Sync { .. })),
+            1 => self.phases[0].iter().all(|(op, _)| match op {
+                IoOp::Sync { .. } => true,
+                IoOp::SyncDir { .. } => dirs,
+                _ => false,
+            }),
             _ => false,
         }
     }
@@ -190,6 +195,8 @@ pub struct CoreStore {
     open: OpenBatch,
     queued: VecDeque<OpenBatch>,
     inflight: VecDeque<InFlight>,
+    /// The last batch with a part of a joint commit: that one and those before it wait for no sync.
+    joined_upto: u64,
     flush: FlushScheduler,
     next_ticket: u64,
     next_token: u64,
@@ -252,6 +259,7 @@ impl CoreStore {
             open: OpenBatch::new(first_batch.max(1)),
             queued: VecDeque::new(),
             inflight: VecDeque::new(),
+            joined_upto: 0,
             flush,
             next_ticket: 1,
             next_token: 1,
@@ -440,6 +448,37 @@ impl CoreStore {
         mode: Durability,
     ) -> Result<Ticket, StorageError> {
         self.check_writable()?;
+        self.append(g, entries, hs, mode, &[])
+    }
+
+    /// Appends entries (and, if given, the hard state) to a group's log as [`CoreStore::append_raft`] does, some of which
+    /// are `parts` of joint commits. A core with no disk space takes them too, and writes them once it has some: the other
+    /// parts of those commits may be in the log already, waiting for these.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::CoreFailed`] when the core stopped, and the [`StorageError::Invalid`] of [`CoreStore::append_raft`].
+    pub fn append_joint(
+        &mut self,
+        g: GroupId,
+        entries: &[LogEntry],
+        hs: Option<HardState>,
+        parts: &[Part],
+    ) -> Result<Ticket, StorageError> {
+        if self.is_failed() {
+            return Err(StorageError::CoreFailed);
+        }
+        self.append(g, entries, hs, Durability::Strict, parts)
+    }
+
+    fn append(
+        &mut self,
+        g: GroupId,
+        entries: &[LogEntry],
+        hs: Option<HardState>,
+        mode: Durability,
+        parts: &[Part],
+    ) -> Result<Ticket, StorageError> {
         if !crate::format::wal::entries_fit(entries.iter().map(|e| e.data.len())) {
             return Err(StorageError::Invalid("the entries are larger than one WAL record holds"));
         }
@@ -460,6 +499,11 @@ impl CoreStore {
                     .map(|e| WalEntry { term: e.term, kind: e.kind, data: e.data.clone() })
                     .collect();
                 self.push_wal(g, WalPayload::Entries { first_index: first.index, entries });
+            }
+            // They go with the entries: the hard state may open another batch.
+            if !parts.is_empty() {
+                self.open.parts.extend_from_slice(parts);
+                self.joined_upto = self.open.seq;
             }
             if let Some(hs) = hs {
                 self.push_wal(
@@ -549,22 +593,29 @@ impl CoreStore {
         if let Some(op) = self.next_chore() {
             return Some(op);
         }
-        let room = self.inflight.len() < self.cfg.max_inflight_batches
-            && self.inflight.iter().all(InFlight::only_syncs_left);
-        if room && self.start_batch(now) {
+        if self.may_start() && self.start_batch(now) {
             return self.next_op();
         }
         None
     }
 
+    /// Whether the next batch may go beside those in flight.
+    fn may_start(&self) -> bool {
+        let next = self.queued.front().map_or(self.open.seq, |b| b.seq);
+        let joined = next <= self.joined_upto;
+        (joined || self.inflight.len() < self.cfg.max_inflight_batches)
+            && self.inflight.iter().all(|f| f.only_syncs_left(joined))
+    }
+
     /// Hands out the next operation, not handed out yet, of the current phase of a batch that may
-    /// go: the first one in flight, or one that only appends while every batch before it only
-    /// waits for its syncs.
+    /// go: the first one in flight, one that only appends while every batch before it only waits
+    /// for its syncs, or one up to the last with a part of a joint commit.
     fn next_op(&mut self) -> Option<IoOp> {
         let now = self.now;
-        let mut before_only_sync = true;
+        let (mut before_only_sync, mut before_only_syncs) = (true, true);
         for (k, f) in self.inflight.iter_mut().enumerate() {
-            if (k == 0 || (f.appends_only && before_only_sync))
+            let joined = f.seq <= self.joined_upto && before_only_syncs;
+            if (k == 0 || joined || (f.appends_only && before_only_sync))
                 && let Some(phase) = f.phases.front_mut()
                 && let Some((op, state)) = phase.iter_mut().find(|(_, st)| *st == OpState::Waiting)
             {
@@ -577,7 +628,8 @@ impl CoreStore {
                 }
                 return Some(op.clone());
             }
-            before_only_sync = before_only_sync && f.only_syncs_left();
+            before_only_sync = before_only_sync && f.only_syncs_left(false);
+            before_only_syncs = before_only_syncs && f.only_syncs_left(true);
         }
         None
     }
@@ -593,11 +645,7 @@ impl CoreStore {
     /// Closes the next batch if it is time. Returns whether a batch is in flight.
     fn start_batch(&mut self, now: Nanos) -> bool {
         let take_queued = !self.queued.is_empty();
-        let maintenance_only = self.open.tickets.is_empty() && !self.open.after.is_empty();
-        if !take_queued
-            && (self.open.is_empty()
-                || (!maintenance_only && !self.flush.due(self.open_info(), now)))
-        {
+        if !take_queued && (self.open.is_empty() || !self.flush.due(self.open_info(), now)) {
             return false;
         }
         let batch = if take_queued {
@@ -619,6 +667,7 @@ impl CoreStore {
         for r in &batch.wal {
             self.wal.push(r);
         }
+        self.wal.join(batch.parts);
         let wal = self.wal.close_batch(seq, &mut alloc, now_ms);
         let written_in = *self.wal.segments.keys().next_back().expect("active segment");
         let carries: Vec<(GroupId, u64)> =
@@ -632,19 +681,8 @@ impl CoreStore {
                 snap: None,
             });
         }
-        let mut prepare = batch.prepare;
-        prepare.extend(wal.prepare);
-        let mut writes = batch.writes;
-        writes.extend(wal.writes);
-        let mut syncs = batch.syncs;
-        syncs.extend(wal.syncs);
-        let after = batch.after;
-        let appends_only = !wal.opens_segment
-            && prepare.is_empty()
-            && after.is_empty()
-            && writes.iter().all(|op| matches!(op, IoOp::WriteAt { .. }))
-            && syncs.iter().all(|op| matches!(op, IoOp::Sync { .. }));
-        let phases: VecDeque<Vec<(IoOp, OpState)>> = [prepare, writes, syncs, after]
+        let appends_only = !wal.opens_segment && wal.prepare.is_empty();
+        let phases: VecDeque<Vec<(IoOp, OpState)>> = [wal.prepare, wal.writes, wal.syncs]
             .into_iter()
             .filter(|p| !p.is_empty())
             .map(|p| p.into_iter().map(|op| (op, OpState::Waiting)).collect())

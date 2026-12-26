@@ -41,7 +41,7 @@ pub use crate::logical::sender::status::{Sending, Stage};
 pub use crate::logical::workers::{Applying, Work};
 use crate::start::Of;
 use crate::stat::meter::{Meter, Meters};
-use crate::stat::table::{Counted, StatAsk, StatTable};
+use crate::stat::table::{self, Counted, StatAsk, StatTable};
 
 /// What a session is doing (`pg_stat_activity`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -216,6 +216,9 @@ pub enum Ask {
     Exported(String),
     /// To doubt its leases of the schema of a database that are older than a version, which is about to be the committed one.
     Changing(Oid, u64),
+    /// To give back those that nobody uses of them, and the others as their statements end: the version is the committed one,
+    /// and a session waits for them.
+    Changed(Oid, u64),
     /// What it was told of so. A node of this number asks it, which is there again.
     Told(u64),
     /// To look at the notifications of a database: its queue ends at a place.
@@ -535,9 +538,16 @@ impl<R: Reach> Sessions<R> {
         self.entries.is_empty()
     }
 
-    /// Changes what a session tells of itself.
+    /// Changes what a session tells of itself. The ones that do the work of the node itself are not among those there are,
+    /// and what they count is of the node all the same.
     pub fn note(&mut self, backend: i32, change: impl FnOnce(&mut Activity)) {
-        let Some(entry) = self.entries.get_mut(&backend) else { return };
+        let Some(entry) = self.entries.get_mut(&backend) else {
+            let mut own = Activity::default();
+            change(&mut own);
+            own.counted.retain(|(key, _)| key.kind != table::Kind::Backend);
+            self.stats.add(own.counted);
+            return;
+        };
         let transaction = |a: &Activity| (a.transaction != 0).then_some(a.transactions);
         let before = transaction(&entry.activity);
         change(&mut entry.activity);
@@ -759,6 +769,10 @@ impl<R: Reach> Sessions<R> {
             }
             Ask::Changing(database, version) => {
                 self.changing.entry(*database).or_default().add(*version);
+                Answer::Found(true)
+            }
+            Ask::Changed(database, version) => {
+                self.changing.entry(*database).or_default().passed(*version);
                 Answer::Found(true)
             }
             Ask::Told(_) => {

@@ -7,6 +7,8 @@
 //! replica applies as they are.
 
 mod codec;
+pub(crate) mod held;
+pub(crate) mod kept;
 pub mod record;
 pub mod sequence;
 #[cfg(test)]
@@ -19,7 +21,7 @@ use teseladb_hlc::Hlc;
 use crate::intents::{Intent, IntentOp, TxnId, record_key};
 
 pub use codec::{decode_op, decode_reply, encode_op, encode_reply};
-pub(crate) use codec::{get_changes, put_changes};
+pub(crate) use codec::{get_changes, get_done, put_changes, put_done};
 
 /// How strongly a transaction holds a row (033 FR-004).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -160,6 +162,10 @@ pub struct Writer {
     pub undone: Undone,
     /// The orders at which something may still read what it had then, ascending: its savepoints and the snapshots open.
     pub keep: Vec<u32>,
+    /// Whether the leader may keep what it does in its memory until the transaction ends (`spec/tla/KeptWrites.tla`).
+    pub in_memory: bool,
+    /// What it was told before that it left in these keys. If some of it is gone, others may have changed the key.
+    pub had: Vec<Left>,
 }
 
 /// Why the locks or the values of a transaction go.
@@ -197,6 +203,10 @@ pub enum RowOp {
         mode: LockMode,
         /// The keys.
         keys: Vec<Vec<u8>>,
+        /// What each key is expected to have; none for keys of which nothing is.
+        expect: Vec<Expect>,
+        /// Whether it answers the values of all that it locks, not only of those that do not have what was expected.
+        give: bool,
     },
     /// Takes away what a transaction has in these keys, or part of it.
     Release {
@@ -262,6 +272,32 @@ pub enum RowOp {
         /// Who goes after it.
         second: TxnId,
     },
+    /// Whether what a transaction left in these keys is there. What the leader keeps in its memory goes to the log, and it
+    /// answers once all of it is applied.
+    Prove {
+        /// The transaction.
+        txn: TxnId,
+        /// What it left.
+        left: Vec<Left>,
+    },
+    /// Commits in one entry a transaction whose locks and writes are all in the memory of this leader.
+    Commit {
+        /// The transaction.
+        txn: TxnId,
+        /// All that it left.
+        left: Vec<Left>,
+        /// The orders it undid.
+        undone: Undone,
+        /// No mark below this one.
+        floor: Hlc,
+    },
+    /// Whether a transaction committed in one entry in the range of a key.
+    Decided {
+        /// The transaction.
+        txn: TxnId,
+        /// The key.
+        key: Vec<u8>,
+    },
     /// Who waits for the keys of an interval, or for all of the range (`pg_locks`).
     Waiting {
         /// The interval.
@@ -308,6 +344,22 @@ pub enum Refusal {
     },
 }
 
+/// What a key that was locked has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sight {
+    /// Its value.
+    Value {
+        /// The bytes.
+        value: Option<Vec<u8>>,
+        /// Whether the transaction itself wrote it.
+        own: bool,
+        /// Whether it is what was expected.
+        expected: bool,
+    },
+    /// Another transaction left a value in it, which may be committed: only a read finds out.
+    Unsure,
+}
+
 /// The bytes a write left with its order, `None` for a deletion.
 pub type OrderedBytes = (u32, Option<Vec<u8>>);
 
@@ -324,6 +376,17 @@ pub struct Peeked {
     pub locks: Vec<Lock>,
     /// The mark of its intent.
     pub ts: Hlc,
+}
+
+/// Something a transaction left in a key and was told of before a majority had it (`spec/tla/FlyingWrites.tla`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Left {
+    /// The key.
+    pub key: Vec<u8>,
+    /// The lock it took.
+    pub mode: LockMode,
+    /// The order of what it wrote, `None` when it only locked the key.
+    pub order: Option<u32>,
 }
 
 /// Someone in the queue of a key.
@@ -348,8 +411,9 @@ pub enum RowReply {
     Written(Hlc),
     /// The first write that could not be made, by its place.
     Refused(u32, Refusal),
-    /// Locked, but for these keys, by their place, with who holds them. The mark of the intents is the first one.
-    Locked(Hlc, Vec<(u32, Vec<Holder>)>),
+    /// Locked, but for these keys, by their place, with who holds them. The mark of the intents is the first one. Last, what
+    /// those that were locked have, also by their place: all of them, or those without what was expected.
+    Locked(Hlc, Vec<(u32, Vec<Holder>)>, Vec<(u32, Sight)>),
     /// Released.
     Released,
     /// Nothing changed.
@@ -362,6 +426,11 @@ pub enum RowReply {
     Peeked(Vec<Peeked>, Option<Vec<u8>>),
     /// The key may be asked for again: whether it was its turn, or the time ended.
     Turn(bool),
+    /// The highest mark of what a transaction left, or `None` when some of it is not there.
+    Proved(Option<Hlc>),
+    /// The mark a transaction committed at in one entry; `None` when it did not: some of what it left is not in the memory
+    /// of the leader.
+    Committed(Option<Hlc>),
     /// Those who wait.
     Waiting(Vec<Waiting>),
     /// The first number and the last one given; both are the same without cache.
@@ -400,6 +469,15 @@ pub struct Change {
     /// Whether the intent stays at the mark it had: another transaction is writing the key, and its value moves up only
     /// when that transaction writes again, so that a reader above the mark still finds it.
     pub stays: bool,
+}
+
+/// A transaction that commits with the entry that writes its values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Done {
+    /// The transaction.
+    pub txn: TxnId,
+    /// The greatest key it had something in: a split leaves what says that it committed in the range that has it.
+    pub reach: Vec<u8>,
 }
 
 /// What an intent of a row carries. An intent of 008 cannot be in the keys of SQL.
@@ -463,6 +541,38 @@ pub(crate) fn taken_as_free(w: &RowWrite) -> bool {
     cfg!(teseladb_bug = "unique_ignores_intents") && w.expect == Expect::Absent
 }
 
+/// What a transaction finds in a key, and whether it wrote it itself. A batch sent again, because its answer was lost, looks
+/// at what was there before itself: no other has its order.
+fn found<'a>(current: &'a Current, by: &Writer) -> (Option<&'a Vec<u8>>, bool) {
+    let row =
+        current.intent.as_ref().filter(|(_, i)| i.txn == by.txn).and_then(|(_, i)| i.rows.as_ref());
+    match row.and_then(|r| r.value(Some(by.order), &by.undone)) {
+        Some(IntentOp::Put { value, .. }) => (Some(value), true),
+        Some(IntentOp::Delete) => (None, true),
+        None => (current.committed.as_ref().map(|(_, v)| v), false),
+    }
+}
+
+/// What a key that a transaction locks has, when it was asked for or it is not what was expected.
+#[must_use]
+pub fn sight(current: &Current, by: &Writer, expect: &Expect, give: bool) -> Option<Sight> {
+    if !give && *expect == Expect::Any {
+        return None;
+    }
+    let writes =
+        |i: &Intent| i.txn != by.txn && i.rows.as_ref().is_some_and(|r| !r.values.is_empty());
+    if current.intent.as_ref().is_some_and(|(_, i)| writes(i)) {
+        return Some(Sight::Unsure);
+    }
+    let (value, own) = found(current, by);
+    let expected = match (expect, value) {
+        (Expect::Any, _) | (Expect::Absent, None) => true,
+        (Expect::Write(name), Some(v)) => v.starts_with(name),
+        (Expect::Absent, Some(_)) | (Expect::Write(_), None) => false,
+    };
+    (give || !expected).then(|| Sight::Value { value: value.cloned(), own, expected })
+}
+
 /// Checks a write and gives the change it makes.
 ///
 /// # Errors
@@ -478,13 +588,7 @@ pub fn write(current: &Current, by: &Writer, w: &RowWrite) -> Result<Change, Ref
     if writer != by.txn {
         row.values.clear();
     }
-    // A batch sent again, because its answer was lost, looks at what was there before itself: no other has its order.
-    let own = row.value(Some(by.order), &by.undone);
-    let value = match own {
-        Some(IntentOp::Put { value, .. }) => Some(value),
-        Some(IntentOp::Delete) => None,
-        None => current.committed.as_ref().map(|(_, v)| v),
-    };
+    let (value, own) = found(current, by);
     // Faulty variant (033 T017): the write does not look at whether the row is still the one it was worked out from.
     match (&w.expect, value) {
         _ if cfg!(teseladb_bug = "row_check_skipped") => {}
@@ -492,7 +596,7 @@ pub fn write(current: &Current, by: &Writer, w: &RowWrite) -> Result<Change, Ref
         (Expect::Absent, Some(v)) => return Err(Refusal::Exists(v.clone())),
         (Expect::Write(name), Some(v)) if v.starts_with(name) => {}
         (Expect::Write(_), v) => {
-            return Err(Refusal::Changed { value: v.cloned(), own: own.is_some() });
+            return Err(Refusal::Changed { value: v.cloned(), own });
         }
     }
     // Whoever wrote the key may have committed already: its value is nowhere else until it is released. A write in a mode
@@ -532,6 +636,23 @@ pub fn lock(
     let replaces = current.intent.as_ref().map(|(ts, _)| *ts);
     let intent = row.into_intent(writer);
     Ok(Some(Change { key: key.to_vec(), replaces, commit: None, intent, stays }))
+}
+
+/// Whether a key has what a transaction left in it.
+#[must_use]
+pub fn has_left(current: &Current, txn: TxnId, left: &Left) -> bool {
+    let Some((_, intent)) = &current.intent else { return false };
+    let Some(row) = &intent.rows else { return false };
+    // The value and a lock taken later may have been in two entries, of which only one is there.
+    let wrote = |order: u32| intent.txn == txn && row.values.iter().any(|(o, _)| *o == order);
+    left.order.is_none_or(wrote) && row.locks.iter().any(|l| l.txn == txn && l.mode >= left.mode)
+}
+
+/// Whether a transaction may go on with a key it had something in: that is still there, or what it is asked to do again is.
+#[must_use]
+pub fn goes_on(current: &Current, by: &Writer, left: &Left) -> bool {
+    let again = Left { order: Some(by.order), ..left.clone() };
+    has_left(current, by.txn, left) || (left.order.is_some() && has_left(current, by.txn, &again))
 }
 
 /// Takes away what a transaction has in a key: the change it makes, `None` when it has nothing to take away.

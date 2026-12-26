@@ -59,14 +59,31 @@ runner() {
   fi
 }
 
+# Ends the TLC this shell runs on the host and takes its state files with it. TLC leaves them when
+# it is stopped or finds an error, and the queue of a large model takes tens of GiB.
+TLC_PID=''
+STATES=''
+end_tlc() {
+  kill "$TLC_PID" 2>/dev/null || true
+  wait "$TLC_PID" 2>/dev/null || true
+  rm -rf -- "$STATES"
+}
+
 # Runs TLC with runner $1 over model $2 and configuration $3, with the options after them. TLC's
-# state files go to a temporary directory (inside the container when it runs there).
+# state files go to a temporary directory (inside the container when it runs there), which is
+# gone when this shell ends.
 tlc() {
-  local how=$1 model=$2 cfg=$3 meta=/tmp/tlc-states-$$-$RANDOM
+  local how=$1 model=$2 cfg=$3
   shift 3
   if [[ $how == java ]]; then
-    "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -metadir "$meta" -config "$cfg" \
-      "$model" "$@"
+    STATES=$(mktemp -d "${TMPDIR:-/tmp}/tlc-states-XXXXXXXX")
+    "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -metadir "$STATES" \
+      -config "$cfg" "$model" "$@" &
+    TLC_PID=$!
+    trap end_tlc EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    wait "$TLC_PID"
     return
   fi
   # Inside the container the repository is /w: paths under it are rewritten.
@@ -82,7 +99,7 @@ tlc() {
   [[ -L $jar ]] && jar=$(readlink "$jar")
   [[ $jar == /* ]] || jar="$ROOT/.tools/$jar"
   docker run --rm -v "$ROOT:/w" -v "$jar:/opt/tla2tools.jar:ro" -w /w eclipse-temurin:21-jre \
-    java -XX:+UseParallelGC -cp /opt/tla2tools.jar tlc2.TLC -workers auto -metadir "$meta" \
+    java -XX:+UseParallelGC -cp /opt/tla2tools.jar tlc2.TLC -workers auto -metadir /tmp/tlc-states \
     -config "${cfg#"$ROOT"/}" "${model#"$ROOT"/}" "$@"
 }
 

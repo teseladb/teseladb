@@ -8,10 +8,11 @@ mod session;
 use std::collections::BTreeMap;
 
 use teseladb_raftlog::Completions;
+use teseladb_rel_catalog::lease::Notices;
 use teseladb_rel_core::Oid;
 use teseladb_types::Nanos;
 
-use self::session::{DATABASE, Failure, Plan, RENEWS, Report, Rows, Work, body};
+use self::session::{DEADLINE_MS, Failure, Plan, RENEWS, Report, Rows, SCHEMAS, Work, body};
 use crate::checkers::Violation;
 use crate::workloads::Workload;
 use crate::workloads::rel_cluster::driver::{self, Driver, Setup};
@@ -93,8 +94,8 @@ struct Script {
     indexes: [State; 2],
     /// The last value given of the column of the unique index.
     last: u64,
-    /// When each core last looked at its leases, and the changes it had been told of.
-    tended: BTreeMap<usize, (Nanos, u64)>,
+    /// When each core last looked at its leases, and what it had been told of the schemas.
+    tended: BTreeMap<usize, (Nanos, [Notices; 2])>,
     writes: usize,
     changes: usize,
     /// The readers that had each index to read, and those of after the last fault that had both.
@@ -277,8 +278,8 @@ impl driver::Script<Plan, Report> for Script {
         plan
     }
 
-    fn aside(&mut self, w: &mut World, seat: usize, changes: &dyn Fn(Oid) -> u64) -> Option<Plan> {
-        let told = changes(Oid::INVALID) + changes(DATABASE);
+    fn aside(&mut self, w: &mut World, seat: usize, told: &dyn Fn(Oid) -> Notices) -> Option<Plan> {
+        let told = SCHEMAS.map(told);
         let (at, seen) = self.tended.get(&seat).copied().unwrap_or_default();
         let due = w.now().saturating_since(at) > Nanos::from_micros(RENEWS.unsigned_abs());
         (self.founded && (due || told != seen)).then(|| {
@@ -337,7 +338,8 @@ pub struct OnlineDdl {
 impl OnlineDdl {
     /// The workload over `nodes` nodes of `cores` cores.
     pub fn boxed(nodes: u32, cores: u16) -> Box<dyn Workload> {
-        let setup = Setup { cut: CUT, memory: (1 << 20, 16 << 20), stack: 64 << 20, body };
+        let memory = (1 << 20, 16 << 20);
+        let setup = Setup { cut: CUT, memory, stack: 64 << 20, deadline_ms: DEADLINE_MS, body };
         let driver = Driver::new(nodes, cores, SESSIONS, setup);
         Box::new(OnlineDdl { driver, script: Script::new() })
     }
@@ -366,9 +368,6 @@ impl Workload for OnlineDdl {
     }
 
     fn on_completions(&mut self, w: &mut World, _node: u32, _core: u16, _c: Completions) {
-        for (node, core, op, r) in std::mem::take(&mut w.events) {
-            self.driver.on_done(w, (node, core), op, r);
-        }
         self.driver.pump(w, &mut self.script);
     }
 
@@ -387,15 +386,14 @@ impl Workload for OnlineDdl {
     }
 
     fn finish(&mut self, w: &mut World) -> Result<(), Violation> {
-        if let Some(detail) = self.driver.failed.take() {
-            return Err(Violation::safety(NAME, detail));
-        }
-        let (now, s) = (w.now(), &mut self.script);
+        self.driver.verdict(NAME)?;
+        let (now, by_themselves, s) =
+            (w.now(), self.driver.by_themselves.clone(), &mut self.script);
         w.trace.note(
             now,
             &format!(
                 "{NAME}: {} writers, {} changes of the indexes, {:?} readers of each one and {} of both at \
-                 the end",
+                 the end; {by_themselves:?}",
                 s.writes, s.changes, s.reads, s.audits
             ),
         );

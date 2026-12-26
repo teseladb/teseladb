@@ -736,6 +736,60 @@ fn lsm_metrics(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
             reason.label()
         );
     }
+    let name = "teseladb_sql_range_requests_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Requests the sessions of SQL made of the cores of the ranges, by what they ask for.\n\
+         # TYPE {name} counter"
+    );
+    for (kind, asked) in crate::rel::asked::Asked::ALL.iter().zip(crate::rel::asked::counts()) {
+        let _ = writeln!(out, "{name}{{kind=\"{}\"}} {asked}", kind.label());
+    }
+    let name = "teseladb_sql_range_requests_avoided_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Requests of rows the sessions of SQL did without the cores, by what they were for.\n\
+         # TYPE {name} counter"
+    );
+    for (kind, avoided) in crate::rel::asked::avoided() {
+        let _ = writeln!(out, "{name}{{kind=\"{}\"}} {avoided}", kind.label());
+    }
+    let name = "teseladb_sql_range_requests_not_avoided_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Requests of rows the sessions of SQL left to the cores, by reason.\n\
+         # TYPE {name} counter"
+    );
+    let counts = teseladb_range::view::writes::asks_counts();
+    for (reason, n) in teseladb_range::view::writes::Asks::ALL.iter().zip(counts) {
+        let _ = writeln!(out, "{name}{{reason=\"{}\"}} {n}", reason.label());
+    }
+    let name = "teseladb_sql_commits_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Transactions of SQL that committed, by the way they did.\n# TYPE {name} counter"
+    );
+    let ways = teseladb_rel_txn::port::CommitWay::ALL;
+    for (way, n) in ways.iter().zip(crate::rel::commits::ways()) {
+        let _ = writeln!(out, "{name}{{way=\"{}\"}} {n}", way.label());
+    }
+    let name = "teseladb_sql_joint_commits_refused_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Commits of several ranges that a leader refused, by why the first one did.\n\
+         # TYPE {name} counter"
+    );
+    let reasons = teseladb_range::host::JoinRefusal::ALL;
+    for (reason, n) in reasons.iter().zip(crate::rel::commits::refusals()) {
+        let _ = writeln!(out, "{name}{{reason=\"{}\"}} {n}", reason.label());
+    }
+    let name = "teseladb_row_reads_outside_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Parts of intervals of rows the sessions read without the cores."
+    );
+    let served = crate::rel::here::row_reads_outside();
+    let _ = writeln!(out, "# TYPE {name} counter\n{name} {served}");
     let reads = crate::data::core_reads();
     let name = "teseladb_core_reads_total";
     let _ = writeln!(out, "# HELP {name} Reads the cores took, by kind.");
@@ -744,8 +798,7 @@ fn lsm_metrics(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
         let _ = writeln!(out, "{name}{{kind=\"{}\"}} {n}", kind.label());
     }
     let name = "teseladb_core_read_rows_total";
-    let _ =
-        writeln!(out, "# HELP {name} Rows the reads the cores took asked for at most, by kind.");
+    let _ = writeln!(out, "# HELP {name} Rows that the reads the cores took gave, by kind.");
     let _ = writeln!(out, "# TYPE {name} counter");
     for (kind, (_, rows)) in crate::data::CoreRead::ALL.iter().zip(reads) {
         let _ = writeln!(out, "{name}{{kind=\"{}\"}} {rows}", kind.label());

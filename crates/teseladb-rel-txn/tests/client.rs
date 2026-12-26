@@ -90,10 +90,24 @@ fn the_history_has_every_version_and_stops_below_who_may_still_commit() {
     write(&mut t, &[put(A, "a3")]);
     t.commit(None, false).unwrap();
     let last = c.now();
+    // What is only in the memory of a leader commits above whoever read the history.
+    assert_eq!(history(&c, to, last), (vec![(A.to_vec(), some("a3"))], true));
+    open.commit(None, false).unwrap();
+    let to = last;
+    let last = c.now();
+    assert_eq!(history(&c, to, last), (vec![(b.clone(), some("b3"))], true));
+    // What is in the log may commit at its mark or above.
+    let mut open = client(&c);
+    write(&mut open, &[put(B, "b4")]);
+    open.land_for_others().unwrap();
+    let mut t = client(&c);
+    write(&mut t, &[put(A, "a4")]);
+    t.commit(None, false).unwrap();
+    let (to, last) = (last, c.now());
     assert_eq!(history(&c, to, last), (vec![], false));
     open.commit(None, false).unwrap();
     let last = c.now();
-    let both = vec![(A.to_vec(), some("a3")), (b, some("b3"))];
+    let both = vec![(A.to_vec(), some("a4")), (b, some("b4"))];
     assert_eq!(history(&c, to, last), (both, true));
 }
 
@@ -322,6 +336,122 @@ fn fallen_load(c: &Rc<TestCluster>) -> Client {
 
 /// What an operation may ask of the ranges for each batch: far less than one request for each of its 200 keys.
 const FEW: usize = 12;
+
+/// The rows of a small table that many are writing: `SHARED` keys of the first range, one of each writer, all of them open.
+const SHARED: usize = 40;
+
+fn shared(c: &Rc<TestCluster>) -> (Vec<Vec<u8>>, Vec<Client>) {
+    let keys: Vec<Vec<u8>> = (0..SHARED).map(|i| format!("\x01k{i:02}").into_bytes()).collect();
+    let mut t = client(c);
+    write(&mut t, &puts(&keys, "old"));
+    t.commit(None, false).unwrap();
+    let written = keys.iter().map(|key| {
+        let mut t = client(c);
+        write(&mut t, &puts(std::slice::from_ref(key), "new"));
+        // A reader only finds what is in the log.
+        t.land_for_others().unwrap();
+        t
+    });
+    let writers = written.collect();
+    (keys, writers)
+}
+
+/// A reader that finds what many are writing asks about all of them at once and reads again once. It read from the start
+/// for each one of them: 256 sessions over a table of 16 rows took 350,000 entries of the store for each transaction.
+#[test]
+fn a_reader_asks_at_once_about_all_who_are_writing_what_it_reads() {
+    let c = seeded();
+    let (keys, _writers) = shared(&c);
+    for backward in [false, true] {
+        let (mut t, mark) = (client(&c), now(&c));
+        c.reads();
+        let (rows, _) = t.scan(&mark, None, (b"\x01k", b"\x01l"), 1_000, backward).unwrap();
+        assert_eq!(rows.len(), SHARED);
+        assert!(rows.iter().all(|(_, v)| *v.bytes == *b"old"));
+        let reads = c.reads().len();
+        assert!(reads <= 3, "{reads} reads, backward: {backward}");
+        // It knows them all for this mark.
+        let asked = c.asked();
+        assert!(t.get(&mark, None, &keys).unwrap().iter().all(Option::is_some));
+        assert_eq!((c.asked() - asked, c.reads().len()), (0, 1));
+    }
+    let (mut t, mark) = (client(&c), now(&c));
+    c.reads();
+    assert!(t.get(&mark, None, &keys).unwrap().iter().all(Option::is_some));
+    assert_eq!(c.reads().len(), 2, "by its keys too");
+}
+
+/// Those a reader finds together ended each in its way: with its record, undone, or not yet, and one more while the reader
+/// was at it, with one entry and no record. Each row is what its own writer left.
+#[test]
+fn those_a_reader_finds_together_ended_each_in_its_way() {
+    let c = seeded();
+    let (keys, mut writers) = shared(&c);
+    let [made, undone, open, there] = [3, 11, 19, 27];
+    // What the last one writes stays in the memory of the leader.
+    writers[there].abort().unwrap();
+    writers[there] = client(&c);
+    write(&mut writers[there], &puts(&keys[there..=there], "new"));
+    let numbers = [made, undone, open, there].map(|i| writers[i].xid().unwrap());
+    let before = now(&c);
+    // What the others left stays in their keys, whatever became of them.
+    c.keep_posts();
+    writers[made].commit(None, false).unwrap();
+    writers[undone].abort().unwrap();
+    let entries = c.entries();
+    writers[there].commit(None, false).unwrap();
+    assert_eq!(c.entries() - entries, 1);
+
+    let (mut t, mark) = (client(&c), now(&c));
+    c.reads();
+    let (rows, _) = t.scan(&mark, None, (b"\x01k", b"\x01l"), 1_000, false).unwrap();
+    assert!(c.reads().len() <= 3);
+    let new: Vec<usize> = (0..SHARED).filter(|i| *rows[*i].1.bytes == *b"new").collect();
+    assert_eq!((rows.len(), new), (SHARED, vec![made, there]));
+    let found = t.get(&mark, None, &keys).unwrap();
+    let new: Vec<usize> =
+        (0..SHARED).filter(|i| *found[*i].as_ref().unwrap().bytes == *b"new").collect();
+    assert_eq!(new, [made, there]);
+    let ends = numbers.map(|xid| t.outcome(xid).unwrap());
+    assert_eq!(ends, [Some(true), Some(false), None, Some(true)]);
+
+    // Who took its snapshot before all that sees none of it.
+    let (rows, _) = client(&c).scan(&before, None, (b"\x01k", b"\x01l"), 1_000, false).unwrap();
+    assert!(rows.len() == SHARED && rows.iter().all(|(_, v)| *v.bytes == *b"old"));
+    c.let_go();
+}
+
+/// Of those a reader asks about, one had committed at or below its mark and another one above it, but maybe before the
+/// read began: the mark moves up, and what it reads is of the new one alone, also of those it had asked about before.
+#[test]
+fn a_mark_that_moves_while_a_reader_asks_leaves_nothing_of_the_one_before() {
+    let c = seeded();
+    let (keys, mut writers) = shared(&c);
+    let (mut t, mark) = (client(&c), now(&c));
+    let read = |t: &mut Client| {
+        let (rows, _) = t.scan(&mark, None, (b"\x01k", b"\x01l"), 1_000, false).unwrap();
+        let new = rows.iter().zip(&keys).filter(|((key, v), k)| {
+            assert_eq!(key, *k);
+            *v.bytes == *b"new"
+        });
+        new.count()
+    };
+    assert_eq!(read(&mut t), 0);
+    // It ends after the first read, and the mark goes above it.
+    let before = mark.ts();
+    writers[7].commit(None, false).unwrap();
+    writers[30].commit(None, false).unwrap();
+    let up = now(&c);
+    let (rows, _) = t.scan(&up, None, (b"\x01k", b"\x01l"), 1_000, false).unwrap();
+    assert!(up.ts() > before);
+    let new: Vec<usize> = (0..SHARED).filter(|i| *rows[*i].1.bytes == *b"new").collect();
+    assert_eq!(new, [7, 30]);
+    // One that was only pushed above the first mark commits below the second one if nobody pushes it again.
+    writers[8].commit(None, false).unwrap();
+    let (rows, _) = t.scan(&up, None, (b"\x01k", b"\x01l"), 1_000, false).unwrap();
+    let new: Vec<usize> = (0..SHARED).filter(|i| *rows[*i].1.bytes == *b"new").collect();
+    assert_eq!(new, [7, 30], "it was pushed above the second mark");
+}
 
 /// A load done again over the same keys as one that fell: what that one left in a batch goes at once, and not a key each
 /// time that the whole batch is sent.
@@ -651,4 +781,34 @@ fn a_mark_that_moved_goes_on_looking_at_who_was_writing_what_was_read() {
     write(&mut reader, &[put(B, "b1")]);
     let e = reader.commit(Some(&mark), false).unwrap_err();
     assert_eq!(e.code, states::T_R_SERIALIZATION_FAILURE);
+}
+
+/// Whoever locks a row that it read finds out in the same request whether it changed, also when it waits for whoever changes
+/// it, and what it has then.
+#[test]
+fn a_lock_says_what_a_row_that_changed_has() {
+    use teseladb_rel_txn::client::{Locked, Wants};
+    let c = seeded();
+    let (mut one, mut two) = (client(&c), client(&c));
+    let mark = Mark::now(&*c, true).unwrap();
+    let keys = [A.to_vec(), B.to_vec()];
+    let read = one.get(&mark, None, &keys).unwrap();
+    let wants: Vec<Wants> = read.iter().map(|v| Wants::Name(v.as_ref().unwrap().name)).collect();
+    write(&mut two, &[put(A, "a1")]);
+    two.commit(None, false).unwrap();
+    c.reads();
+    let got = one.lock_seeing(&keys, (&wants, false), LockMode::Update, NOWAIT).unwrap();
+    let Locked::Has { value: Some(v), own: false, expected: false } = &got[0] else {
+        panic!("{got:?}")
+    };
+    assert_eq!((&v.bytes[..], &got[1]), (&b"a1"[..], &Locked::Done));
+    assert_eq!(c.reads(), Vec::<Vec<u8>>::new(), "the lock is all that it asks for");
+    // What another holds is not locked, and nothing is said of it.
+    let got = two.lock_seeing(&keys[..1], (&[], true), LockMode::Update, NOWAIT).unwrap();
+    assert_eq!(got, [Locked::Blocked]);
+    // With every value asked for, those that are as expected come too.
+    let got = one.lock_seeing(&keys, (&wants, true), LockMode::Update, NOWAIT).unwrap();
+    assert!(
+        matches!(&got[1], Locked::Has { value: Some(v), own: false, expected: true } if v.bytes[..] == *b"b0")
+    );
 }

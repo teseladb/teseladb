@@ -49,6 +49,13 @@ fn tagged(out: &mut Vec<u8>, tag: u8, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
+/// The bytes of some values: two rows with the same ones cannot be told apart.
+pub(crate) fn bytes_of(key: &Row) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode(&SlotData { row: key.clone(), system: None }, &mut out);
+    out
+}
+
 /// Writes a row so that [`decode`] gives it back with the same variants.
 pub(crate) fn encode(slot: &SlotData, out: &mut Vec<u8>) {
     out.extend_from_slice(&(slot.row.0.len() as u32).to_le_bytes());

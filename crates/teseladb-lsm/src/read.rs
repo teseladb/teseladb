@@ -389,12 +389,17 @@ pub(crate) struct Reader {
     waiting: HashMap<u64, (Arc<Table>, usize, usize)>,
     by_block: HashMap<(u64, usize), u64>,
     next_token: u64,
+    /// The last block reads asked for: file, first slot and slots ([`Reader::probe`]).
+    recent: VecDeque<(u64, usize, usize)>,
     pub(crate) failure: Option<LsmError>,
     /// Blocks just read, held until the read that asked for them takes them, so that a cache
     /// smaller than one read's blocks cannot evict them before the read comes back.
     fresh: HashMap<(u64, usize), (Bytes, u64)>,
     /// Fresh blocks the current attempt used: they leave `fresh` when it ends without a miss.
     touched: Vec<(u64, usize)>,
+    /// How many reads of several steps are open, one inside the other ([`Reader::hold`]): while one is, each attempt
+    /// is a step of it.
+    held: u32,
     /// Blocks a read took along with the one it was asked for (FR-044), as they were read:
     /// their file, the read's bytes from the first page of the block, and when it came. Each
     /// is checked and unpacked when a reader comes to it ([`Reader::unpacked_ahead`]), not
@@ -410,6 +415,9 @@ pub(crate) struct Reader {
     /// once, and `cache` holds the meta bytes of the open files.
     pub(crate) shared: Option<crate::concurrent::SharedLsm>,
 }
+
+/// How many of the last block reads asked for [`Reader::probe`] tells.
+const RECENT_READS: usize = 12;
 
 /// Completed reads after which a block nobody came back for leaves [`Reader::fresh`].
 const FRESH_LIFETIME: u64 = 1024;
@@ -433,9 +441,11 @@ impl Reader {
             waiting: HashMap::new(),
             by_block: HashMap::new(),
             next_token: 1,
+            recent: VecDeque::new(),
             failure: None,
             fresh: HashMap::new(),
             touched: Vec::new(),
+            held: 0,
             ahead: HashMap::new(),
             reads_done: 0,
             gets: 0,
@@ -520,6 +530,30 @@ impl Reader {
     /// waits for ([`Reader::back`]).
     pub(crate) fn asked(&self) -> u64 {
         self.next_token
+    }
+
+    /// The last block reads asked for (file, first slot, slots; `r` marks a file this cache refuses), and what it holds:
+    /// what a request that goes on missing blocks is told with.
+    pub(crate) fn probe(&self) -> String {
+        let recent: Vec<String> = self
+            .recent
+            .iter()
+            .map(|&(file, slot, blocks)| {
+                let refused = if self.cache.is_retired(file) { "r" } else { "" };
+                format!("{file}{refused}:{slot}+{blocks}")
+            })
+            .collect();
+        format!(
+            "last reads {}; {} done, {} in flight, {} fresh, {} ahead, shared cache {}, budget {}, failure {:?}",
+            recent.join(" "),
+            self.reads_done,
+            self.waiting.len(),
+            self.fresh.len(),
+            self.ahead.len(),
+            self.shared.is_some(),
+            self.cache.budget(),
+            self.failure,
+        )
     }
 
     /// Whether the block reads asked before `due` ([`Reader::asked`] then) came back, as many as
@@ -608,6 +642,10 @@ impl Reader {
             len: (end - offset) as u32,
             token,
         });
+        if self.recent.len() >= RECENT_READS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((table.number, i, blocks));
         self.waiting.insert(token, (table.clone(), i, blocks));
         for s in i..i + blocks {
             self.by_block.insert((table.number, s), token);
@@ -636,13 +674,40 @@ impl Reader {
 
     /// Starts a read attempt.
     pub(crate) fn begin(&mut self) {
-        self.touched.clear();
+        if self.held == 0 {
+            self.touched.clear();
+        }
     }
 
-    /// Ends a read attempt that missed nothing: the fresh blocks it used are no longer held.
+    /// Ends a read attempt that missed nothing: the fresh blocks it used are no longer held, unless it is a step of a
+    /// read that holds them ([`Reader::hold`]).
     pub(crate) fn finish(&mut self) {
+        if self.held > 0 {
+            return;
+        }
         for key in self.touched.drain(..) {
             self.fresh.remove(&key);
+        }
+    }
+
+    /// Makes the attempts from here to [`Reader::release`] the steps of one read: the fresh blocks they use stay held
+    /// until all of it is read. A read of several steps starts again from the first one when a block is missing; with
+    /// each step that ended letting its blocks go, a cache that holds fewer blocks than the read needs had it read
+    /// them again at every miss, and with three steps it never ended (FR-058). One may be open inside another: the
+    /// read of a key of a request that reads several.
+    pub(crate) fn hold(&mut self) {
+        if self.held == 0 {
+            self.touched.clear();
+        }
+        self.held += 1;
+    }
+
+    /// Ends the read that [`Reader::hold`] began. `done` says that it missed nothing, and the fresh blocks it used are
+    /// no longer held, unless it is inside another one; one that waits for a block keeps them for when it starts again.
+    pub(crate) fn release(&mut self, done: bool) {
+        self.held = self.held.saturating_sub(1);
+        if done {
+            self.finish();
         }
     }
 

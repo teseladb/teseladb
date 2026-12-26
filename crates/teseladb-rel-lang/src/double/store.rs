@@ -160,4 +160,8 @@ impl Store for Shared {
     fn about(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Placement> {
         self.inner.about(s, rel)
     }
+
+    fn leaders(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Vec<u64>> {
+        self.inner.leaders(s, rel)
+    }
 }

@@ -164,7 +164,10 @@ impl RangeHost {
                 true
             }
             SplitJob::Draining { at, new_range } => {
-                if l.latches.read_wait(at, &end, newest, WaitFor::Every) != ReadWait::Free {
+                // What is kept in memory goes to the log first: the new range has another leader (033 FR-004).
+                if l.latches.read_wait(at, &end, newest, WaitFor::Every) != ReadWait::Free
+                    || !l.rows.drain()
+                {
                     return false;
                 }
                 let scan = Box::new(RecordScan::new(&lsm, g));
@@ -279,7 +282,8 @@ impl RangeHost {
     }
 
     /// Follows the end each state machine applied (a split's cut, a merge) and whether it is
-    /// frozen for a merge; `true` if one moved.
+    /// frozen for a merge; `true` if one moved. The views of a range that froze serve nothing more, and the node's clock,
+    /// which the merge hears, goes past every mark read through them.
     pub(crate) fn follow_bounds<S: StateMachine + RangeState>(
         &mut self,
         core: &MultiRaftCore<S>,
@@ -298,7 +302,17 @@ impl RangeHost {
             }
             let frozen = sm.is_some_and(RangeState::frozen);
             moved |= r.frozen != frozen;
+            if frozen
+                && !r.frozen
+                && let Some(l) = r.leader.as_mut()
+            {
+                self.clock.0.update(l.standing.end(&l.cache.outside()));
+                self.views_until.remove(g);
+            }
             r.frozen = frozen;
+        }
+        if moved {
+            self.waiting.wake_all();
         }
         moved
     }

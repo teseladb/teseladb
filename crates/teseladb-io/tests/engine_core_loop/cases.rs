@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use teseladb_io::engine::{CoreInput, EngineConfig, NodeEngine};
+use teseladb_io::engine::{CoreInput, EngineConfig, NodeEngine, STOOD_STILL};
 use teseladb_io::handshake;
 use teseladb_io::peer::{Hello, encode_frame};
 use teseladb_raftlog::{Disk, IoDone, IoOp, MemDisk};
-use teseladb_types::{Bytes, NodeId};
+use teseladb_types::{Bytes, Nanos, NodeId};
 
 use crate::toy::*;
 
@@ -21,6 +21,7 @@ pub fn run() {
     let engine = NodeEngine::start(&EngineConfig { shards: 2, ..EngineConfig::default() }).unwrap();
     let cases: &[(&str, Case)] = &[
         ("two_nodes_play_ping_pong_and_tick", two_nodes_play_ping_pong_and_tick),
+        ("a_frame_meets_a_clock_read_after_it_came", a_frame_meets_a_clock_of_after),
         ("disk_operations_complete_in_order", disk_operations_complete_in_order),
         ("a_refused_dial_is_retried_with_the_new_address", a_refused_dial_is_retried),
         ("refused_dials_wait_longer_each_time_up_to_a_second", refused_dials_back_off),
@@ -28,6 +29,10 @@ pub fn run() {
         ("a_reply_goes_to_the_address_the_peer_announced_last", a_reply_goes_to_the_announced),
         ("a_stale_announced_address_gives_way", a_stale_announced_address_gives_way),
         ("every_tick_records_how_late_it_ran", every_tick_records_how_late_it_ran),
+        (
+            "a_core_that_stood_still_says_what_its_thread_did",
+            a_core_that_stood_still_says_what_its_thread_did,
+        ),
         ("a_peer_that_goes_away_is_reported_unreachable", a_peer_that_goes_away),
         ("an_unknown_address_drops_the_frames", an_unknown_address_drops_the_frames),
         ("garbage_after_the_handshake_closes_the_connection", garbage_after_the_handshake),
@@ -99,6 +104,30 @@ fn two_nodes_play_ping_pong_and_tick(e: &NodeEngine) {
     // Every turn that brought a frame read the wall clock first, many times between two ticks
     // (005 FR-032).
     assert!(ta.clocks > ta.ticks && tb.clocks > tb.ticks, "clocks {} {}", ta.clocks, tb.clocks);
+}
+
+fn a_frame_meets_a_clock_of_after(e: &NodeEngine) {
+    // A node compares its wall clock with the one that a frame carries (005 FR-006): with a reading of before the frame
+    // came, its own clock looks behind by what the shard was busy with in between, and it would stop leading.
+    const BUSY: Duration = Duration::from_millis(300);
+    // No tick reads the clocks meanwhile.
+    let tick = Duration::from_secs(3_600);
+    let seen = Arc::default();
+    let toy = Toy { shared_seen: Arc::clone(&seen), ..Toy::default() };
+    let a = start_with(e, 0, 97, Toy::default(), MemDisk::new(), tick, None);
+    let b = start_with(e, 1, 98, toy, MemDisk::new(), tick, None);
+    send(&a, Cmd::Addr(NodeId(98), b.addr.to_string()));
+    send(&a, Cmd::Ping(NodeId(98), 1));
+    wait(|| load(&seen) == 1);
+    send(&b, Cmd::Stall(BUSY));
+    thread::sleep(BUSY / 3);
+    send(&a, Cmd::Bulk(NodeId(98), 1, 8));
+    thread::sleep(BUSY);
+    drop(stop(e, a));
+    let (t, _, _) = stop(e, b);
+    assert_eq!(t.frames.len(), 2, "{:?}", t.frames);
+    let oldest = t.clock_ages.iter().max().copied().unwrap();
+    assert!(oldest < 100, "clocks of {:?} ms ago", t.clock_ages);
 }
 
 fn disk_operations_complete_in_order(e: &NodeEngine) {
@@ -242,6 +271,28 @@ fn every_tick_records_how_late_it_ran(e: &NodeEngine) {
     drop(stop(e, a));
     // Ticks of 5 ms for 100 ms: more than a few.
     assert!(teseladb_stages::count(teseladb_stages::Stage::CoreTickLate) >= ticks + 5);
+}
+
+/// A core that did not run for long says whether its thread slept or was on a processor, and one that ran in time says
+/// nothing (012 FR-015).
+fn a_core_that_stood_still_says_what_its_thread_did(e: &NodeEngine) {
+    const LONG: Duration = Duration::from_millis(400);
+    let short = STOOD_STILL / 3;
+    let ms = |n: Nanos| Duration::from_nanos(n.0);
+    let a = start(e, 0, 10, Toy::default());
+    send(&a, Cmd::Stall(short));
+    thread::sleep(short * 2);
+    send(&a, Cmd::Stall(LONG));
+    thread::sleep(LONG + STOOD_STILL);
+    send(&a, Cmd::Spin(LONG));
+    thread::sleep(LONG + STOOD_STILL);
+    let (t, _, _) = stop(e, a);
+    let [slept, spun] = t.stops[..] else { panic!("{:?}", t.stops) };
+    for s in [slept, spun] {
+        assert!(ms(s.late) >= LONG - Duration::from_millis(50) && s.since >= s.late, "{s:?}");
+    }
+    assert!(ms(slept.slept()) >= LONG * 3 / 4, "{slept:?}");
+    assert!(ms(spun.ran + spun.waited) >= LONG * 3 / 4, "{spun:?}");
 }
 
 fn a_peer_that_goes_away(e: &NodeEngine) {

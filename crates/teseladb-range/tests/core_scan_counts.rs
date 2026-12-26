@@ -16,6 +16,7 @@ use teseladb_range::HISTORY_VALUE;
 use teseladb_range::ack::WriteConcern;
 use teseladb_range::command::Put;
 use teseladb_range::host::{Mutation, MutationError, Reply, WriteReq};
+use teseladb_range::intents::TxnId;
 use teseladb_range::mutate::Outcome;
 use teseladb_range::push::{
     CoreScans, SCAN_STEP_DOCUMENTS, SCAN_STEP_ENTRIES, ScanState, TxnView, core_scan_totals,
@@ -77,10 +78,14 @@ fn the_scans_of_the_cores_count_the_documents_and_the_metas_they_go_through() {
 
 /// Steps `scan` to its end: its documents and how many times it stopped at its step.
 fn to_the_end(n: &Node, scan: &mut ScanState) -> (usize, usize) {
-    let (lsm, view) = (n.host.lsm(), TxnView::default());
+    to_the_end_of(n, scan, &TxnView::default())
+}
+
+fn to_the_end_of(n: &Node, scan: &mut ScanState, view: &TxnView) -> (usize, usize) {
+    let lsm = n.host.lsm();
     let mut stops = 0;
     loop {
-        match scan.step(lsm, &view, 10_000) {
+        match scan.step(lsm, view, 10_000) {
             Some(rows) => return (rows.expect("read").len(), stops),
             None => {
                 assert!(scan.paused(), "in memory a step only stops at its entries");
@@ -121,6 +126,52 @@ fn a_step_of_a_scan_stops_at_the_entries_it_takes_from_its_sources() {
     let (read, stops) = to_the_end(&n, &mut scan);
     assert_eq!(read, docs, "every document");
     assert!(stops >= 1, "the step stops at the entries it took, with documents left to give");
+}
+
+/// Looking for what the reader wrote goes through every version above its mark: a step of it stops too, and a reader that
+/// says that it wrote nothing there does not look (033 FR-004).
+#[test]
+fn a_step_that_looks_for_what_the_reader_wrote_stops_at_the_entries_it_takes() {
+    let mut n = Node::new();
+    let key = |i: u16| [b"\x01h".as_slice(), &i.to_be_bytes()].concat();
+    let span: (&[u8], &[u8]) = (b"\x01h", b"\x01i");
+    n.write(&key(0), b"old");
+    let mark = Hlc { physical: n.wall(), logical: u32::MAX };
+    let docs = u16::try_from(3 * SCAN_STEP_ENTRIES).unwrap();
+    for _ in 0..5 {
+        n.settle();
+    }
+    (1..docs).for_each(|i| write_with_meta(&mut n, &key(i), MAJORITY));
+    let mut view = TxnView { own: Some(TxnId(9)), ..TxnView::default() };
+    let mut own = |elsewhere: bool| {
+        view.rows.elsewhere = elsewhere;
+        let mut scan = ScanState::new(n.host.lsm(), span, (mark, None), &view, false);
+        to_the_end_of(&n, &mut scan, &view)
+    };
+    let (looks, does_not) = (own(false), own(true));
+    assert_eq!((looks.0, does_not.0), (1, 1));
+    assert!(looks.1 >= does_not.1 + 3, "{looks:?} {does_not:?}");
+}
+
+/// The first rows of a long interval where the reader wrote something do not read all of it to find what that was, in either
+/// direction: a page took as long as the whole table.
+#[test]
+fn the_first_rows_of_a_long_interval_do_not_look_for_what_the_reader_wrote_in_all_of_it() {
+    let mut n = Node::new();
+    let key = |i: u16| [b"\x01h".as_slice(), &i.to_be_bytes()].concat();
+    let span: (&[u8], &[u8]) = (b"\x01h", b"\x01i");
+    let docs = u16::try_from(3 * SCAN_STEP_ENTRIES).unwrap();
+    (0..docs).for_each(|i| write_with_meta(&mut n, &key(i), MAJORITY));
+    let mark = Hlc { physical: n.wall(), logical: u32::MAX };
+    n.settle();
+    (0..docs).for_each(|i| write_with_meta(&mut n, &key(i), MAJORITY));
+    let view = TxnView { own: Some(TxnId(9)), ..TxnView::default() };
+    for backward in [false, true] {
+        let lsm = n.host.lsm();
+        let mut scan = ScanState::new(lsm, span, (mark, None), &view, backward);
+        let rows = scan.step(lsm, &view, 8).expect("one step").expect("read");
+        assert_eq!(rows.len(), 8, "backward: {backward}");
+    }
 }
 
 /// A part read from the range's view lets its shard run its other work once every

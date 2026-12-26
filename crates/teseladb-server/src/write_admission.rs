@@ -120,6 +120,8 @@ mod tests {
             order: 0,
             undone: Vec::new(),
             keep: Vec::new(),
+            in_memory: false,
+            had: Vec::new(),
         };
         let put = IntentOp::Put { value_type: 1, value: vec![0; 7] };
         let writes = vec![write(put), write(IntentOp::Delete)];

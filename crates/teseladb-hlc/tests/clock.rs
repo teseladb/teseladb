@@ -11,6 +11,7 @@ use teseladb_hlc::{
     succ, to_timestamp, wait_on_start,
 };
 use teseladb_keys::Hlc;
+use teseladb_types::Nanos;
 
 fn mark(physical: u64, seq: u32, node: u32) -> Hlc {
     Hlc { physical, logical: (seq << 10) | node }
@@ -244,142 +245,6 @@ fn timestamps_round_trip_and_keep_the_order() {
 }
 
 #[test]
-fn a_jump_or_a_distant_median_sets_the_node_aside() {
-    use teseladb_hlc::{ClockGuard, PEER_WINDOW};
-    use teseladb_types::{Nanos, NodeId};
-    let ms = Nanos::from_millis;
-    let mut g = ClockGuard::default();
-    assert!(g.in_margin(ms(0)), "nothing known yet");
-    // Ticks of 10 ms with the wall clock following.
-    for t in 0..10u64 {
-        g.tick(ms(t * 10), 1_000 + t * 10);
-    }
-    assert!(g.in_margin(ms(90)));
-    // The wall clock jumps 400 ms in one tick: aside for a window.
-    g.tick(ms(100), 1_500);
-    assert!(!g.in_margin(ms(100)));
-    assert!(!g.in_margin(ms(100) + PEER_WINDOW));
-    g.tick(ms(110), 1_510);
-    assert!(g.in_margin(ms(1_101)), "the window passed");
-    // Peers 200 ms behind this clock: their median says it is out of margin.
-    g.observe(NodeId(2), 1_300, 1_510, ms(1_200));
-    g.observe(NodeId(3), 1_310, 1_510, ms(1_200));
-    assert!(!g.in_margin(ms(1_200)));
-    // Samples older than a second stop counting.
-    assert!(g.in_margin(ms(1_200) + PEER_WINDOW + ms(1)));
-    g.observe(NodeId(2), 1_500, 1_510, ms(3_000));
-    assert!(g.in_margin(ms(3_000)));
-}
-
-#[test]
-fn the_median_counts_the_node_itself() {
-    // Seed 23 of testkv heavy: node 1 1453 ms behind, node 2 142 ms behind node 0. The median
-    // clock of the three is node 2's: it may lead; nodes 0 and 1 may not.
-    use teseladb_hlc::PeerClocks;
-    use teseladb_types::{Nanos, NodeId};
-    let now = Nanos::from_secs(10);
-    let at = |pairs: &[(u64, i64)]| {
-        let mut p = PeerClocks::default();
-        for &(n, o) in pairs {
-            p.observe(NodeId(n), o, now);
-        }
-        p
-    };
-    let n0 = at(&[(1, 1_453), (2, 142)]);
-    let n1 = at(&[(0, -1_453), (2, -1_311)]);
-    let n2 = at(&[(0, -142), (1, 1_311)]);
-    assert_eq!(n2.median(now), Some(0));
-    assert!(n2.in_margin(now));
-    assert_eq!(n0.median(now), Some(142));
-    assert!(!n0.in_margin(now) && !n1.in_margin(now));
-    // With a single peer nobody can tell which clock is wrong: it has to be near both, whether
-    // it is ahead or behind.
-    assert!(!at(&[(1, 400)]).in_margin(now) && !at(&[(1, -400)]).in_margin(now));
-    assert!(at(&[(1, 100)]).in_margin(now));
-}
-
-#[test]
-fn a_report_of_group_0_out_of_margin_sets_the_node_aside_for_a_window() {
-    use teseladb_hlc::{ClockGuard, MAX_CLOCK_OFFSET_MS, PEER_WINDOW};
-    use teseladb_types::Nanos;
-    let at = Nanos::from_secs(5);
-    let mut g = ClockGuard::default();
-    g.report(MAX_CLOCK_OFFSET_MS, at);
-    assert!(g.in_margin(at), "125 ms is still inside");
-    g.report(-(MAX_CLOCK_OFFSET_MS + 1), at);
-    assert!(!g.in_margin(at) && !g.in_margin(at + PEER_WINDOW));
-    assert!(g.in_margin(at + PEER_WINDOW + Nanos(1)), "an old report no longer counts");
-    g.report(30, at + PEER_WINDOW);
-    assert!(g.in_margin(at + PEER_WINDOW));
-}
-
-#[test]
-fn a_node_knows_whether_other_clocks_vouch_for_its_own() {
-    // 005 FR-006: a node assigns marks only while the last verdict of other clocks (peers heard
-    // in the last second, a recent report of Group 0) is in margin; a silence keeps that verdict
-    // (an idle group sends no heartbeats), a start or a jump clears it.
-    use teseladb_hlc::{ClockGuard, PEER_WINDOW};
-    use teseladb_types::{Nanos, NodeId};
-    let at = Nanos::from_secs(9);
-    let mut g = ClockGuard::default();
-    assert!(!g.vouched(at), "after a restart it knows nothing");
-    g.observe(NodeId(2), 1_000, 1_010, at);
-    assert!(g.vouched(at));
-    g.tick(at, 1_010);
-    // An idle group sends no heartbeats: the verdict stands.
-    assert!(g.vouched(at + Nanos(PEER_WINDOW.0 * 10)));
-    let mut r = ClockGuard::default();
-    r.report(10, at);
-    assert!(r.vouched(at));
-    r.report(400, at);
-    assert!(!r.vouched(at), "a report out of margin");
-    // A jump of its wall clock makes it unknown again: alone, a node whose clock jumped would be
-    // its own median once the jump's second is over, with nothing to check it against.
-    let later = at + Nanos(PEER_WINDOW.0 * 10);
-    g.tick(later, 3_000);
-    assert!(!g.vouched(later), "its clock jumped since it last heard another");
-    g.observe(NodeId(2), 3_005, 3_010, later);
-    assert!(g.vouched(later));
-    // Out of margin with the only clock it hears, then a silence: still not vouched for.
-    g.observe(NodeId(2), 9_000, 3_020, later + Nanos(1));
-    g.tick(later + Nanos(1), 3_020);
-    assert!(!g.vouched(later + Nanos(PEER_WINDOW.0 * 3)));
-}
-
-#[test]
-fn a_clock_not_known_yet_is_no_sample() {
-    // Seed 512 of range-docs heavy: a core restarted and not ticked yet took a frame with its wall
-    // clock still at 0; the absurd offset made the median its own clock while it was 1.9 s off.
-    use teseladb_hlc::ClockGuard;
-    use teseladb_types::{Nanos, NodeId};
-    let at = Nanos::from_secs(13);
-    let mut g = ClockGuard::default();
-    g.observe(NodeId(3), 1_800_000_011_714, 0, at);
-    g.observe(NodeId(4), 0, 1_800_000_013_814, at);
-    assert!(!g.vouched(at), "neither says anything");
-    g.observe(NodeId(2), 1_800_000_011_949, 1_800_000_013_814, at);
-    assert!(!g.in_margin(at), "1.9 s from the only clock it heard");
-}
-
-#[test]
-fn the_offset_is_the_median_of_the_clocks_heard_in_the_last_second() {
-    use teseladb_hlc::{ClockGuard, PEER_WINDOW};
-    use teseladb_types::{Nanos, NodeId};
-    let at = Nanos::from_secs(20);
-    let mut g = ClockGuard::default();
-    assert_eq!(g.offset(at), None, "no peer heard");
-    // A report of Group 0 is not a peer's clock: still no offset of its own.
-    g.report(40, at);
-    assert_eq!(g.offset(at), None);
-    // This clock 300 ms and 90 ms ahead of two peers: offsets 0, 90 and 300, median 90.
-    g.observe(NodeId(2), 10_000, 10_300, at);
-    g.observe(NodeId(3), 10_210, 10_300, at);
-    assert_eq!(g.offset(at), Some(90));
-    assert_eq!(g.offset(at + PEER_WINDOW), Some(90), "a second still counts");
-    assert_eq!(g.offset(at + PEER_WINDOW + Nanos(1)), None, "older samples do not");
-}
-
-#[test]
 fn concurrent_received_marks_leave_the_clock_at_the_highest() {
     // Four threads take received marks at once, each its own growing series: whatever order their
     // updates land in, none takes the clock back, and it ends at the highest of them all.
@@ -415,124 +280,15 @@ fn the_last_physical_milliseconds_still_convert_in_order() {
     assert_eq!(m.physical, MAX_PHYSICAL);
 }
 
+/// One core hears Group 0's report and the others take it from the clock of the node.
 #[test]
-fn a_wall_clock_that_went_back_stays_aside_until_it_passes_its_peak() {
-    // 005 FR-005, FR-006: the node keeps the highest wall clock it read while in margin; after a
-    // jump back it assigns no mark and serves no lease read until its wall clock passes it, also
-    // when the clocks of a majority jumped together and stay within margin of each other.
-    use teseladb_hlc::ClockGuard;
-    use teseladb_types::Nanos;
-    let mut g = ClockGuard::default();
-    let hear = |g: &mut ClockGuard, ms: u64, wall: u64| {
-        g.observe(teseladb_types::NodeId(2), wall, wall, Nanos::from_millis(ms));
-    };
-    assert_eq!(g.peak_ms(), 0, "nothing read yet");
-    g.tick(Nanos::from_millis(0), 10_000);
-    assert_eq!(g.peak_ms(), 0, "no other clock heard: nothing confirms this one");
-    hear(&mut g, 50, 10_050);
-    g.tick(Nanos::from_millis(100), 10_100);
-    assert_eq!(g.peak_ms(), 10_100);
-    // NTP steps the wall clock back 2 s: the node is aside past the jump's second.
-    g.tick(Nanos::from_millis(200), 8_200);
-    assert_eq!(g.peak_ms(), 10_100);
-    hear(&mut g, 1_250, 9_250);
-    g.tick(Nanos::from_millis(1_300), 9_300);
-    assert!(!g.in_margin(Nanos::from_millis(1_300)), "its wall clock is below its peak");
-    assert_eq!(g.peak_ms(), 10_100, "no peak while aside");
-    hear(&mut g, 2_150, 10_150);
-    g.tick(Nanos::from_millis(2_200), 10_200);
-    assert!(g.in_margin(Nanos::from_millis(2_200)));
-    assert_eq!(g.peak_ms(), 10_200);
-    // Once the other clocks fall silent (an idle group), what it heard still counts.
-    g.tick(Nanos::from_millis(4_300), 12_300);
-    assert_eq!(g.peak_ms(), 12_300);
-    // A jump makes it a clock nobody vouched for: no peak until it hears another clock again,
-    // also once the jump's second is over and, alone, it is its own median.
-    g.tick(Nanos::from_millis(4_400), 14_400);
-    g.tick(Nanos::from_millis(5_500), 15_500);
-    assert!(g.in_margin(Nanos::from_millis(5_500)) && !g.vouched(Nanos::from_millis(5_500)));
-    assert_eq!(g.peak_ms(), 12_300);
-    g.report(10, Nanos::from_millis(5_600));
-    g.tick(Nanos::from_millis(5_600), 15_600);
-    assert_eq!(g.peak_ms(), 15_600, "a report of Group 0 in margin vouches for it");
-    // A wall clock that jumps forward while out of margin does not raise the peak.
-    g.report(400, Nanos::from_millis(5_700));
-    g.tick(Nanos::from_millis(5_700), 25_000);
-    assert_eq!(g.peak_ms(), 15_600);
-}
-
-#[test]
-fn a_clock_out_of_margin_raises_no_peak_while_it_hears_nobody() {
-    // Seed 4976 of range-docs heavy at 200 %: a node restarted with its wall clock 4 s ahead heard
-    // its only peer and was out of margin; once that peer fell silent for a second it was its own
-    // median again and kept its wall clock as its peak, which took its HLC and the bound on disk
-    // 4 s ahead. The last verdict of the other clocks stands for the peak while nobody is heard;
-    // leading still follows the median of what it hears, so that a cluster where every node is
-    // out of margin elects a leader once it hears nobody.
-    use teseladb_hlc::ClockGuard;
-    use teseladb_types::{Nanos, NodeId};
-    let mut g = ClockGuard::default();
-    let at = |ms: u64| Nanos::from_millis(ms);
-    g.tick(at(0), 14_000);
-    g.observe(NodeId(2), 10_000, 14_000, at(0));
-    g.tick(at(10), 14_010);
-    assert!(!g.vouched(at(10)) && !g.in_margin(at(10)), "4 s from its only peer");
-    g.tick(at(2_000), 16_000);
-    assert!(g.in_margin(at(2_000)), "alone, it is its own median");
-    assert_eq!(g.peak_ms(), 0, "but nothing vouched for its clock");
-    // Heard again within the margin, its clock counts again, also through a silence.
-    g.observe(NodeId(2), 16_050, 16_100, at(2_100));
-    g.tick(at(2_100), 16_100);
-    assert_eq!(g.peak_ms(), 16_100);
-    g.tick(at(4_000), 18_000);
-    assert_eq!(g.peak_ms(), 18_000, "the last verdict was in margin");
-}
-
-#[test]
-fn samples_taken_before_a_jump_vouch_for_nothing_after_it() {
-    // Seed 313 of `multirange` (plan `heavy` at 200 %): a leader's wall clock jumped 6 s ahead
-    // while it was cut off. The samples of its peers from just before the jump still counted for
-    // a second and said it was in margin; once they expired, that verdict stood, the node took
-    // its wall clock as vouched for and carried it into the cluster time (005 FR-006).
-    use teseladb_hlc::{ClockGuard, PEER_WINDOW};
-    use teseladb_types::{Nanos, NodeId};
-    let at = Nanos::from_secs(4);
-    let mut g = ClockGuard::default();
-    g.tick(at, 4_000);
-    g.observe(NodeId(2), 4_000, 4_000, at);
-    g.observe(NodeId(3), 4_000, 4_000, at);
-    g.report(0, at);
-    g.tick(at, 4_000);
-    assert!(g.vouched(at));
-    let jump = at + Nanos::from_millis(10);
-    g.tick(jump, 10_010);
-    assert!(!g.vouched(jump), "its peers measured the clock before the jump");
-    let later = jump + PEER_WINDOW + Nanos::from_millis(10);
-    g.tick(later, 10_010 + 1_010);
-    assert!(g.in_margin(later), "alone, it is its own median");
-    assert!(!g.vouched(later), "and nothing vouches for it");
-    assert_eq!(g.peak_ms(), 4_000, "its peak stays below the jump");
-}
-
-/// A machine with too much to do reads some frames late: the clock did not move, so the node goes on leading.
-#[test]
-fn a_frame_that_comes_late_does_not_set_the_node_aside() {
-    use teseladb_hlc::PeerClocks;
-    use teseladb_types::{Nanos, NodeId};
-
-    let at = |ms: u64| Nanos::from_millis(1_000 + ms);
-    let mut p = PeerClocks::default();
-    for (ms, offset) in [(0, 1), (100, 400), (200, 380)] {
-        p.observe(NodeId(2), offset, at(ms));
-        p.observe(NodeId(3), offset + 1, at(ms));
-        assert!(p.in_margin(at(ms)), "the frame of {ms} ms");
+fn a_report_of_group_0_is_left_for_every_core_of_the_node() {
+    let c = HlcClock::new(1).unwrap();
+    assert_eq!(c.report(), None);
+    for (offset, came) in [(0, 0), (-130, 5), (400, 5), (i64::MAX, 9), (i64::MIN, 1 << 38)] {
+        c.set_report(offset, Nanos::from_millis(came));
+        let (kept, at) = c.report().unwrap();
+        assert_eq!(at, Nanos::from_millis(came));
+        assert_eq!(kept, offset.clamp(-8_388_607, 8_388_607));
     }
-    assert_eq!(p.median(at(1_000)), Some(1));
-    // Once the last one that was on time is out of the window, all the others say the same: it is the clock.
-    assert_eq!(p.median(at(1_001)), Some(380));
-    assert!(!p.in_margin(at(1_001)));
-    // And one on time is enough to know that it is not.
-    p.observe(NodeId(2), 2, at(1_100));
-    p.observe(NodeId(3), 2, at(1_100));
-    assert!(p.in_margin(at(1_100)));
 }

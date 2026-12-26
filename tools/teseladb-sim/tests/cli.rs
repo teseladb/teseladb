@@ -183,7 +183,11 @@ fn variants_and_usage_errors() {
     let o = sim(&d, &["--seed", "1", "--variant", "nope"]);
     assert!(stderr(&o).contains("unknown variant: nope"), "{}", stderr(&o));
     for (args, what) in [
-        (&["--nodes", "4"][..], "--nodes accepts 3, 5 or 7"),
+        (&["--nodes", "4"][..], "--nodes accepts 1, 3, 5 or 7"),
+        (
+            &["--workload", "follower-reads", "--nodes", "1"],
+            "--workload follower-reads needs --nodes 3 or more",
+        ),
         (&["--cores", "9"], "--cores accepts 1 to 4"),
         (&["--plan", "odd"], "unknown plan: odd"),
         (&["--fault-rate", "0"], "--fault-rate accepts 1 to 10000"),

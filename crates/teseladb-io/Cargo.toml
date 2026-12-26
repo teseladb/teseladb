@@ -20,6 +20,7 @@ teseladb-sys = { path = "../teseladb-sys" }
 teseladb-raft = { workspace = true }
 teseladb-deflate = { workspace = true }
 teseladb-keys = { path = "../teseladb-keys" }
+teseladb-hlc = { path = "../teseladb-hlc" }
 teseladb-tls = { workspace = true }
 teseladb-x509 = { workspace = true }
 # The engine (023): its package and library are `teseladb`; empty outside Linux.

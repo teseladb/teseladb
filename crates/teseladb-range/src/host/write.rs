@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::ack::AckWhen;
-use teseladb_multiraft::ReadMode;
 use teseladb_stages::Stage;
 
 /// Why the evaluation inside a proposal stopped.
@@ -58,6 +57,10 @@ impl RangeHost {
             // The entry may still be applied at its mark: a read above it must not go by first.
             Err(_) => self.uncertain.push((m.g, m.term, latch, index)),
         }
+        // It is applied, whether anyone waits for its answer or not.
+        if matches!(r, Ok(None)) {
+            self.wake_rows(&m);
+        }
         if was_replied || m.ack == AckWhen::Never {
             return;
         }
@@ -74,7 +77,6 @@ impl RangeHost {
             }
             Ok(None) => {}
         }
-        self.wake_rows(&m);
         // Applied: `w: "majority"` answers now; `w: 1` and `w: <n>` once their copies are on disk.
         let reached = m.ack == AckWhen::Applied
             || core.status(m.g).is_some_and(|st| acked(m.ack, index, &st, true));
@@ -129,6 +131,7 @@ impl RangeHost {
                 self.reqs.insert(id, Req::Mut(m));
                 return false;
             }
+            m.asleep_until = Nanos::ZERO;
             if !l.caught_up(core, m.g) {
                 self.reqs.insert(id, Req::Mut(m));
                 return false;
@@ -149,6 +152,7 @@ impl RangeHost {
             // A proposed `Freeze` holds the write latch of its span (025 FR-065): the write is
             // evaluated once the cut is applied.
             if fenced_work && crate::archive::in_use() && RangeHost::freeze_holds(l, &m.keys) {
+                self.waiting.wait_gate(m.g, id);
                 self.reqs.insert(id, Req::Mut(m));
                 return false;
             }
@@ -156,7 +160,8 @@ impl RangeHost {
             // for a merge's freeze (FR-009).
             let split_gate =
                 l.split.gate().is_some_and(|at| m.keys.iter().any(|k| k.as_slice() >= at));
-            if split_gate || l.merge.gates() {
+            // What the leader itself puts in the log is what they wait for.
+            if (split_gate || l.merge.gates()) && !self.flushes.contains_key(&id) {
                 self.reqs.insert(id, Req::Mut(m));
                 return false;
             }
@@ -188,7 +193,8 @@ impl RangeHost {
                     m.term = l.term;
                     moved = true;
                 }
-                Err(_) => {
+                Err(held) => {
+                    self.waiting.wait_latch(m.g, held, id);
                     if !m.waited {
                         m.waited = true;
                         self.count_wait(m.g);
@@ -207,6 +213,27 @@ impl RangeHost {
                 self.reqs.insert(id, Req::Mut(m));
                 return moved;
             }
+            // It reads its keys in several steps and starts again from the first one at a miss: the blocks just read
+            // for it are held until it has them all (004 FR-058).
+            self.lsm.borrow_mut().hold_blocks();
+            let moved = self.read_keys(core, id, m, (latch, moved), now);
+            let waits = matches!(self.reqs.get(&id), Some(Req::Mut(m)) if matches!(m.state, MutState::Read(_)));
+            self.lsm.borrow_mut().release_blocks(!waits);
+            return moved;
+        }
+        self.after_reading(core, id, m, moved, now)
+    }
+
+    /// Reads the keys of a request that holds its latch and goes on with it; `true` if something moved.
+    fn read_keys<S: StateMachine + RangeState>(
+        &mut self,
+        core: &mut MultiRaftCore<S>,
+        id: ReqId,
+        m: MutReq,
+        (latch, moved): (LatchId, bool),
+        now: Nanos,
+    ) -> bool {
+        {
             let mut m = match m.split() {
                 SplitReq::Txn(t) => return self.step_txn(core, id, t, (latch, moved), now),
                 SplitReq::Mutation(m) => m,
@@ -317,10 +344,21 @@ impl RangeHost {
                 self.reply(id, Err(RangeError::KeyLocked));
                 return true;
             }
-            return self.propose(core, id, m, latch, &current, now);
+            self.propose(core, id, m, latch, &current, now)
         }
-        // A refused write waits for the core to confirm the leadership.
-        if matches!(m.state, MutState::Confirm(_) | MutState::Answer(_)) {
+    }
+
+    /// The steps of a request that has read its keys; `true` if something moved.
+    fn after_reading<S: StateMachine + RangeState>(
+        &mut self,
+        core: &mut MultiRaftCore<S>,
+        id: ReqId,
+        mut m: MutReq,
+        mut moved: bool,
+        now: Nanos,
+    ) -> bool {
+        // Its answer waits for the core to confirm the leadership.
+        if matches!(m.state, MutState::Answer(_)) {
             self.reqs.insert(id, Req::Mut(m));
             return moved;
         }
@@ -383,6 +421,7 @@ impl RangeHost {
     pub(super) fn wait_for_blocks(&mut self, id: ReqId, m: impl Into<MutReq>) {
         let mut m = m.into();
         m.read_due = self.lsm.borrow().block_reads_asked();
+        m.read_waits = m.read_waits.saturating_add(1);
         self.reqs.insert(id, Req::Mut(m));
     }
 
@@ -439,6 +478,11 @@ impl RangeHost {
         let leader = self.ranges.get_mut(&g).and_then(|r| r.leader.as_mut());
         if let Some(l) = leader.filter(|l| l.term == term) {
             l.latches.release(latch);
+            l.rows.is_in_the_log(latch);
+            self.waiting.let_go(g, latch);
+            if l.split.gate().is_some() || l.merge.gates() {
+                self.waiting.drained(g);
+            }
         }
     }
 
@@ -642,6 +686,7 @@ impl RangeHost {
                     #[cfg(not(teseladb_bug = "pending_on_refusal"))]
                     {
                         l.latches.release(latch);
+                        self.waiting.let_go(m.g, latch);
                         break Err(Some(op_error(e)));
                     }
                 }
@@ -649,17 +694,8 @@ impl RangeHost {
         };
         let mut m = MutReq::from(m);
         if let Some((result, ts)) = no_change {
-            // What the replica holds goes out only while it leads (005 FR-009), as a read.
             let answer = Reply::Mutated { ts, change: Vec::new(), result, entry: None };
-            match core.read(m.g, ReadMode::Lease, now) {
-                Ok(op) => {
-                    m.state = MutState::Answer(Box::new(answer));
-                    self.ops.insert(op, id);
-                    self.reqs.insert(id, Req::Mut(m));
-                }
-                Err(oe) => self.reply(id, Err(op_error(oe))),
-            }
-            return true;
+            return self.answer_held(core, id, m, Ok(answer), now);
         }
         match outcome {
             Ok((op, ts, change, result)) => {
@@ -695,16 +731,9 @@ impl RangeHost {
                 m.state = MutState::Latch;
                 self.reqs.insert(id, Req::Mut(m));
             }
-            // What the replica holds goes out only while it leads: a deposed leader must not
-            // answer from its stale copy (005 FR-009).
-            Err(Some(e @ RangeError::Mutation(_))) => match core.read(m.g, ReadMode::Lease, now) {
-                Ok(op) => {
-                    m.state = MutState::Confirm(e);
-                    self.ops.insert(op, id);
-                    self.reqs.insert(id, Req::Mut(m));
-                }
-                Err(oe) => self.reply(id, Err(op_error(oe))),
-            },
+            Err(Some(e @ RangeError::Mutation(_))) => {
+                return self.answer_held(core, id, m, Err(e), now);
+            }
             Err(Some(e)) => self.reply(id, Err(e)),
         }
         true

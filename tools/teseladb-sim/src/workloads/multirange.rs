@@ -1382,10 +1382,15 @@ impl MultiRangeWorkload {
         if core != self.core() {
             return;
         }
+        let now = w.local(node);
         let Some(host) = self.hosts.get_mut(&node) else { return };
         // The core answered before it froze, if it is frozen now: the answer is not lost.
         let Some(c) = w.paused_core(node, core) else { return };
         host.on_done(c, op, r);
+        // As the server does: whoever waited for it goes on at once, unless the core is frozen.
+        if let Some(c) = w.cluster_core(node, core) {
+            host.go_on(c, now, crate::workloads::GO_ON_MOST);
+        }
     }
 }
 

@@ -55,11 +55,12 @@ mod recovery;
 mod release;
 mod salvage;
 mod sim_disk;
+mod sparse;
 pub mod wal;
 
 pub use config::StorageConfig;
 pub use core_store::{Completions, CoreStore, ReadToken, Ticket, WalHolder};
-pub use disk::{Disk, FileId, IoDone, IoErrno, IoOp};
+pub use disk::{Disk, FileId, IoDone, IoErrno, IoOp, Part};
 pub use error::StorageError;
 pub use flush::DISK_FULL_RETRY;
 pub use format::meta::NodeMeta;

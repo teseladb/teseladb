@@ -1,13 +1,10 @@
-//! Node liveness on Group 0's leader: every node's `NodeHeartbeat` (its wall clock
-//! and its load) every second, `Suspect` after 5 s without one, `Dead` after `dead_after`, and the
-//! clock samples the leader turns into `ClockReport`s. The table lives in memory
-//! only, while the core leads Group 0.
+//! Node liveness on Group 0's leader: every node's `NodeHeartbeat` (its load) every
+//! [`NODE_HEARTBEAT`], `Suspect` after 5 s without one and `Dead` after `dead_after`. The table
+//! lives in memory only, while the core leads Group 0.
 
 use std::collections::BTreeMap;
 
-use teseladb_types::{DecodeError, Decoder, Encoder, Nanos, NodeId};
-
-use crate::clock::{ClockSample, offsets};
+use teseladb_types::{Nanos, NodeId};
 
 /// How often each node sends its `NodeHeartbeat` (and the leader its `ClockReport`s, 005 FR-006).
 pub const NODE_HEARTBEAT: Nanos = Nanos::from_millis(500);
@@ -68,9 +65,6 @@ impl NodeLoad {
     }
 }
 
-/// How many heartbeats of a node say what its clock reads: those of two seconds.
-const CLOCK_SAMPLES: usize = 4;
-
 /// A node's entry in the leader's table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeLiveness {
@@ -80,89 +74,6 @@ pub struct NodeLiveness {
     pub state: LiveState,
     /// NodeLoad of its latest heartbeat.
     pub load: NodeLoad,
-    /// The clock samples of its latest heartbeats, by turns.
-    clocks: [Option<ClockSample>; CLOCK_SAMPLES],
-    /// The turn of the next one.
-    turn: usize,
-}
-
-impl NodeLiveness {
-    /// The sample nearest to its clock: a heartbeat that comes late makes the clock look behind, never ahead, so it is
-    /// the one that says it is furthest ahead.
-    #[must_use]
-    pub fn clock(&self) -> Option<ClockSample> {
-        self.clocks.iter().flatten().copied().max_by_key(ClockSample::skew_ms)
-    }
-
-    /// Takes the sample of a heartbeat in the place of the oldest one.
-    fn sampled(&mut self, clock: ClockSample) {
-        self.clocks[self.turn] = Some(clock);
-        self.turn = (self.turn + 1) % CLOCK_SAMPLES;
-    }
-}
-
-/// Messages between nodes about liveness (peer protocol `0x40`, `0x44`, `0x45`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NodeFrame {
-    /// `NodeHeartbeat`: the sender's wall clock and load, to Group 0's leader.
-    Heartbeat {
-        /// Wall clock (Unix ms).
-        now_ms: u64,
-        /// NodeLoad.
-        load: NodeLoad,
-    },
-    /// `ClockReport`: the receiver's offset from the median of Group 0's voters.
-    ClockReport {
-        /// Offset (ms).
-        offset_ms: i64,
-    },
-    /// `NodeSuspect`: `node` moved to `Suspect` (or `Dead`), or back to `Alive`.
-    Suspect {
-        /// Node.
-        node: NodeId,
-        /// It is suspect.
-        suspect: bool,
-    },
-}
-
-impl NodeFrame {
-    /// Encoding (the simulator's frames; the node uses the peer protocol's).
-    pub fn encode(&self, e: &mut Encoder) {
-        match *self {
-            NodeFrame::Heartbeat { now_ms, load } => {
-                e.u8(0).u64(now_ms).u64(load.groups).u64(load.leaders).u64(load.bytes);
-                e.u64(load.free_bytes).u64(load.total_bytes).u64(load.ops);
-            }
-            NodeFrame::ClockReport { offset_ms } => {
-                e.u8(1).u64(offset_ms as u64);
-            }
-            NodeFrame::Suspect { node, suspect } => {
-                e.u8(2).u64(node.0).bool(suspect);
-            }
-        }
-    }
-
-    /// Decoding.
-    pub fn decode(d: &mut Decoder<'_>) -> Result<NodeFrame, DecodeError> {
-        let at = d.position();
-        Ok(match d.u8()? {
-            0 => {
-                let now_ms = d.u64()?;
-                let load = NodeLoad {
-                    groups: d.u64()?,
-                    leaders: d.u64()?,
-                    bytes: d.u64()?,
-                    free_bytes: d.u64()?,
-                    total_bytes: d.u64()?,
-                    ops: d.u64()?,
-                };
-                NodeFrame::Heartbeat { now_ms, load }
-            }
-            1 => NodeFrame::ClockReport { offset_ms: d.u64()? as i64 },
-            2 => NodeFrame::Suspect { node: NodeId(d.u64()?), suspect: d.bool()? },
-            _ => return Err(DecodeError::InvalidValue { offset: at }),
-        })
-    }
 }
 
 /// The leader's table.
@@ -183,21 +94,10 @@ impl Liveness {
     }
 
     /// A heartbeat of `node`: it is alive. Returns `true` if it was suspect or dead.
-    pub fn heartbeat(
-        &mut self,
-        node: NodeId,
-        now: Nanos,
-        load: NodeLoad,
-        clock: ClockSample,
-    ) -> bool {
+    pub fn heartbeat(&mut self, node: NodeId, now: Nanos, load: NodeLoad) -> bool {
         let e = self.nodes.entry(node).or_insert_with(|| fresh(now));
         let back = e.state != LiveState::Alive;
-        if now.saturating_since(e.last_heartbeat) >= SUSPECT_AFTER {
-            // What it said before its silence is of another time.
-            e.clocks = [None; CLOCK_SAMPLES];
-        }
-        (e.last_heartbeat, e.state, e.load) = (now, LiveState::Alive, load);
-        e.sampled(clock);
+        *e = NodeLiveness { last_heartbeat: now, state: LiveState::Alive, load };
         back
     }
 
@@ -239,24 +139,10 @@ impl Liveness {
     pub fn states(&self) -> Vec<(NodeId, LiveState)> {
         self.nodes.iter().map(|(n, e)| (*n, e.state)).collect()
     }
-
-    /// Each sampled node's offset from the median of `voters`' clocks, with the
-    /// leader's own clock as one more voter.
-    pub fn clock_reports(&self, leader: NodeId, voters: &[NodeId]) -> Vec<(NodeId, i64)> {
-        let samples: Vec<ClockSample> =
-            self.nodes.values().filter_map(NodeLiveness::clock).collect();
-        offsets(leader, voters, &samples)
-    }
 }
 
 fn fresh(now: Nanos) -> NodeLiveness {
-    NodeLiveness {
-        last_heartbeat: now,
-        state: LiveState::Alive,
-        load: NodeLoad::default(),
-        clocks: [None; CLOCK_SAMPLES],
-        turn: 0,
-    }
+    NodeLiveness { last_heartbeat: now, state: LiveState::Alive, load: NodeLoad::default() }
 }
 
 /// `dead_after` from the cluster setting, or `default` when it is unset or not a number.

@@ -10,10 +10,14 @@
 (*   is not known yet what it read. It commits above those prepared that already committed.               *)
 (* One of the two finds the other: either the writer looks after the name is there, or its intents were   *)
 (* there before the validation.                                                                          *)
+(* The record of who is being prepared may be in the log of its leader alone, and go with it. Whoever     *)
+(* meets an intent of it may create the record again: until then a name without a record is of one of     *)
+(* which it is not known what it read, as any other that is being prepared.                              *)
 (* Mutant: "none"; "no_guard" (who writes does not look); "guard_first" (it looks before its last write); *)
 (* "validates_first" (the name goes after the validation); "ignores_writers" (the validation of who       *)
 (* prepares pushes the intents it meets, as that of a commit); "not_raised" (who writes may commit at     *)
-(* the mark of one prepared that already committed): with each of them SerialOrder fails.                *)
+(* the mark of one prepared that already committed); "missing_is_gone" (a name without a record stops     *)
+(* nobody): with each of them SerialOrder fails.                                                          *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Txns, Keys, MaxTs, Mutant
@@ -28,9 +32,10 @@ Aborted == "aborted"
 
 VARIABLES now, phase, mark, readSet, intent, ver, minC, maxRead, cand, left, cts, seen,
           prep,   \* whether its name is there: it is prepared or being prepared
-          looked  \* whether who commits looked at those prepared
+          looked, \* whether who commits looked at those prepared
+          lost    \* whether its record went with a leader
 
-vars == <<now, phase, mark, readSet, intent, ver, minC, maxRead, cand, left, cts, seen, prep, looked>>
+vars == <<now, phase, mark, readSet, intent, ver, minC, maxRead, cand, left, cts, seen, prep, looked, lost>>
 
 Max(a, b) == IF a > b THEN a ELSE b
 NoIntent == [t |-> NoTxn, ts |-> 0]
@@ -53,6 +58,7 @@ Init ==
     /\ seen = {}
     /\ prep = [t \in Txns |-> FALSE]
     /\ looked = [t \in Txns |-> FALSE]
+    /\ lost = [t \in Txns |-> FALSE]
 
 Tick ==
     /\ now < MaxTs /\ now' = now + 1
@@ -113,7 +119,8 @@ Guard(t) ==
     /\ phase[t] = Run /\ ~looked[t] /\ (Written(t) # {} \/ Mutant = "guard_first")
     /\ looked' = [looked EXCEPT ![t] = TRUE]
     /\ IF \E p \in Txns \ {t} :
-             \/ prep[p] /\ phase[p] \in {Run, "validate_prepare"}
+             \/ /\ prep[p] /\ phase[p] \in {Run, "validate_prepare"}
+                /\ ~(lost[p] /\ Mutant = "missing_is_gone")
              \/ phase[p] = Prepared /\ Written(t) \cap readSet[p] # {}
           THEN End(t, Aborted)
           ELSE UNCHANGED <<phase, intent>>
@@ -150,11 +157,25 @@ RefreshPrepare(t, k) ==
                /\ UNCHANGED <<phase, intent>>
     /\ UNCHANGED <<now, mark, readSet, ver, cand, cts, seen, prep, looked>>
 
+\* Without its record it is not prepared.
 Prepare(t) ==
     /\ phase[t] = "validate_prepare" /\ left[t] = {}
-    /\ phase' = [phase EXCEPT ![t] = Prepared]
-    /\ prep' = [prep EXCEPT ![t] = TRUE]
-    /\ UNCHANGED <<now, mark, readSet, intent, ver, minC, maxRead, cand, left, cts, seen, looked>>
+    /\ IF lost[t] THEN End(t, Aborted) /\ UNCHANGED prep ELSE
+       /\ phase' = [phase EXCEPT ![t] = Prepared]
+       /\ prep' = [prep EXCEPT ![t] = TRUE]
+       /\ UNCHANGED intent
+    /\ UNCHANGED <<now, mark, readSet, ver, minC, maxRead, cand, left, cts, seen, looked>>
+
+LoseRecord(t) ==
+    /\ prep[t] /\ phase[t] \in {Run, "validate_prepare"} /\ ~lost[t]
+    /\ lost' = [lost EXCEPT ![t] = TRUE]
+    /\ UNCHANGED <<now, phase, mark, readSet, intent, ver, minC, maxRead, cand, left, cts, seen, prep, looked>>
+
+\* A push of whoever meets one of its intents.
+CreateRecord(t) ==
+    /\ lost[t] /\ Written(t) # {}
+    /\ lost' = [lost EXCEPT ![t] = FALSE]
+    /\ UNCHANGED <<now, phase, mark, readSet, intent, ver, minC, maxRead, cand, left, cts, seen, prep, looked>>
 
 \* COMMIT PREPARED never fails, wherever its mark is by then. The log keeps it in `ver` before its answer.
 CommitPrepared(t) ==
@@ -198,11 +219,15 @@ Abort(t) ==
     /\ End(t, Aborted)
     /\ UNCHANGED <<now, mark, readSet, ver, minC, maxRead, cand, left, cts, seen, prep, looked>>
 
-Next ==
+Goes ==
     \/ Tick
     \/ \E t \in Txns : Begin(t) \/ StartCommit(t) \/ EndTxn(t) \/ Abort(t)
     \/ \E t \in Txns : Guard(t) \/ Name(t) \/ StartPrepare(t) \/ Prepare(t) \/ CommitPrepared(t)
     \/ \E t \in Txns, k \in Keys : Read(t, k) \/ Write(t, k) \/ Refresh(t, k) \/ RefreshPrepare(t, k)
+
+Next ==
+    \/ Goes /\ UNCHANGED lost
+    \/ \E t \in Txns : LoseRecord(t) \/ CreateRecord(t)
 
 Spec == Init /\ [][Next]_vars
 

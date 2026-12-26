@@ -34,7 +34,9 @@ use std::path::Path;
 use teseladb_raftlog::{Disk, FileId, IoDone, IoErrno, IoOp, StorageError};
 use teseladb_types::Bytes;
 
+use crate::barrier::Barrier;
 use crate::format::{self, BLOCK, FrameKind, HEAD};
+use crate::port::LogReq;
 
 /// Files of the log kept before the oldest one is copied forward.
 pub const KEPT_FILES: usize = 4;
@@ -222,6 +224,8 @@ pub struct LogState {
     spare_failed: bool,
     /// The file whose copy forward is being read ([`LogState::copy_job`]).
     copying: Option<u64>,
+    /// What the cores asked and waits for parts of joint commits (012 FR-047).
+    barrier: Barrier,
 }
 
 /// The reads that copy forward what the oldest file still holds ([`LogState::copy_job`]).
@@ -302,6 +306,7 @@ impl LogState {
             passed: Vec::new(),
             spare_failed: false,
             copying: None,
+            barrier: Barrier::default(),
         };
         let listed = match disk.list(Path::new(format::DIR)) {
             Ok(v) => v,
@@ -489,6 +494,33 @@ impl LogState {
         self.pending.push(Pending { kind, core, wal, arg, len, data_at, fill: Some(byte) });
     }
 
+    /// Takes `req` of `core`. A write with a part of a joint commit whose other parts did not come waits for them, and what
+    /// the core asks after it waits behind it; with the last one, all of them go in the same record (012 FR-047).
+    pub fn take(&mut self, core: u16, req: LogReq) {
+        if self.failed.is_some() || self.barrier.passes(core, &req) {
+            return self.put(core, req);
+        }
+        for (core, req) in self.barrier.take(core, req) {
+            self.put(core, req);
+        }
+    }
+
+    /// Puts `req` of `core` in the flush being built.
+    fn put(&mut self, core: u16, req: LogReq) {
+        match req {
+            LogReq::Create { wal, len } => self.create(core, wal, len),
+            LogReq::Write { wal, offset, data, .. } => self.write(core, wal, offset, &data),
+            LogReq::Truncate { wal, len } => self.truncate(core, wal, len),
+            LogReq::Remove { wal } => self.remove(core, wal),
+            LogReq::Sync(op) => self.sync(core, op),
+        }
+    }
+
+    /// The cores with something that waits for parts of joint commits.
+    pub fn held_cores(&self) -> impl Iterator<Item = u16> + '_ {
+        self.barrier.cores()
+    }
+
     /// WAL segment `wal` of `core` exists, with at least `len` bytes.
     pub fn create(&mut self, core: u16, wal: u64, len: u64) {
         self.frame(FrameKind::Create, core, wal, len, &[]);
@@ -647,6 +679,12 @@ impl LogState {
     /// `NotFound` if the log has no such segment, or the error of a read or of writing what was
     /// waiting (which it writes first, unsynced, so that it reads the newest bytes).
     pub fn read(&mut self, disk: &mut dyn Disk, core: u16, wal: u64) -> Result<Vec<u8>, IoErrno> {
+        let stored = self.stored(disk, core, wal);
+        self.barrier.over(core, wal, stored)
+    }
+
+    /// What the files of the log hold of WAL segment `wal` of `core`.
+    fn stored(&mut self, disk: &mut dyn Disk, core: u16, wal: u64) -> Result<Vec<u8>, IoErrno> {
         if !self.body.is_empty() {
             self.write_out(disk)?;
         }
@@ -1182,6 +1220,7 @@ impl LogState {
     /// Stops the log with `errno`: the group in flight and every operation waiting fail.
     fn fail(&mut self, errno: IoErrno) -> Answers {
         self.failed = Some(errno);
+        self.waiting.extend(self.barrier.give_up());
         let mut out: Answers = std::mem::take(&mut self.syncing)
             .into_iter()
             .map(|(core, op)| (core, IoDone::Err { op, errno }))

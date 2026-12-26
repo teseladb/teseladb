@@ -115,7 +115,8 @@ impl BlockingDisk {
                 let f = rw().open(self.root.join(path)).map_err(e)?;
                 self.files.insert(*file, f);
             }
-            IoOp::WriteAt { file, offset, data, .. } => {
+            IoOp::WriteAt { file, offset, data, .. }
+            | IoOp::WriteJoint { file, offset, data, .. } => {
                 self.file(*file)?.write_all_at(data, *offset).map_err(e)?;
             }
             IoOp::ReadAt { file, offset, len, .. } => {

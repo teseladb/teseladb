@@ -97,7 +97,7 @@ pub fn of_statement(s: &mut Session, query: &Query) -> SqlResult<Network> {
             left.extend(more.into_iter().filter(|child| tables.0.insert(*child)));
         }
         if matches!(rel.kind, pg_class::RELKIND_RELATION | pg_class::RELKIND_MATVIEW) {
-            nodes.extend(s.store().about(s, &rel)?.leaders);
+            nodes.extend(s.store().leaders(s, &rel)?);
         }
     }
     let nodes = nodes.len().max(1) as f64;

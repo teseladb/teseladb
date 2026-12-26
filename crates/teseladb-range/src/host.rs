@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use teseladb_stages::Stage;
 
 use teseladb_hlc::Hlc;
@@ -44,22 +44,28 @@ mod by_columns;
 mod closed;
 mod feed;
 mod fence;
+mod joint;
 mod merge;
 mod points;
 mod purge;
 mod recount;
 mod rows;
+pub use rows::{LEAVING, LostRows};
 mod split;
 mod txn;
+mod waiting;
 mod write;
 
 pub use barrier::BarrierReq;
 pub use by_columns::{RowsScan, next_key, values_of};
 pub use feed::{ChangesReq, STREAM_HOLD};
 pub use fence::FenceOutcome;
+pub use joint::{JOINT_WAIT, JoinRefusal, JoinReq};
 pub use merge::MergeSource;
 pub use split::SplitDone;
-pub use txn::{CONTINUES, FIND_BATCH, TxnOp, TxnReq, continues, intent_checks, last_activity};
+pub use txn::{
+    CONTINUES, FIND_BATCH, FIND_STRETCH, TxnOp, TxnReq, continues, intent_checks, last_activity,
+};
 
 use points::Points;
 
@@ -169,11 +175,13 @@ pub enum RangeError {
     WriteConflict,
     /// A write found another transaction's intent (008 FR-002): its owner, to push or wait for.
     IntentConflict(crate::intents::IntentOwner),
-    /// A read at mark `at` found the intent of a transaction it knows nothing about (008 FR-003):
-    /// the reader pushes the owner above `at`, learns its state and reads again at `at` with it.
+    /// A read at mark `at` found intents of transactions it knows nothing about (008 FR-003): the
+    /// reader pushes their owners above `at`, learns their states and reads again at `at` with
+    /// them.
     ReadIntent {
-        /// The intent's transaction, its record and the key that holds the intent.
-        owner: crate::intents::IntentOwner,
+        /// Each transaction, its record and the first key that holds an intent of it: one at least
+        /// and [`OWNERS`](crate::push::OWNERS) at most.
+        owners: Vec<crate::intents::IntentOwner>,
         /// The read's mark.
         at: Hlc,
     },
@@ -444,14 +452,10 @@ enum MutState {
     Read(LatchId),
     /// Proposed (its operation is in `RangeHost::ops`).
     Proposed(Proposal),
-    /// Refused by its mutation (a compare that does not match, say): the answer says what the
-    /// replica holds, so it goes only once the replica confirms it still leads, as a read does
-    /// (its operation is in `RangeHost::ops`).
-    Confirm(RangeError),
-    /// A read of a transaction's record that pushed it (008 T043), or a mutation that changed
-    /// nothing (005 FR-026): its answer goes once the replica confirms it still leads (its
-    /// operation is in `RangeHost::ops`).
-    Answer(Box<Reply>),
+    /// Answered with what the replica holds, as a compare that does not match or the record of a
+    /// transaction: it goes only once the replica confirms it still leads, as a read does (005
+    /// FR-009; its operation is in `RangeHost::ops`).
+    Answer(Box<Result<Reply, RangeError>>),
 }
 
 /// A proposed write: at `ts`, entry `index`; once applied it may still wait for the copies its
@@ -492,7 +496,7 @@ impl MutState {
     fn proposal(&mut self) -> &mut Proposal {
         match self {
             MutState::Proposed(p) => p,
-            MutState::Latch | MutState::Read(_) | MutState::Confirm(_) | MutState::Answer(_) => {
+            MutState::Latch | MutState::Read(_) | MutState::Answer(_) => {
                 unreachable!("only a proposed write waits")
             }
         }
@@ -523,8 +527,12 @@ pub(crate) struct MutReq<W = Work> {
     /// The block reads it waits for since it last missed one (`Lsm::block_reads_asked` then, 0
     /// if none): until they are back it reads nothing again (FR-037).
     read_due: u64,
+    /// How many times it missed a block and waited for it.
+    read_waits: u32,
     /// When it reached the core (012 FR-015).
     arrived: Nanos,
+    /// Until when it sleeps for a row, unless the row wakes it before (033 FR-004).
+    asleep_until: Nanos,
     /// The write rate let it in (FR-038).
     admitted: bool,
 }
@@ -563,7 +571,9 @@ impl<W> MutReq<W> {
             deadline,
             read,
             read_due,
+            read_waits,
             arrived,
+            asleep_until,
             admitted,
         } = self;
         let req = MutReq {
@@ -579,7 +589,9 @@ impl<W> MutReq<W> {
             deadline,
             read,
             read_due,
+            read_waits,
             arrived,
+            asleep_until,
             admitted,
         };
         (work, req)
@@ -602,7 +614,9 @@ impl MutReq<()> {
             deadline,
             read,
             read_due,
+            read_waits,
             arrived,
+            asleep_until,
             admitted,
         } = self;
         MutReq {
@@ -618,7 +632,9 @@ impl MutReq<()> {
             deadline,
             read,
             read_due,
+            read_waits,
             arrived,
+            asleep_until,
             admitted,
         }
     }
@@ -793,7 +809,6 @@ impl Req {
                     MutState::Latch => "waiting for latches",
                     MutState::Read(_) => "reading its keys",
                     MutState::Proposed(_) => "proposed",
-                    MutState::Confirm(_) => "confirming a refusal",
                     MutState::Answer(_) => "confirming an answer",
                 };
                 let work = match &m.work {
@@ -860,6 +875,8 @@ pub struct RangeHost {
     /// entry may still be applied at its mark, so the reads above it wait until it is or the term
     /// ends.
     uncertain: Vec<(GroupId, u64, LatchId, u64)>,
+    /// The requests that wait for a latch, and those that may go on since it was let go.
+    waiting: waiting::Waiting,
     /// Ranges that Group 0 moves to another core of the node (007 FR-011): their writes are
     /// refused before the proposal, so that none goes into the log past `Relocate` (H-025).
     moving: BTreeSet<GroupId>,
@@ -895,6 +912,14 @@ pub struct RangeHost {
     pub(crate) gc_ttl_ms: u64,
     /// The rate at which new writes are admitted while the LSM asks to slow down (FR-038).
     throttle: crate::throttle::WriteThrottle,
+    /// What the leaders of the core keep in memory of the transactions of SQL that have not ended (033 FR-004).
+    kept_bytes: Arc<AtomicUsize>,
+    /// The requests by which a leader puts some of that in the log, with their range and transaction.
+    flushes: BTreeMap<ReqId, (GroupId, crate::intents::TxnId)>,
+    /// What some leader went with before it was in the log.
+    lost_rows: Vec<rows::LostRows>,
+    /// The parts of commits of several ranges that its leaders were asked for (033 FR-022).
+    joints: joint::Parts,
 }
 
 fn op_error(e: OpError) -> RangeError {
@@ -914,7 +939,9 @@ fn op_error(e: OpError) -> RangeError {
 /// The error a write gives for a fault of the read of its documents.
 fn read_error(e: ReadFault) -> RangeError {
     match e {
-        ReadFault::Intent(owner) => RangeError::IntentConflict(owner),
+        ReadFault::Intents(owners) => {
+            owners.into_iter().next().map_or(RangeError::Unavailable, RangeError::IntentConflict)
+        }
         ReadFault::Unavailable => RangeError::Unavailable,
         ReadFault::Uncertain(ts) => RangeError::ReadUncertain { ts },
     }
@@ -962,7 +989,7 @@ fn reading(lsm: &RefCell<Lsm>, q: &GetReq, ts: Hlc) -> GetState {
 /// The error a read at mark `at` gives for a fault.
 fn read_fault(e: ReadFault, at: Hlc) -> RangeError {
     match e {
-        ReadFault::Intent(owner) => RangeError::ReadIntent { owner, at },
+        ReadFault::Intents(owners) => RangeError::ReadIntent { owners, at },
         ReadFault::Unavailable => RangeError::Unavailable,
         ReadFault::Uncertain(ts) => RangeError::ReadUncertain { ts },
     }
@@ -975,6 +1002,10 @@ impl RangeHost {
             lsm,
             clock,
             throttle: crate::throttle::WriteThrottle::default(),
+            kept_bytes: Arc::default(),
+            flushes: BTreeMap::new(),
+            lost_rows: Vec::new(),
+            joints: joint::Parts::default(),
             views: crate::view::RangeViews::default(),
             views_until: BTreeMap::new(),
             closed_demand: crate::closed_ts::ClosedDemand::default(),
@@ -989,6 +1020,7 @@ impl RangeHost {
             lost_entries: Vec::new(),
             next: 1,
             uncertain: Vec::new(),
+            waiting: waiting::Waiting::default(),
             moving: BTreeSet::new(),
             counted_writes: false,
             reaching_records: false,
@@ -1007,10 +1039,14 @@ impl RangeHost {
         }
     }
 
-    /// Operations per second above which a range splits by load (007 FR-006); leaderships taken
-    /// from now on count with it.
+    /// Operations per second above which a range splits by load (007 FR-006), for the ranges this
+    /// host leads and those it will. The ones it led kept the value of when they took the term: a
+    /// threshold raised to stop the cuts went on cutting them (26-12-2026).
     pub fn set_load_split_ops(&mut self, ops: u64) {
         self.load_split_ops = ops;
+        for l in self.ranges.values_mut().filter_map(|r| r.leader.as_mut()) {
+            l.load.set_threshold(ops);
+        }
     }
 
     /// History each range this host leads keeps (`teselaHistoryRetention`, 007 FR-019): its next
@@ -1072,9 +1108,11 @@ impl RangeHost {
     /// proposed write ends in doubt (`EntryLost`; a transaction's request, `Unavailable`), since it
     /// may still be applied; what it had with the core is forgotten. `false` if the host did not have it.
     pub fn remove_range(&mut self, g: GroupId) -> bool {
+        self.note_lost_rows(g);
         if self.ranges.remove(&g).is_none() {
             return false;
         }
+        self.waiting.forget(g);
         // The clients' requests are answered; the leader's own rounds and purges just end.
         // A proposed write may still be applied: its client learns that its outcome is unknown.
         let gone: Vec<(ReqId, Option<RangeError>)> = self
@@ -1167,7 +1205,9 @@ impl RangeHost {
 
     /// Whether range `g` is on its way to another core.
     pub(crate) fn is_moving(&self, g: GroupId) -> bool {
-        self.moving.contains(&g)
+        // What its leader keeps in memory goes to the log first, before the entry that moves the range (033 FR-004).
+        let leader = self.ranges.get(&g).and_then(|r| r.leader.as_ref());
+        self.moving.contains(&g) && leader.is_none_or(|l| l.rows.drain())
     }
 
     /// The core's LSM.
@@ -1220,6 +1260,15 @@ impl RangeHost {
     }
 
     fn reply(&mut self, id: ReqId, r: Result<Reply, RangeError>) {
+        // A part of a commit of several ranges that ends before it is ready leaves its commit to refuse (033 FR-022).
+        self.joints.answered(id);
+        // Nobody waits for what the leader puts in the log on its own: what could not be goes again.
+        if let Some((g, txn)) = self.flushes.remove(&id) {
+            if let Some(l) = self.ranges.get_mut(&g).and_then(|r| r.leader.as_mut()) {
+                l.rows.flushed(txn);
+            }
+            return;
+        }
         self.replies.push((id, r));
     }
 
@@ -1318,7 +1367,9 @@ impl RangeHost {
             deadline,
             read: Partial::Nothing,
             read_due: 0,
+            read_waits: 0,
             arrived: now,
+            asleep_until: Nanos::ZERO,
             admitted: false,
         };
         self.reqs.insert(id, Req::Mut(req));
@@ -1726,15 +1777,17 @@ impl RangeHost {
     where
         S::Output: FenceOutcome,
     {
+        // A part of a commit of several ranges is told first that it is in the log, or that it will not be (033 FR-022).
+        if self.part_done(core, op, &r) {
+            self.settle_joints(core);
+            return true;
+        }
         let Some(id) = self.ops.remove(&op) else { return false };
         // Requests with an operation in the core stay until it ends.
         let req = self.reqs.remove(&id).expect("an operation's request waits for it");
         match req {
-            Req::Mut(MutReq { state: MutState::Confirm(e), .. }) => {
-                self.reply(id, Err(r.map_or_else(op_error, |_| e)));
-            }
             Req::Mut(MutReq { state: MutState::Answer(answer), .. }) => {
-                self.reply(id, r.map(|_| *answer).map_err(op_error));
+                self.reply(id, r.map_err(op_error).and(*answer));
             }
             Req::Mut(m) => {
                 let r = r.map(|d| match &d {
@@ -1753,6 +1806,9 @@ impl RangeHost {
             }
             // Only a stream's read at a mark has an operation in the core.
             Req::Changes(f) => self.changes_confirmed(core, id, f, r.is_ok()),
+            // It told another voter to take its place since: whoever takes it knows only of the reads whose mark was
+            // taken by then (005 FR-005). This one goes to that leader.
+            Req::Get(q) if r.is_ok() && core.gave_way(q.g) => self.confirm(core, id, q, self.now),
             Req::Get(mut q) => match r {
                 // The mark comes from the clock the core's clock rule checked (FR-006).
                 Ok(_) => match q.at.or_else(|| core.read_mark(self.now)) {
@@ -1788,6 +1844,7 @@ impl RangeHost {
         let groups: Vec<GroupId> = self.ranges.keys().copied().collect();
         for g in groups {
             moved |= self.refresh(core, g);
+            moved |= self.kept_step(core, g, now);
             moved |= self.split_step(core, g, now);
             moved |= self.genesis_step(core, g, now);
             moved |= self.merge_step(core, g, now);
@@ -1812,10 +1869,10 @@ impl RangeHost {
             moved |= self.recount_step(core, g, now);
             moved |= self.keep_awake(core, g, now);
         }
-        let ids: Vec<ReqId> = self.reqs.keys().copied().collect();
-        for id in ids {
+        for id in self.take_due(now) {
             moved |= self.step(core, id, now);
         }
+        self.settle_joints(core);
         self.publish_views(core, now);
         self.publish_txn_marks(core);
         moved
@@ -1907,10 +1964,28 @@ impl RangeHost {
             let (since, told) = self.seen.entry(*id).or_insert((now, false));
             if !*told && now.0.saturating_sub(since.0) >= limit.0 {
                 *told = true;
-                out.push(format!("{}{}", req.describe(), self.blocker(req)));
+                out.push(format!("{}{}{}", req.describe(), self.reading(req), self.blocker(req)));
             }
         }
         out
+    }
+
+    /// For a write that reads its keys: how many times it waited for blocks, and whether the reads it waits for now
+    /// came back. One that never ends either asks for blocks without end or waits for one that the disk never gave.
+    fn reading(&self, req: &Req) -> String {
+        let Req::Mut(m) = req else { return String::new() };
+        if !matches!(m.state, MutState::Read(_)) {
+            return String::new();
+        }
+        let lsm = self.lsm.borrow();
+        let back = if lsm.block_reads_back(m.read_due) { "back" } else { "not back" };
+        format!(
+            " ({} waits for blocks; the reads asked before number {} are {back}, of {} asked; {})",
+            m.read_waits,
+            m.read_due,
+            lsm.block_reads_asked(),
+            lsm.block_reads_probe()
+        )
     }
 
     /// For a write waiting for latches: the write that holds them, and whether a request of
@@ -1926,7 +2001,9 @@ impl RangeHost {
         };
         let owner = self.reqs.values().find_map(|r| match r {
             Req::Mut(o) => match &o.state {
-                MutState::Read(id) if *id == latch => Some(r.describe()),
+                MutState::Read(id) if *id == latch => {
+                    Some(format!("{}{}", r.describe(), self.reading(r)))
+                }
                 MutState::Proposed(p) if p.latch == latch => Some(r.describe()),
                 _ => None,
             },
@@ -1985,6 +2062,9 @@ impl RangeHost {
         // the core reads neither the last index of each range nor the clock (FR-084). A mark
         // closed lower only sends more reads at a fixed mark to the core.
         let closing = self.closed_demand.closing(self.views.take_closed_ask(), now);
+        // Once for all the ranges: it looks at every group of the core, and asked for each range a node with five
+        // hundred of them spent its steps on it.
+        let clock_serves = core.clock_serves(now) && core.clock_serves(until);
         for (g, r) in &mut self.ranges {
             let Some(l) = r.leader.as_mut() else { continue };
             // A range that splits keeps its view (FR-028, `spec/tla/SplitView.tla`): until its
@@ -1995,8 +2075,9 @@ impl RangeHost {
                 matches!(l.merge, merge::MergeJob::Idle) && !r.frozen && !self.moving.contains(g);
             if !still
                 || !l.caught_up(core, *g)
-                || !core.lease_readable(*g, now)
-                || !core.lease_readable(*g, until)
+                || !clock_serves
+                || !core.lease_covers(*g, now)
+                || !core.lease_covers(*g, until)
             {
                 continue;
             }
@@ -2027,7 +2108,10 @@ impl RangeHost {
             // The transactional entries the view lacks: those this leader proposed and the range has not applied
             // (005 FR-044). The count is read after them: this core proposes, so none goes in between.
             txn::forget_applied(&mut l.txn_pending, applied_index);
-            let txn_floor = l.txn_pending.front().map(|(_, mark)| *mark);
+            // A part of a commit of several ranges counts as one of them from when it is ready, at the mark of its latches
+            // (033 FR-022): the commit takes a later one.
+            let pending = l.txn_pending.front().map(|(_, mark)| *mark);
+            let txn_floor = pending.into_iter().chain(l.rows.joined_floor()).min();
             let txn_seen = l.txn_proposed.load(Ordering::SeqCst);
             let parts = crate::view::ViewParts {
                 g: *g,
@@ -2053,6 +2137,7 @@ impl RangeHost {
                 resolved: sm.map(RangeState::resolved).unwrap_or_default(),
                 multikey: sm.map(RangeState::multikey).unwrap_or_default(),
                 withdrawn: l.standing.flag(),
+                kept: l.rows.shared(),
             };
             let view = crate::view::RangeView::new(parts, shared.clone(), self.clock.clone());
             views.insert(*g, Arc::new(view));
@@ -2071,8 +2156,8 @@ impl RangeHost {
         self.view_clock_marks
     }
 
-    /// Whether no read outside the core can still take a mark through a view of range `g`: the
-    /// last one published is past its `valid_until` at `now` (005 FR-028). A merge waits for it
+    /// Whether no read outside the core can still take a mark through a view of range `g`: it was withdrawn as the range
+    /// froze, or it is past its `valid_until` at `now` (005 FR-028). A merge waits for it
     /// on the right range's replicas, so the frames they send after carry a clock above every mark
     /// those reads took, and the merged range writes above them.
     pub fn views_settled(&self, g: GroupId, now: Nanos) -> bool {
@@ -2084,7 +2169,7 @@ impl RangeHost {
     /// the clock to it then, `MultiRaftCore::lease_mark`).
     /// Any change fails the requests of `g` that have nothing in the core yet (their latches and
     /// marks belong to the old state); the client retries. `true` if it changed.
-    fn refresh<S: StateMachine>(&mut self, core: &MultiRaftCore<S>, g: GroupId) -> bool {
+    fn refresh<S: StateMachine>(&mut self, core: &mut MultiRaftCore<S>, g: GroupId) -> bool {
         let Some(st) = core.status(g) else { return false };
         // The core raised the clock to the cache's minimum as the replica won the term. A
         // replica whose election the core has not seen yet (the only voter of a group that is
@@ -2096,7 +2181,7 @@ impl RangeHost {
         let cached = core.state_machine(g).is_some_and(|sm| sm.read_cache_margin_ms().is_some());
         let leads = st.role == Role::Leader && (mark.is_some() || !cached);
         let lease = mark.unwrap_or(now);
-        let range = self.ranges.get_mut(&g).expect("a range of this host");
+        let range = self.ranges.get(&g).expect("a range of this host");
         let term = leads.then_some(st.hard_state.term);
         if range.leader.as_ref().map(|l| l.term) == term {
             return false;
@@ -2107,14 +2192,16 @@ impl RangeHost {
         if term.is_none() && range.leader.is_some() {
             return false;
         }
+        self.note_lost_rows(g);
+        self.waiting.forget(g);
         let ready = st.last_index;
         let load = crate::load::Load::new(self.load_split_ops, g.0);
-        range.leader = term.map(|term| Leader {
+        let leader = term.map(|term| Leader {
             term,
             ready,
             latches: Latches::default(),
             locks: crate::locks::LockTable::default(),
-            rows: rows::LeaderRows::default(),
+            rows: rows::LeaderRows::new(self.kept_bytes.clone()),
             cache: TsCache::for_lease(lease, CACHE_INTERVALS),
             purge: Purge::Idle(0, None),
             newest_txns: crate::dedup::NewestTxns::default(),
@@ -2138,6 +2225,10 @@ impl RangeHost {
             txn_proposed: Arc::default(),
             standing: crate::view::Standing::default(),
         });
+        if let Some(l) = &leader {
+            core.on_giving_way(g, l.standing.stops(l.cache.outside()));
+        }
+        self.ranges.get_mut(&g).expect("a range of this host").leader = leader;
         let lost: Vec<ReqId> = self
             .reqs
             .iter()
@@ -2284,7 +2375,8 @@ impl RangeHost {
                 },
                 Some(_) => (admit_read(&l.latches, &mut l.cache, &q.key, &end, ts, q.concern), ts),
             };
-            if wait != ReadWait::Free {
+            if let ReadWait::On(held) = wait {
+                self.waiting.wait_latch(q.g, held, id);
                 if !q.waited {
                     q.waited = true;
                     self.count_wait(q.g);

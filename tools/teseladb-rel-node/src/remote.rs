@@ -16,6 +16,7 @@ use teseladb_range::host::{RangeError, Reply, ReqId};
 use teseladb_range::push::TxnView;
 use teseladb_range::pushdown::{self, Program, Room};
 use teseladb_rel_core::SqlResult;
+use teseladb_rel_txn::client::Pulse;
 use teseladb_rel_txn::deadlock::{SessionView, Wait};
 use teseladb_rel_txn::locks::Object;
 use teseladb_rel_txn::locks::node::{Blocked, NodeAsk, Owner};
@@ -146,6 +147,9 @@ impl Cluster for Remote {
     fn now(&self) -> Hlc {
         self.job(Cluster::now)
     }
+    fn keep_alive(&self, _: &Rc<Pulse>) {
+        // Its ranges are in memory: no wait for one is long enough for others to undo a transaction.
+    }
     fn uncertain_ms(&self) -> u64 {
         self.job(Cluster::uncertain_ms)
     }
@@ -167,8 +171,8 @@ impl Cluster for Remote {
     fn send(&self, asks: Vec<Ask>) -> SqlResult<Answers> {
         self.ask(asks, WriteConcern { w: W::Majority, j: true })
     }
-    fn send_soon(&self, ask: Ask) -> SqlResult<Result<Reply, RangeError>> {
-        Ok(self.ask(vec![ask], WriteConcern { w: W::Nodes(1), j: false })?.remove(0))
+    fn send_soon(&self, asks: Vec<Ask>) -> SqlResult<Answers> {
+        self.ask(asks, WriteConcern { w: W::Nodes(1), j: false })
     }
     fn post_after(&self, ask: Ask, then: Then) {
         self.job(move |c| c.post_after(ask, then));

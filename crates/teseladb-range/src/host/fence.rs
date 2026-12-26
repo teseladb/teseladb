@@ -113,6 +113,7 @@ impl RangeHost {
             if let Some(at) = held.iter().position(|s| *s == f.span) {
                 held.remove(at);
             }
+            self.waiting.open_gate(f.g);
         }
         match r {
             Ok(_) => self.reply(id, Ok(Reply::Fenced { ts: f.ts })),

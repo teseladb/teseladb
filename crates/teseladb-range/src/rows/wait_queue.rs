@@ -6,7 +6,7 @@
 //! advisory ones are taken in turn: a request also waits for those that came before it, except from the first one that
 //! waits for something it has already (`JoinWaitQueue` of the reference).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Holder, LockMode, Waiting};
 use crate::intents::TxnId;
@@ -52,15 +52,13 @@ impl WaitQueue {
     }
 
     /// Takes a transaction out of the queue of a key, if it is there: it has what it waited for, or waits no more.
-    pub fn leave(&mut self, key: &[u8], txn: TxnId) -> bool {
-        let Some(queue) = self.keys.get_mut(key) else { return false };
-        let before = queue.len();
-        queue.retain(|w| w.txn != txn);
-        let left = queue.len() < before;
+    pub fn leave(&mut self, key: &[u8], txn: TxnId) -> Option<Waiting> {
+        let queue = self.keys.get_mut(key)?;
+        let w = queue.remove(queue.iter().position(|w| w.txn == txn)?);
         if queue.is_empty() {
             self.keys.remove(key);
         }
-        left
+        Some(Waiting { key: key.to_vec(), txn, mode: w.mode, ticket: w.ticket, on: Vec::new() })
     }
 
     /// Puts one that waits before another one: whether the first was behind.
@@ -101,12 +99,40 @@ impl WaitQueue {
         })
     }
 
-    /// Drops those whose time ended.
-    pub fn expire(&mut self, now_ms: u64) {
-        self.keys.retain(|_, queue| {
+    /// Those a change of a key may let through. Those that ask for a mode only one can hold stand one behind another, so
+    /// the first of each such mode is enough, and it may go before one of another mode that came earlier: who the holders
+    /// of a row let through does not look at the queue. Those that share it go together, and in a key taken in turn each
+    /// one looks for itself. One that already holds the row is not stopped by its own lock, and the queue does not know
+    /// it: whoever puts it to sleep does.
+    #[must_use]
+    pub fn next(&self, key: &[u8], now_ms: u64) -> Vec<TxnId> {
+        let Some(queue) = self.keys.get(key) else { return Vec::new() };
+        if self.in_turn(key) {
+            return queue.iter().map(|w| w.txn).collect();
+        }
+        let mut alone = BTreeSet::new();
+        let waiting = queue.iter().filter(|w| w.until_ms > now_ms);
+        let next = waiting.filter(|w| !w.mode.conflicts(w.mode) || alone.insert(w.mode));
+        next.map(|w| w.txn).collect()
+    }
+
+    /// Drops those whose time ended, and gives the keys that nobody waits for now.
+    pub fn expire(&mut self, now_ms: u64) -> Vec<Vec<u8>> {
+        let mut left = Vec::new();
+        self.keys.retain(|key, queue| {
             queue.retain(|w| w.until_ms > now_ms);
+            if queue.is_empty() {
+                left.push(key.clone());
+            }
             !queue.is_empty()
         });
+        left
+    }
+
+    /// Whether someone waits for a key.
+    #[must_use]
+    pub fn has(&self, key: &[u8]) -> bool {
+        self.keys.contains_key(key)
     }
 
     /// Whether nobody waits.

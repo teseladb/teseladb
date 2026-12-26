@@ -111,7 +111,7 @@ pub fn get_relation_info(
         let widths = Some((&mut rel.attr_widths[..], rel.min_attr));
         (rel.pages, rel.tuples, rel.allvisfrac) = estimate_rel_size(p.s, &table, widths)?;
         if p.st.glob.network.is_there() {
-            rel.ranges = p.s.store().about(p.s, &table)?.leaders.len() as f64;
+            rel.ranges = p.s.store().leaders(p.s, &table)?.len() as f64;
         }
     }
     rel.rel_parallel_workers = option_number(&table, "parallel_workers")?.unwrap_or(-1);

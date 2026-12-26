@@ -87,6 +87,9 @@ impl Ask {
             Ask::Changing(database, version) => {
                 e.u8(5).u32(database.0).u64(*version);
             }
+            Ask::Changed(database, version) => {
+                e.u8(26).u32(database.0).u64(*version);
+            }
             Ask::Told(node) => {
                 e.u8(25).u64(*node);
             }
@@ -214,6 +217,7 @@ impl Ask {
                 bytes: d.bytes()?.to_vec(),
             },
             25 => Ask::Told(d.u64()?),
+            26 => Ask::Changed(Oid(d.u32()?), d.u64()?),
             _ => return bad(&d),
         };
         d.finish()?;

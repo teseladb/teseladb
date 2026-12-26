@@ -36,7 +36,7 @@ fn stage_of_rows(op: &RowOp) -> Option<Stage> {
         RowOp::Write { .. } => Some(Stage::TxnIntents),
         RowOp::Lock { .. } => Some(Stage::TxnLock),
         RowOp::Release { .. } => Some(Stage::TxnResolve),
-        RowOp::Refresh { .. } => Some(Stage::TxnCheck),
+        RowOp::Refresh { .. } | RowOp::Prove { .. } => Some(Stage::TxnCheck),
         RowOp::Record { op: RecordChange::Begin { .. }, .. } => Some(Stage::TxnBegin),
         RowOp::Record { op: RecordChange::Heartbeat { .. }, .. }
         | RowOp::Peek { .. }
@@ -45,8 +45,9 @@ fn stage_of_rows(op: &RowOp) -> Option<Stage> {
         | RowOp::Ahead { .. }
         | RowOp::Next { .. }
         | RowOp::Last { .. }
-        | RowOp::Set { .. } => None,
-        RowOp::Record { .. } => Some(Stage::TxnEnd),
+        | RowOp::Set { .. }
+        | RowOp::Decided { .. } => None,
+        RowOp::Record { .. } | RowOp::Commit { .. } => Some(Stage::TxnEnd),
     }
 }
 

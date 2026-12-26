@@ -12,7 +12,7 @@ use teseladb_rel_store::index::derived::Derived;
 use teseladb_rel_store::kv::memory::MemoryKv;
 use teseladb_rel_store::kv::{
     Kept, Kv, KvChanges, KvCursor, KvHandle, KvPages, KvPart, KvPieces, KvSource, KvValue, KvWrite,
-    LockOutcome, Place, ReadAt, ScanOpts, Span, SpanStats, WriteBatch,
+    LockOutcome, LockedAs, Place, ReadAt, ScanOpts, Span, SpanStats, Version, WriteBatch,
 };
 use teseladb_rel_txn::client::Name;
 
@@ -128,6 +128,20 @@ impl Kv for Counted {
         self.kv.lock(keys, at, mode, wait)
     }
 
+    fn lock_as(
+        &mut self,
+        key: &[u8],
+        at: ReadAt,
+        how: (RowLock, WaitPolicy),
+        version: Version,
+    ) -> SqlResult<LockedAs> {
+        self.kv.lock_as(key, at, how, version)
+    }
+
+    fn unlock(&mut self, key: &[u8], at: ReadAt) -> SqlResult<()> {
+        self.kv.unlock(key, at)
+    }
+
     fn wait_for(&mut self, at: ReadAt, txn: u64, wait: WaitPolicy) -> SqlResult<bool> {
         self.kv.wait_for(at, txn, wait)
     }
@@ -144,6 +158,10 @@ impl Kv for Counted {
     fn clear(&mut self, span: Span) -> SqlResult<()> {
         self.counters.borrow_mut().retain(|k, _| !span.contains(k));
         self.kv.clear(span)
+    }
+
+    fn join_ranges(&mut self, span: &Span) -> SqlResult<usize> {
+        self.kv.join_ranges(span)
     }
 
     fn place(&mut self, at: ReadAt) -> SqlResult<Place> {

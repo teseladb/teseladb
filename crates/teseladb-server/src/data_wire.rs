@@ -275,7 +275,8 @@ pub(crate) fn put_view(e: &mut Encoder, v: &TxnView) {
 }
 
 pub(crate) fn put_row_view(e: &mut Encoder, v: &RowView) {
-    e.bool(v.below.is_some()).u32(v.below.unwrap_or(0)).var(v.undone.len() as u64);
+    e.bool(v.below.is_some()).u32(v.below.unwrap_or(0)).bool(v.elsewhere);
+    e.var(v.undone.len() as u64);
     for (txn, undone) in &v.undone {
         e.u128(txn.0).var(undone.len() as u64);
         for (from, to) in undone {
@@ -293,7 +294,7 @@ pub(crate) fn get_row_view(d: &mut Decoder<'_>) -> Result<RowView, DecodeError> 
         }
         Ok(n)
     };
-    let (some, below) = (d.bool()?, d.u32()?);
+    let (some, below, elsewhere) = (d.bool()?, d.u32()?, d.bool()?);
     let mut undone = std::collections::BTreeMap::new();
     for _ in 0..count(d)? {
         let txn = TxnId(d.u128()?);
@@ -301,7 +302,7 @@ pub(crate) fn get_row_view(d: &mut Decoder<'_>) -> Result<RowView, DecodeError> 
         let orders: Result<_, DecodeError> = (0..n).map(|_| Ok((d.u32()?, d.u32()?))).collect();
         undone.insert(txn, orders?);
     }
-    Ok(RowView { below: some.then_some(below), undone })
+    Ok(RowView { below: some.then_some(below), undone, elsewhere })
 }
 
 pub(crate) fn get_view(d: &mut Decoder<'_>) -> Result<TxnView, DecodeError> {
@@ -569,8 +570,9 @@ fn put_error(e: &mut Encoder, err: &RangeError) {
     };
     match err {
         RangeError::IntentConflict(o) => put_owner(e, o),
-        RangeError::ReadIntent { owner, at } => {
-            put_owner(e, owner);
+        RangeError::ReadIntent { owners, at } => {
+            e.var(owners.len() as u64);
+            owners.iter().for_each(|o| put_owner(e, o));
             e.u64(at.physical).u32(at.logical);
         }
         RangeError::ReadUncertain { ts } => {
@@ -609,7 +611,8 @@ fn get_error(d: &mut Decoder<'_>) -> Result<RangeError, DecodeError> {
         10 => RangeError::IntentConflict(get_owner(d)?),
         11 => RangeError::NoSuchTransaction,
         12 => RangeError::ReadIntent {
-            owner: get_owner(d)?,
+            // Every owner takes some bytes, so a count past those that are left ends at the first one that is missing.
+            owners: (0..d.var()?).map(|_| get_owner(d)).collect::<Result<_, _>>()?,
             at: Hlc { physical: d.u64()?, logical: d.u32()? },
         },
         13 => RangeError::ReadUncertain { ts: Hlc { physical: d.u64()?, logical: d.u32()? } },
@@ -859,6 +862,7 @@ mod tests {
                     rows: RowView {
                         below: Some(7),
                         undone: [(TxnId(1), vec![(2, 4), (5, 6)]), (TxnId(9), vec![])].into(),
+                        elsewhere: true,
                     },
                     ..TxnView::default()
                 },
@@ -999,12 +1003,20 @@ mod tests {
             })),
             Err(RangeError::NoSuchTransaction),
             Err(RangeError::ReadIntent {
-                owner: IntentOwner {
-                    txn: TxnId(6),
-                    record_key: vec![2, 6],
-                    key: vec![1, 6],
-                    ts: Hlc { physical: 3, logical: 0 },
-                },
+                owners: vec![
+                    IntentOwner {
+                        txn: TxnId(6),
+                        record_key: vec![2, 6],
+                        key: vec![1, 6],
+                        ts: Hlc { physical: 3, logical: 0 },
+                    },
+                    IntentOwner {
+                        txn: TxnId(7),
+                        record_key: vec![2, 7],
+                        key: vec![1, 7],
+                        ts: Hlc { physical: 3, logical: 5 },
+                    },
+                ],
                 at: Hlc { physical: 4, logical: 2 },
             }),
             Ok(RemoteReply::Piece { ready: false, sizes: vec![], data: vec![] }),

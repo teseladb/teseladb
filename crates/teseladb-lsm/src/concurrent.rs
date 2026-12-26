@@ -435,6 +435,13 @@ impl SharedView {
         }
     }
 
+    /// Whether the core writes already in a memtable that this version does not have: what it applied since is not here,
+    /// though its writes no longer hold their latches. `false` says that every write applied when it was asked is here.
+    #[must_use]
+    pub fn lacks_a_memtable(&self) -> bool {
+        self.version.memtables[0].is_frozen()
+    }
+
     /// Whether `key` may have a version, without reading a block: `false` is certain (H-042).
     pub fn may_exist(&self, key: &[u8]) -> bool {
         read::may_exist(&self.version, key)

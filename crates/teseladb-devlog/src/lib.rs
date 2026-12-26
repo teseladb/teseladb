@@ -9,6 +9,7 @@
 #![cfg_attr(coverage, feature(coverage_attribute))]
 #![forbid(unsafe_code)]
 
+mod barrier;
 pub mod format;
 pub mod port;
 pub mod state;

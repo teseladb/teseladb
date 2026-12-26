@@ -69,9 +69,9 @@ impl SharedRoutes {
         self.nodes.store(n, std::sync::atomic::Ordering::Release);
     }
 
-    /// How many nodes of the cluster are not removed; at least one.
-    pub fn nodes(&self) -> usize {
-        self.nodes.load(std::sync::atomic::Ordering::Acquire).max(1)
+    /// Whether the cluster has no other node. One that did not read its copy of Group 0 yet does not know, and says no.
+    pub fn is_alone(&self) -> bool {
+        self.nodes.load(std::sync::atomic::Ordering::Acquire) == 1
     }
 
     /// The table that sends each range to the core of the node that holds it in `hosting`.

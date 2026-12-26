@@ -569,7 +569,7 @@ impl Relocations {
         self.cut(core, replicas, now);
         self.send_read(core, host, replicas);
         self.retire(core, replicas);
-        self.lead(core, replicas, now);
+        self.lead(core, host, replicas, now);
         replicas.set_arriving(self.inbound.keys().copied());
     }
 
@@ -938,7 +938,13 @@ impl Relocations {
 
     /// The leaders of this core's ranges: `Relocate` for an intent their log has not applied,
     /// and `CompleteRelocate` once the range runs here, on its target core.
-    fn lead(&mut self, core: &mut MultiRaftCore<CoreSm>, replicas: &Replicas, now: Nanos) {
+    fn lead(
+        &mut self,
+        core: &mut MultiRaftCore<CoreSm>,
+        host: &mut RangeHost,
+        replicas: &Replicas,
+        now: Nanos,
+    ) {
         // A leader that moved to another core applies nothing more here: another voter leads, so
         // that a copy on the target core does and this one closes.
         let halted: Vec<GroupId> = replicas
@@ -981,6 +987,10 @@ impl Relocations {
             // It goes on applying after its `Relocate`. Its cut, a repeat of it, waits for the
             // files; a range that could not export while running stops first and exports then.
             if !self.exported(g) {
+                continue;
+            }
+            // What its leader only has in memory goes to the log before the cut (033 FR-004).
+            if !host.may_leave(g, now) {
                 continue;
             }
             // The step before the cut is proposed the host learns that the range proposes no
@@ -1329,7 +1339,9 @@ mod tests {
     use teseladb_multiraft::{CoreConfig, NodeClock};
     use teseladb_raftlog::{CoreStore, Disk, IoErrno, MemDisk, StorageConfig};
     use teseladb_range::ack::{W, WriteConcern};
-    use teseladb_range::host::{DeleteReq, RangeError, Reply};
+    use teseladb_range::host::{DeleteReq, RangeError, Reply, TxnOp, TxnReq};
+    use teseladb_range::intents::{IntentOp, TxnId};
+    use teseladb_range::rows::{Expect, Left, LockMode, RowOp, RowReply, RowWrite, Writer};
     use teseladb_range::tscache::LEASE_MARGIN_MS;
     use teseladb_types::NodeId;
 
@@ -1624,6 +1636,33 @@ mod tests {
             panic!("the write was never answered");
         }
 
+        /// What the leader on core `i` answers to a request on the rows of SQL, the node run until it does. A core that has
+        /// just become the leader says that it is not until its host follows it: it is asked again, as its clients do.
+        fn rows(&mut self, i: usize, op: &RowOp) -> RowReply {
+            let wc = WriteConcern { w: W::Majority, j: true };
+            let ask = |n: &mut Node| {
+                let (now, wall) = (n.now, n.now.0 / 1_000_000);
+                let c = &mut n.cores[i];
+                let req = TxnReq { g: G, op: TxnOp::Rows(Box::new(op.clone())), wc };
+                c.host.txn(&mut c.core, req, now, wall)
+            };
+            let mut id = ask(self);
+            for _ in 0..500 {
+                let replies = self.cores[i].host.take_replies();
+                let answer = replies.into_iter().find(|(r, _)| *r == id).map(|(_, answer)| answer);
+                match answer {
+                    Some(Ok(Reply::Rows(r))) => return *r,
+                    Some(Err(RangeError::NotLeader { .. })) => {
+                        self.turn(&mut [Fault::None; 2]);
+                        id = ask(self);
+                    }
+                    Some(other) => panic!("{other:?}"),
+                    None => self.turn(&mut [Fault::None; 2]),
+                }
+            }
+            panic!("the request was never answered");
+        }
+
         fn run_until(&mut self, done: impl Fn(&Node) -> bool, faults: &mut [Fault; 2]) {
             for _ in 0..3_000 {
                 if done(self) {
@@ -1646,6 +1685,27 @@ mod tests {
             self.cores[1].lsm.borrow_mut().flush();
             assert!(self.cores[1].has_key());
         }
+    }
+
+    /// 033 FR-004: a transaction goes on when its range changes core, though what it did was only in the memory of the leader.
+    #[test]
+    fn what_a_leader_only_has_in_memory_goes_with_the_range() {
+        const ROW: &[u8] = &[2, b'r'];
+        let mut n = Node::new();
+        let (txn, mode) = (TxnId(7), LockMode::NoKeyUpdate);
+        let (undone, keep, had) = (Vec::new(), Vec::new(), Vec::new());
+        let by = Writer { txn, order: 1, undone, keep, in_memory: true, had };
+        let op = IntentOp::Put { value_type: 1, value: vec![7] };
+        let write = RowWrite { key: ROW.to_vec(), op, expect: Expect::Any, mode };
+        let last = |n: &Node| n.cores[0].core.store().group(G).map(|l| l.last_index());
+        let before = last(&n);
+        let written = n.rows(0, &RowOp::Write { by, writes: vec![write] });
+        assert!(matches!(written, RowReply::Written(_)), "{written:?}");
+        assert_eq!(last(&n), before, "nothing went to the log");
+        n.relocate(&mut [Fault::None; 2]);
+        let left = vec![Left { key: ROW.to_vec(), mode, order: Some(1) }];
+        let proved = n.rows(1, &RowOp::Prove { txn, left });
+        assert!(matches!(proved, RowReply::Proved(Some(_))), "{proved:?}");
     }
 
     /// 025 drivers' battery, runs arc3b and arc3d (2-12-2026): a replica applied the `Relocate`
@@ -2575,7 +2635,7 @@ mod tests {
         assert!(c.core.status(G).is_some_and(|s| s.role == Role::Leader), "the only voter");
         let last = c.core.store().group(G).map(|l| l.last_index());
         c.rel.set_intents(&BTreeMap::from([(G, (1, 8))]));
-        c.rel.lead(&mut c.core, &c.r, Nanos::from_secs(60));
+        c.rel.lead(&mut c.core, &mut c.host, &c.r, Nanos::from_secs(60));
         assert_eq!(c.core.store().group(G).map(|l| l.last_index()), last, "no new entry");
         assert!(c.rel.take_group0().is_empty());
     }

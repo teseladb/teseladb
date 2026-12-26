@@ -86,6 +86,10 @@ mod cases {
                     the_first_statements_on_a_new_table_answer_at_once,
                 ),
                 (
+                    "a_merge_keeps_the_statements_on_its_ranges_waiting_for_little",
+                    a_merge_keeps_the_statements_on_its_ranges_waiting_for_little,
+                ),
+                (
                     "a_statement_reads_the_ranges_other_nodes_lead_in_a_few_requests",
                     a_statement_reads_the_ranges_other_nodes_lead_in_a_few_requests,
                 ),
@@ -142,8 +146,11 @@ mod cases {
         teseladb_server::dev::start(Path::new(env!("CARGO_BIN_EXE_teseladb")), &opts, None).unwrap()
     }
 
+    /// Stops the nodes one after another: the last ones without a majority.
     fn stop_all(nodes: Vec<NodeProc>) {
-        assert!(nodes.into_iter().map(NodeProc::stop).all(|s| s.success()));
+        let ended = nodes.into_iter().map(NodeProc::stop).enumerate();
+        let bad: Vec<_> = ended.filter(|(_, status)| !status.success()).collect();
+        assert!(bad.is_empty(), "nodes that did not stop in order: {bad:?}");
     }
 
     fn admin_of(n: &NodeProc) -> String {
@@ -494,6 +501,50 @@ mod cases {
         metrics.lines().find_map(value).unwrap_or(0.0)
     }
 
+    /// The stages of a node that took longer than some seconds since `before` was taken, each with how many times, and
+    /// what it wrote in its log since then but for the dials that failed: where the slow statements of a round waited.
+    fn waited_since(n: &NodeProc, over: f64, before: &(Stages, usize)) -> Vec<String> {
+        let now = long_stages(n, over);
+        let more = |(stage, count): (&String, &f64)| {
+            let more = count - before.0.get(stage).copied().unwrap_or(0.0);
+            (more > 0.0).then(|| format!("{stage}: {more}"))
+        };
+        let log = n.log_text();
+        let told = |l: &&str| !l.contains("\"how\":\"dial\"") && !l.contains("went down");
+        let said = log.lines().skip(before.1).filter(told);
+        now.iter()
+            .filter_map(more)
+            .chain(said.take(4).map(|l| l.chars().take(260).collect()))
+            .collect()
+    }
+
+    /// How many times each stage took longer than some seconds.
+    type Stages = std::collections::BTreeMap<String, f64>;
+
+    /// The stages of a node that took longer than some seconds, each with how many times (012 FR-015).
+    fn long_stages(n: &NodeProc, over: f64) -> Stages {
+        let text = metrics(n);
+        // By stage: how many took `over` at most, and how many there were.
+        let mut stages: std::collections::BTreeMap<&str, (f64, f64)> = Default::default();
+        for line in text.lines() {
+            let bucket = line.strip_prefix("teseladb_stage_seconds_bucket{stage=\"");
+            let Some((stage, rest)) = bucket.and_then(|l| l.split_once("\",le=\"")) else {
+                continue;
+            };
+            let Some((le, count)) = rest.split_once("\"} ") else { continue };
+            let (Ok(le), Ok(count)) = (le.parse::<f64>(), count.trim().parse::<f64>()) else {
+                continue;
+            };
+            let (within, all) = stages.entry(stage).or_default();
+            if le <= over {
+                *within = count;
+            }
+            *all = count.max(*all);
+        }
+        let long = stages.into_iter().filter(|(_, (within, all))| all > within);
+        long.map(|(stage, (within, all))| (stage.to_owned(), all - within)).collect()
+    }
+
     /// How many of node `n`'s core ticks ran past their time by more than 128 ms, 512 ms, 1 s and 2 s,
     /// of all of them (`core_tick_late`, 012 FR-015).
     fn ticks_late(n: &NodeProc) -> String {
@@ -698,8 +749,14 @@ mod cases {
         // which says nothing of the cuts.
         let at = admin_of(&nodes[0]);
         let mut clients: Vec<Client> = nodes.iter().map(Client::of).collect();
-        let (mut took, mut slow) = (Vec::new(), Vec::new());
+        let (mut took, mut slow, mut waited) = (Vec::new(), Vec::new(), Vec::new());
+        let over = FIRST_P99.as_secs_f64();
         for round in 0..FIRST_ROUNDS {
+            let before: Vec<(Stages, usize)> = nodes
+                .iter()
+                .map(|n| (long_stages(n, over), n.log_text().lines().count()))
+                .collect();
+            let slow_before = slow.len();
             let table = format!("first{}", round % 2);
             let on = round % 3;
             prompt(&mut clients[on], &format!("drop table if exists {table}"));
@@ -733,17 +790,104 @@ mod cases {
                 }
                 id += 1;
             }
+            if slow.len() > slow_before {
+                let of = |(k, n): (usize, &NodeProc)| (round, k, waited_since(n, over, &before[k]));
+                waited.extend(nodes.iter().enumerate().map(of));
+            }
         }
         took.sort();
         let p99 = took[took.len() * 99 / 100];
         let (p50, most) = (took[took.len() / 2], took[took.len() - 1]);
         drop(clients);
+        // What the script of the tests shows of a failure is short: the first lines say where they waited.
+        let lines = |(round, node, said): &(usize, usize, Vec<String>)| -> Vec<String> {
+            said.iter().map(|l| format!("round {round} node {node}: {l}")).collect()
+        };
+        let waited: Vec<String> = waited.iter().flat_map(lines).take(30).collect();
         assert!(
             p99 <= FIRST_P99 && slow.is_empty(),
-            "{} statements, p50 {p50:?}, p99 {p99:?}, most {most:?}; {} slow: {slow:#?}",
+            "{} statements, p50 {p50:?}, p99 {p99:?}, most {most:?}; by round and node, the stages that took longer \
+             than {FIRST_P99:?} and what the log says:\n{}\n{} slow: {slow:?}",
             took.len(),
+            waited.join("\n"),
             slow.len()
         );
+        stop_all(nodes);
+    }
+
+    /// How many times the merge test cuts its table and joins it again.
+    const MERGE_ROUNDS: usize = 8;
+    /// The longest a merge may keep a statement waiting on a machine that does nothing else (007 FR-009), and for how long
+    /// the statements go on after one is asked for that cannot be.
+    const MERGE_PAUSE: Duration = Duration::from_millis(150);
+    const MERGE_WINDOW: Duration = Duration::from_secs(3);
+
+    /// The longest that a statement on the second half of `halves` takes until `is_over`.
+    fn longest_until(c: &mut Client, is_over: impl Fn() -> bool) -> Duration {
+        let mut longest = Duration::ZERO;
+        while !is_over() {
+            let t = Instant::now();
+            prompt(c, "update halves set v = v + 1 where a = 1500");
+            longest = longest.max(t.elapsed());
+        }
+        longest
+    }
+
+    /// Asks for the merge of the ranges of `halves` until it is one, for as long as [`READY`]; whether it is.
+    fn join_halves(at: &str) -> bool {
+        let until = Instant::now() + READY;
+        while Instant::now() < until {
+            let of = ranges::of_table(at, "halves").unwrap();
+            if of.len() == 1 {
+                return true;
+            }
+            admin(at, &["range", "merge", &of[0].to_string()]);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// The right range of a merge answers nothing until each node has its data on disk and the left one takes it: the
+    /// statements on it wait for that, which is little, and for no node that does not answer.
+    fn a_merge_keeps_the_statements_on_its_ranges_waiting_for_little() {
+        let mut nodes = dev(1);
+        changes_on_every_node(&nodes);
+        let at = admin_of(&nodes[0]);
+        let mut c = Client::of(&nodes[0]);
+        prompt(&mut c, "create table halves (a int primary key, v int)");
+        prompt(&mut c, "insert into halves select i, 0 from generate_series(1, 2000) i");
+        let mut pauses = Vec::new();
+        for _ in 0..MERGE_ROUNDS {
+            ranges::cut(&at, "halves", &["(1000)"]);
+            let over = AtomicBool::new(false);
+            let joined = std::thread::scope(|s| {
+                let join = s.spawn(|| {
+                    let joined = join_halves(&at);
+                    over.store(true, Ordering::Release);
+                    joined
+                });
+                pauses.push(longest_until(&mut c, || over.load(Ordering::Acquire)));
+                join.join().unwrap()
+            });
+            assert!(joined, "the ranges were not merged");
+        }
+        pauses.sort();
+        eprintln!("the longest statement of each merge: {pauses:?}");
+
+        nodes.pop().unwrap().kill();
+        ranges::cut(&at, "halves", &["(1000)"]);
+        let left = ranges::of_table(&at, "halves").unwrap()[0].to_string();
+        let until = Instant::now() + READY;
+        while admin(&at, &["range", "merge", &left]).0 != 0 {
+            assert!(Instant::now() < until, "the merge was not taken");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let asked = Instant::now();
+        let alone = longest_until(&mut c, || asked.elapsed() > MERGE_WINDOW);
+        eprintln!("the longest statement with a node gone: {alone:?}");
+        assert!(pauses[MERGE_ROUNDS / 2] <= MERGE_PAUSE, "{pauses:?}");
+        assert!(alone <= MERGE_PAUSE, "{alone:?} with a node gone");
+        drop(c);
         stop_all(nodes);
     }
 

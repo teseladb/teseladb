@@ -1,8 +1,6 @@
 //! How a session says what it waits for and looks at whether the others wait for it (033 FR-007), whatever it waits for:
 //! the lock of another, or that the transactions of others end (031 FR-003).
 
-use std::cell::Cell;
-
 use teseladb_rel_core::services::{SchemaInUse, WaitPolicy};
 use teseladb_rel_core::{Session, SqlError, SqlResult, states};
 
@@ -26,22 +24,22 @@ pub(crate) type Reorder<'a> = &'a dyn Fn(Object, u64, u64) -> SqlResult<()>;
 pub enum Whom<'a> {
     /// Those that meet a condition, while their transactions go on.
     Those(&'a dyn Fn(&SessionView) -> bool),
-    /// Those that work at older versions of the schema than the one there is here each time.
-    Older(&'a Cell<Older>),
+    /// Those that work at older versions of a schema than one.
+    Older(Older),
 }
 
 impl Whom<'_> {
     fn older(self) -> Option<Older> {
         match self {
             Whom::Those(_) => None,
-            Whom::Older(older) => Some(older.get()),
+            Whom::Older(older) => Some(older),
         }
     }
 
     fn picks(self, view: &SessionView) -> bool {
         match self {
             Whom::Those(meet) => meet(view),
-            Whom::Older(older) => view.works_at(older.get()),
+            Whom::Older(older) => view.works_at(older),
         }
     }
 }

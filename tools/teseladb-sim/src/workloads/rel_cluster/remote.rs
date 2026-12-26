@@ -37,7 +37,7 @@ pub enum Question<R> {
     Mark,
     Reach(Hlc),
     Send(Vec<Ask>),
-    Soon(Ask),
+    Soon(Vec<Ask>),
     PostAfter(Ask, Then),
     Post(Vec<Ask>),
     Get(Vec<Vec<u8>>, Read),
@@ -214,6 +214,10 @@ impl<P, R> Cluster for Remote<P, R> {
         }
         self.last.get()
     }
+    fn keep_alive(&self, _: &std::rc::Rc<teseladb_rel_txn::client::Pulse>) {
+        // One that waits for a range longer than a transaction may be silent finds itself undone, as one of a node that was
+        // cut off: the faults of the simulator last less than that.
+    }
     fn mark(&self) -> SqlResult<Hlc> {
         let mark = ask!(self, Question::Mark, Now).map_err(|_| closed())?;
         self.last.set(mark);
@@ -233,9 +237,8 @@ impl<P, R> Cluster for Remote<P, R> {
     fn send(&self, asks: Vec<Ask>) -> SqlResult<Vec<Result<Reply, RangeError>>> {
         ask!(self, Question::Send(asks), Sent)
     }
-    fn send_soon(&self, ask: Ask) -> SqlResult<Result<Reply, RangeError>> {
-        let mut answers = ask!(self, Question::Soon(ask), Sent)?;
-        answers.pop().ok_or_else(closed)
+    fn send_soon(&self, asks: Vec<Ask>) -> SqlResult<Vec<Result<Reply, RangeError>>> {
+        ask!(self, Question::Soon(asks), Sent)
     }
     fn post_after(&self, ask: Ask, then: Then) {
         // A session that is closed posts nothing, as any message that is lost.

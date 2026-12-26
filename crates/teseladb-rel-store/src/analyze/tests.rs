@@ -308,9 +308,9 @@ fn a_table_that_has_changed_enough_is_analyzed_by_itself() {
         db.delete(t, &row.id);
     }
     db.commit();
-    // Two hundred of the hundred that can, and perhaps a few that were not counted before.
+    // Two hundred of the hundred that can, but for those that wait to be told: one in sixteen of the five hundred before.
     let (scored, due) = score(&mut db);
-    assert!((2.0..2.2).contains(&scored) && due, "{scored}");
+    assert!((1.68..=2.0).contains(&scored) && due, "{scored}");
     assert_eq!(run(&mut db), 300.0);
     db.rows(t, (1000..1400).map(row).collect());
     db.kit.session.guc.set("autovacuum", "off");

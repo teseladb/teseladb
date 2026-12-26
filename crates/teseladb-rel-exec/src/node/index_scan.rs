@@ -112,6 +112,7 @@ impl ByIndex {
             index_only: self.index_only,
             exact_order: self.exact_order,
             limit: self.limit,
+            counts_as_table: false,
         };
         self.scan = Some(self.share.open(s, &self.rel, spec)?);
         Ok(())

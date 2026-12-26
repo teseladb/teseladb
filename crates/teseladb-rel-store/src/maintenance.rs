@@ -99,7 +99,8 @@ pub fn notes(kv: &KvHandle, database: u32, at: ReadAt) -> SqlResult<Vec<Note>> {
 /// Frees what a note says, and gives whether it did: another one may be at it, or have done it. No session reads those
 /// keys any more; who reads the ranges at a mark of before, as a backup does, finds them while their history lasts. It
 /// takes the note out in the transaction of the caller, which commits after this and so only when the keys are gone; one
-/// that is undone leaves the note, and to free them again does no harm.
+/// that is undone leaves the note, and to free them again does no harm. While the ranges are still cut inside what it
+/// freed the note stays, and it gives that it did not ([`kept`]).
 ///
 /// # Errors
 ///
@@ -111,6 +112,19 @@ pub fn free(kv: &KvHandle, at: ReadAt, note: &Note) -> SqlResult<bool> {
         return Ok(false);
     }
     kv.borrow_mut().clear(note.span.clone())?;
+    Ok(!kept(kv, at, (&note.key, &[tag::RECORD]), &note.span)?)
+}
+
+/// Whether the ranges are still cut inside a span that was just left without anything (FR-018): no table will have keys
+/// there again, and nobody else knows that those cuts are of no use. Then its note, which the transaction took out, is
+/// written again: it is what brings whoever frees back, until the ranges are joined.
+fn kept(kv: &KvHandle, at: ReadAt, (key, value): (&[u8], &[u8]), span: &Span) -> SqlResult<bool> {
+    if kv.borrow_mut().join_ranges(span)? == 0 {
+        return Ok(false);
+    }
+    let mut batch = WriteBatch { at, ..WriteBatch::default() };
+    batch.put(key.to_vec(), value.to_vec());
+    kv.borrow_mut().write(batch)?;
     Ok(true)
 }
 
@@ -152,10 +166,11 @@ pub fn sweep_databases(kv: &KvHandle, at: ReadAt, before: i64) -> SqlResult<usiz
             continue;
         }
         let mut batch = WriteBatch { at, wait: WaitPolicy::Skip, ..WriteBatch::default() };
-        batch.add(key, None, Expect::Version(note.version));
+        batch.add(key.clone(), None, Expect::Version(note.version));
         if matches!(kv.borrow_mut().write(batch)?, KvWrite::Done(_)) {
-            kv.borrow_mut().clear(database_span(database))?;
-            count += 1;
+            let span = database_span(database);
+            kv.borrow_mut().clear(span.clone())?;
+            count += usize::from(!kept(kv, at, (&key, &note.bytes), &span)?);
         }
     }
     Ok(count)
@@ -182,5 +197,56 @@ pub struct Report(pub Option<fn(&mut Session, Oid, Work)>);
 pub fn report(s: &mut Session, table: Oid, work: Work) {
     if let Some(tell) = s.slot::<Report>().0 {
         tell(s, table, work);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::kv::KvPart;
+    use crate::kv::memory::MemoryKv;
+
+    /// A table that was cut into three ranges and dropped: its keys go at once, and its note stays until the ranges that
+    /// were cut inside it are joined (FR-018).
+    #[test]
+    fn the_note_of_what_was_cut_into_ranges_stays_until_they_are_joined() {
+        let memory = MemoryKv::default();
+        let kv: KvHandle = Rc::new(RefCell::new(memory.clone()));
+        let gone = Garbage { space: TableSpace { database: 5, table: 77 }, part: None };
+        let row = |n: u8| [gone.span().start.as_slice(), &[n]].concat();
+        let in_a_transaction = |run: &dyn Fn(ReadAt) -> usize| {
+            let txn = memory.begin();
+            let done = run(ReadAt { txn, mark: memory.now(), ..ReadAt::default() });
+            memory.commit(txn);
+            done
+        };
+        in_a_transaction(&|at| {
+            let mut batch = WriteBatch { at, ..WriteBatch::default() };
+            batch.put(gone.key(), vec![tag::RECORD]);
+            for n in [1, 2, 3] {
+                batch.put(row(n), vec![n]);
+            }
+            usize::from(matches!(kv.borrow_mut().write(batch).unwrap(), KvWrite::Done(_)))
+        });
+        let part = |start: Vec<u8>, end: Vec<u8>| KvPart {
+            start,
+            end,
+            leader: None,
+            here: true,
+            pieces: 1,
+        };
+        memory.set_parts(vec![part(vec![6], row(2)), part(row(2), row(3)), part(row(3), vec![7])]);
+        let pass = || in_a_transaction(&|at| sweep(&kv, 5, at).unwrap());
+        let cuts = || kv.borrow_mut().parts(&gone.span()).unwrap().len() - 1;
+        let keys = || memory.dump(&gone.span()).len();
+        assert_eq!((keys(), cuts()), (3, 2));
+        // The keys go the first time, and one of the two cuts.
+        assert_eq!((pass(), keys(), cuts()), (0, 0, 1));
+        assert_eq!((pass(), cuts()), (0, 0));
+        // No cut is left: the note goes.
+        assert_eq!(pass(), 1);
+        assert_eq!(pass(), 0);
     }
 }

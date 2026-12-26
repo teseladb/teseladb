@@ -370,6 +370,11 @@ impl Memtable {
         self.meta.with(|m| note_applied(m, range, index));
     }
 
+    /// Whether no more writes come.
+    pub(crate) fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::Acquire)
+    }
+
     /// No more writes come.
     pub(crate) fn freeze(&self) {
         if !self.frozen.swap(true, Ordering::AcqRel) {
@@ -410,6 +415,14 @@ impl Memtable {
     /// Moves `place` to the version after the one it stands at.
     pub(crate) fn step(&self, place: &mut MemPlace) {
         self.versions.step(&mut place.0);
+    }
+
+    /// Moves `place` past every version of the logical key it stands at.
+    pub(crate) fn pass_key(&self, place: &mut MemPlace) {
+        if let Some((key, _)) = self.at(place) {
+            let shared = entry::byte_order_shared(key);
+            self.versions.step_past(&mut place.0, shared);
+        }
     }
 
     /// The version `place` stands at: its internal key and the slot it had when the place got

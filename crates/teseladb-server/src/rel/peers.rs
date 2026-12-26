@@ -31,6 +31,7 @@ pub(super) struct Outbox {
 }
 
 /// The nodes for a session, or for the core itself.
+#[derive(Clone)]
 pub(super) struct NodePeers {
     side: Rc<Side>,
     conn: Option<Rc<Conn>>,
@@ -54,7 +55,7 @@ fn no_answer(node: NodeId) -> SqlError {
 
 /// The nodes of the cluster but this one.
 pub(super) fn others(side: &Side, check: Check<'_>) -> SqlResult<Vec<NodeId>> {
-    if side.node.handle.routes.nodes() <= 1 {
+    if side.node.handle.routes.is_alone() {
         return Ok(Vec::new());
     }
     named(side, check)
@@ -95,9 +96,15 @@ pub(super) fn learn_changes(side: &Rc<Side>) -> SqlResult<()> {
     let new = sessions.learn(answers, gone, now);
     drop(sessions);
     for (database, version) in new {
-        super::on_every_shard(move |side| side.schema_changes(database, version));
+        tell_cores(&Ask::Changing(database, version));
     }
     Ok(())
+}
+
+/// Tells every core of this node something of the schema of a database.
+fn tell_cores(ask: &Ask) {
+    let ask = ask.clone();
+    super::on_every_shard(move |side| side.told(ask.clone()));
 }
 
 /// Whether a node is there, or may be: one that says nothing is only when its time is not over.
@@ -191,10 +198,7 @@ pub(super) fn answer_here(side: &Rc<Side>, ask: &Ask) -> Answer {
     }
     side.tell_over();
     match ask {
-        Ask::Changing(database, version) => {
-            let (database, version) = (*database, *version);
-            super::on_every_shard(move |side| side.schema_changes(database, version));
-        }
+        Ask::Changing(..) | Ask::Changed(..) => tell_cores(ask),
         Ask::Notified(database, _) => {
             let sessions = node.sessions();
             let listeners: Vec<i32> = sessions.listeners(*database).collect();
@@ -230,7 +234,8 @@ impl NodePeers {
             (Some(conn), _) => conn.check(),
             (None, Some(session)) => session.check(),
             (None, None) => Ok(()),
-        }
+        }?;
+        self.side.ranges.stays()
     }
 
     fn outbox(&self, node: NodeId) -> Rc<Outbox> {

@@ -73,6 +73,11 @@ pub enum Next {
     AboveBound,
 }
 
+/// Bits of the offset in the word of a report; the others are the monotonic millisecond it came at, plus one.
+const REPORT_BITS: u32 = 24;
+/// The furthest offset the word holds, more than two hours: what is beyond it is as far out of margin.
+const REPORT_MOST_MS: i64 = (1 << (REPORT_BITS - 1)) - 1;
+
 /// The clock of a node.
 #[derive(Debug)]
 pub struct HlcClock {
@@ -90,6 +95,8 @@ pub struct HlcClock {
     heard: AtomicU64,
     /// What the cores say of the wall clock.
     standing: Standing,
+    /// Group 0's last report of this node's clock, which one core hears ([`HlcClock::set_report`]); 0 before the first.
+    report: AtomicU64,
 }
 
 fn pack(physical: u64, seq: u32, node: u32) -> u64 {
@@ -123,6 +130,7 @@ impl HlcClock {
             refused: AtomicU64::new(0),
             heard: AtomicU64::new(0),
             standing: Standing::default(),
+            report: AtomicU64::new(0),
         })
     }
 
@@ -200,6 +208,22 @@ impl HlcClock {
     /// What core `core` says at its tick of the wall clock it read then (005 FR-006).
     pub fn say(&self, core: u16, says: Says, now: Nanos, wall_ms: u64) {
         self.standing.say(core, says, now, wall_ms);
+    }
+
+    /// Group 0 said at `now` that this node's clock is `offset_ms` from the median of its voters (005 FR-006). One core
+    /// hears it and all of them read the same wall clock, so it is left here for them.
+    pub fn set_report(&self, offset_ms: i64, now: Nanos) {
+        let offset = offset_ms.clamp(-REPORT_MOST_MS, REPORT_MOST_MS) + REPORT_MOST_MS;
+        let word = ((now.as_millis() + 1) << REPORT_BITS) | offset.unsigned_abs();
+        self.report.store(word, Ordering::Release);
+    }
+
+    /// Group 0's last report, and the monotonic time it came at.
+    pub fn report(&self) -> Option<(i64, Nanos)> {
+        let word = self.report.load(Ordering::Acquire);
+        let at_ms = (word >> REPORT_BITS).checked_sub(1)?;
+        let offset = (word & ((1 << REPORT_BITS) - 1)).cast_signed() - REPORT_MOST_MS;
+        Some((offset, Nanos::from_millis(at_ms)))
     }
 
     /// Whether the wall clock, read just now outside the cores, may go into a mark: no core says that it is out, one says

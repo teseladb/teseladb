@@ -115,7 +115,12 @@ fn what_it_was_told_of_the_databases_only_grows() {
     assert_eq!((node.changes(Oid(5)), node.notified(Oid(5))), (Notices::default(), 0));
     node.answer(&Ask::Changing(Oid(5), 8), 0);
     node.answer(&Ask::Changing(Oid(5), 7), 0);
-    assert_eq!(node.changes(Oid(5)), Notices { count: 2, version: 8, since: Some(0) });
+    let told = Notices { count: 2, version: 8, committed: 0, since: Some(0) };
+    assert_eq!(node.changes(Oid(5)), told);
+    // That a session waits for the leases of the versions before one is no notice of another change.
+    node.answer(&Ask::Changed(Oid(5), 8), 0);
+    node.answer(&Ask::Changed(Oid(5), 7), 0);
+    assert_eq!(node.changes(Oid(5)), Notices { committed: 8, ..told });
     assert_eq!(node.changes(Oid(6)), Notices::default());
     node.answer(&Ask::Notified(Oid(5), 8), 0);
     node.answer(&Ask::Notified(Oid(5), 4), 0);
@@ -137,11 +142,11 @@ fn a_node_that_starts_asks_the_others_which_changes_it_missed() {
     // One that hears of all of them tells it.
     let all = vec![old.answer(&Ask::Told(2), 0)];
     assert_eq!(new.learn(all.clone(), None, 40), [(FIRST, 8)]);
-    assert_eq!(new.changes(FIRST), Notices { count: 1, version: 8, since: Some(40) });
+    assert_eq!(new.changes(FIRST), Notices { count: 1, version: 8, committed: 0, since: Some(40) });
     // Its link is cut and comes back, with nothing new. That another one has just gone does not matter.
     new.misses();
     assert_eq!(new.learn(all, Some(80), 90), []);
-    assert_eq!(new.changes(FIRST), Notices { count: 1, version: 8, since: Some(90) });
+    assert_eq!(new.changes(FIRST), Notices { count: 1, version: 8, committed: 0, since: Some(90) });
 
     // The others start too: it takes what they know, and waits.
     let (mut old, mut new) = nodes();
@@ -169,7 +174,7 @@ fn a_node_whose_others_are_gone_waits_only_for_what_they_can_have_left() {
     // There are no others, or none that was ever there: it hears of every change at once.
     let mut alone = start();
     assert_eq!(alone.learn(vec![], None, 40), []);
-    assert_eq!(alone.changes(Oid(5)), Notices { count: 0, version: 0, since: Some(40) });
+    assert_eq!(alone.changes(Oid(5)), Notices { since: Some(40), ..Notices::default() });
     // They are gone for long.
     let mut node = start();
     node.learn(vec![], Some(40), 40 + WAIT);
@@ -210,6 +215,7 @@ fn the_messages_go_and_come_as_they_were() {
         Ask::Running(mark(4)),
         Ask::Exported("00000003-0000001B-1".to_owned()),
         Ask::Changing(Oid(5), 9),
+        Ask::Changed(Oid(5), 9),
         Ask::Watch(vec![Blocker::Xid(4), Blocker::Session(8)]),
         Ask::Over(vec![Blocker::Session(8)]),
         Ask::Notified(Oid(5), 6),

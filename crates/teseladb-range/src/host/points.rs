@@ -8,7 +8,7 @@ use teseladb_lsm::Lsm;
 
 use super::{RangeError, Reply, read_fault};
 use crate::latch::{Latches, ReadWait};
-use crate::push::{Piece, ReadFault, TxnView, Window, read_visible};
+use crate::push::{Met, Piece, ReadFault, TxnView, Window, read_visible};
 use crate::read::{ReadConcern, admit_read};
 use crate::tscache::TsCache;
 
@@ -47,22 +47,27 @@ pub(super) struct Points {
     found: Vec<Option<(u8, Vec<u8>)>>,
 }
 
-/// Goes through what is left once: `step` says whether it is still left. The first fault ends it.
+/// Goes through what is left once: `step` says whether it is still left. The first fault ends it, but for the intents
+/// of others, whose owners go together.
 fn go_through<T>(
     left: &mut Vec<T>,
     mut step: impl FnMut(&mut T) -> Option<Result<(), ReadFault>>,
 ) -> Result<(), ReadFault> {
-    let mut fault = None;
+    let (mut fault, mut met) = (None, Met::default());
     left.retain_mut(|one| match step(one) {
         _ if fault.is_some() => true,
         None => true,
         Some(Ok(())) => false,
+        Some(Err(ReadFault::Intents(owners))) => {
+            met.add(owners, 0);
+            true
+        }
         Some(Err(e)) => {
             fault = Some(e);
             true
         }
     });
-    fault.map_or(Ok(()), Err)
+    fault.or_else(|| met.take()).map_or(Ok(()), Err)
 }
 
 impl Points {

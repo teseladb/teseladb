@@ -1,16 +1,21 @@
 //! The simulator's side of the sessions of the relational layer: the leaders of the two ranges, the memory each node has of the locks and the
 //! sessions, and which session goes on.
 
+mod by_itself;
+
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
 
 use teseladb_hlc::{Hlc, MAX_CLOCK_OFFSET_MS, Next};
+use teseladb_lsm::ViewCache;
 use teseladb_multiraft::{Done, GroupDesc, NodeClock, OpError, OpId};
 use teseladb_range::ack::{W, WriteConcern};
 use teseladb_range::host::{
-    DeleteReq, RangeError, RangeHost, ReadSpec, Reply, ReqId, RowsScan, TxnReq,
+    DeleteReq, LEAVING, RangeError, RangeHost, ReadSpec, Reply, ReqId, RowsScan, TxnOp, TxnReq,
 };
 use teseladb_range::read::ReadConcern;
+use teseladb_range::rows::RowOp;
+use teseladb_rel_catalog::lease::Notices;
 use teseladb_rel_core::Oid;
 use teseladb_rel_session::channel::Stop;
 use teseladb_rel_session::node::{Answer as PeerAnswer, Ask as PeerAsk, Reach, Sessions};
@@ -22,7 +27,10 @@ use teseladb_sqlwire::rel::PROTOCOL_3_0;
 use teseladb_txn::uncertainty::UNCERTAINTY_MS;
 use teseladb_types::{GroupId, Nanos, NodeId};
 
+use self::by_itself::Holding;
 use super::remote::{Answered, Question, Remote, Who, aside};
+use crate::checkers::Violation;
+use crate::faults::FaultAction;
 use crate::node::{NodeOutput, SmKind};
 use crate::sql_session::{SimSession, Step};
 use crate::workloads::data_ship::Shipper;
@@ -38,6 +46,16 @@ const ROUND: u32 = 0;
 const ALARM: u32 = 1;
 /// How long goes by between two rounds, in milliseconds.
 const ROUNDS_MS: (u64, u64) = (100, 600);
+/// How often a round asks the leader of a range to hand it over to another node, as the balancer does.
+const HAND_OVER: f64 = 0.3;
+/// How often a new session comes to a node that leads a range, where it does things by itself (033 FR-021).
+const BY_ITS_LEADER: f64 = 0.6;
+/// How often the leader that answers before the others have it is cut off, and for how long, in milliseconds: some of the
+/// times long enough for another one to lead.
+const CUT_OFF: f64 = 0.02;
+const CUT_OFF_MS: (u64, u64) = (50, 1_500);
+/// How often a session stops waiting for the answer to its commit of one entry, as one that is cancelled: the entry goes on.
+const GIVE_UP: f64 = 0.05;
 
 type Answer = Result<Reply, RangeError>;
 
@@ -53,9 +71,9 @@ enum Kind {
 pub trait Script<P, R> {
     /// What a session with nothing to do begins in a round.
     fn plan(&mut self, w: &mut World, seat: usize) -> P;
-    /// What it does between two rounds, if there is something: its node was told so many times that the schema of its
-    /// database is about to change.
-    fn aside(&mut self, _w: &mut World, _seat: usize, _changes: &dyn Fn(Oid) -> u64) -> Option<P> {
+    /// What it does between two rounds, if there is something: `told` is what its node was told of the schema of a
+    /// database.
+    fn aside(&mut self, _w: &mut World, _seat: usize, _told: &dyn Fn(Oid) -> Notices) -> Option<P> {
         None
     }
     fn told(&mut self, w: &mut World, seat: usize, report: R);
@@ -73,6 +91,9 @@ pub struct Setup<P, R> {
     pub memory: (u64, u64),
     /// The stack of a session.
     pub stack: usize,
+    /// How long a range has to begin to do what a transaction asks for, in milliseconds. After [`LATE_MS`] more it does
+    /// nothing of it.
+    pub deadline_ms: u64,
     /// What a session does, until the simulator closes it.
     pub body: fn(Remote<P, R>),
 }
@@ -102,8 +123,15 @@ struct Seat<P, R> {
     state: State,
 }
 
-/// Who waits for a request.
-enum Asker {
+/// Who sends a request.
+struct Asker {
+    /// The node it is sent from.
+    node: u32,
+    waits: Waits,
+}
+
+/// Who waits for the answer to a request.
+enum Waits {
     Session(usize, u64, usize),
     /// What goes after it.
     Then(Then),
@@ -130,19 +158,50 @@ pub struct Driver<P, R> {
     xids: XidTable,
     next_xid: u64,
     shipper: Shipper,
+    /// The range whose leader has to hand it over, and to which node.
+    leaving: Option<(GroupId, u32)>,
+    /// When a node last began to hand a range over, by its clock, and in which term it led it.
+    handed: BTreeMap<(u32, GroupId), (Nanos, u64)>,
+    /// What the sessions of each node read outside the cores, and what they have begun to write there.
+    caches: BTreeMap<u32, ViewCache>,
+    holding: Vec<Holding>,
+    /// What they did there.
+    pub by_themselves: ByThemselves,
     /// A session that panicked.
-    pub failed: Option<String>,
+    failed: Option<String>,
     /// The first mark that a session took from a clock far from the true time while most of them had been good.
-    pub strayed: OnceCell<String>,
+    strayed: OnceCell<String>,
+    /// The first leader that handed its range over with something of a transaction only in its memory.
+    forgot: OnceCell<String>,
     /// Most clocks were wrong at once at some moment: they vouch for each other, and the rule of the clocks counts on most of
     /// them being good (005 FR-006).
     most_wrong: bool,
 }
 
+/// How many times the sessions read rows, and wrote or locked them, without the leader of their range.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ByThemselves {
+    /// The reads.
+    pub reads: u64,
+    /// The writes and the locks.
+    pub writes: u64,
+    /// The writes and the locks that went to the leader, by reason.
+    pub asked: BTreeMap<&'static str, u64>,
+}
+
 /// The invariant of the clocks that sessions trust: see [`Driver::strayed`].
-pub const SESSION_CLOCK: &str = "session-clock";
+const SESSION_CLOCK: &str = "session-clock";
+/// That of the leaders that hand their range over: see [`Driver::forgot`].
+const HANDED_OVER: &str = "handed-over";
 /// How far from the true time a clock that gives marks may be: twice what separates two clocks in margin, 125 ms each from the middle.
 const MAX_STRAY_MS: u64 = 500;
+
+/// What the deadline of a request adds to its time: the clocks of two nodes differ by so much, and a leader whose own is
+/// ahead does not refuse what is still waited for.
+const DEADLINE_SKEW_MS: u64 = 2 * MAX_CLOCK_OFFSET_MS.unsigned_abs();
+/// How long after the time of a request is over a range may still do it: its deadline is past it by the clock of who asks,
+/// which may have the mark of another node, and the clock of the leader may be behind, as in the server (009 FR-006).
+pub const LATE_MS: u64 = 3 * DEADLINE_SKEW_MS;
 
 /// The true time, by the clock of nobody.
 fn real_ms(w: &World, node: u32) -> u64 {
@@ -176,10 +235,31 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
             xids: XidTable::default(),
             next_xid: 3,
             shipper: Shipper::new(core),
+            leaving: None,
+            handed: BTreeMap::new(),
+            caches: BTreeMap::new(),
+            holding: Vec::new(),
+            by_themselves: ByThemselves::default(),
             failed: None,
             strayed: OnceCell::new(),
+            forgot: OnceCell::new(),
             most_wrong: false,
         }
+    }
+
+    /// What went wrong in the sessions of a workload or with what they rely on.
+    ///
+    /// # Errors
+    ///
+    /// The first of it.
+    pub fn verdict(&mut self, workload: &'static str) -> Result<(), Violation> {
+        let wrong = |checker, detail: Option<String>| match detail {
+            Some(detail) => Err(Violation::safety(checker, detail)),
+            None => Ok(()),
+        };
+        wrong(workload, self.failed.take())?;
+        wrong(SESSION_CLOCK, self.strayed.take())?;
+        wrong(HANDED_OVER, self.forgot.take())
     }
 
     pub fn start(&mut self, w: &mut World) {
@@ -284,19 +364,66 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
         clock.is_some_and(|(clock, now, wall)| clock.0.is_good(now, wall) && wall > mark.physical)
     }
 
+    /// What a node sends another carries its clock, which the other takes before anything else: the server does so with
+    /// each request and each answer (005 FR-003).
+    fn carry_clock(w: &World, from: u32, to: u32) {
+        if from != to {
+            w.nodes[to as usize].hlc.0.hear(w.nodes[from as usize].hlc.0.peek());
+        }
+    }
+
     fn group(&self, key: &[u8]) -> GroupId {
         if key < self.setup.cut { self.ranges.0 } else { self.ranges.1 }
     }
 
-    /// The node that leads a range, if one is alive.
+    /// The node that leads a range, if one is alive. Of two that say so, as when one is cut off, either.
     fn leader(&self, w: &mut World, g: GroupId) -> Option<u32> {
-        (0..self.nodes).find(|&n| {
-            w.nodes[n as usize].alive
-                && self.hosts.contains_key(&n)
-                && w.cluster_core(n, self.core)
+        let leads = |n: &u32| {
+            w.nodes[*n as usize].alive
+                && self.hosts.contains_key(n)
+                && w.cluster_core(*n, self.core)
                     .and_then(|c| c.status(g))
                     .is_some_and(|s| s.role == teseladb_raft::Role::Leader)
-        })
+        };
+        let leaders: Vec<u32> = (0..self.nodes).filter(leads).collect();
+        match leaders.as_slice() {
+            [] => None,
+            [one] => Some(*one),
+            some => Some(some[w.rng.range(0, some.len() as u64) as usize]),
+        }
+    }
+
+    /// Now and then cuts off the leader of a range that has just been sent something it answers before the others have
+    /// it, or where a session has just written by itself: what it has may be lost with it. No plan of faults hits that
+    /// moment often enough.
+    fn cut_off(&mut self, w: &mut World, g: GroupId) {
+        let in_time = !w.healed && w.heal_at.is_some_and(|heal| w.now() < heal);
+        if !in_time || !w.rng.chance(CUT_OFF) {
+            return;
+        }
+        let Some(a) = self.leader(w, g) else { return };
+        let (now, dur) = (w.now(), Nanos::from_millis(w.rng.range(CUT_OFF_MS.0, CUT_OFF_MS.1)));
+        for b in (0..self.nodes).filter(|b| *b != a) {
+            w.schedule(now, Event::Fault(FaultAction::LinkDown { a, b, dur }));
+        }
+    }
+
+    /// The leader of a range that has to leave hands it over once nothing is only in its memory.
+    fn hand_over(&mut self, w: &mut World) {
+        let Some((g, to)) = self.leaving else { return };
+        let Some(node) = self.leader(w, g).filter(|node| *node != to) else { return };
+        let (now, _) = Self::times(w, node);
+        let host = self.hosts.get_mut(&node).expect("a leader has its host");
+        if !host.may_leave(g, now) {
+            return;
+        }
+        self.leaving = None;
+        w.trace.note(w.now(), &format!("n{node} hands {g:?} over to n{to}"));
+        if let Some(core) = w.cluster_core(node, self.core) {
+            let term = core.status(g).map_or(0, |s| s.hard_state.term);
+            self.handed.insert((node, g), (now, term));
+            core.transfer_leader(g, NodeId(u64::from(to) + 1));
+        }
     }
 
     /// Sends something to the leader of a range.
@@ -316,17 +443,20 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
             self.ready.push_back((asker, Err(RangeError::NotLeader { hint: NodeId(0) })));
             return;
         };
+        Self::carry_clock(w, asker.node, node);
         let (now, wall) = Self::times(w, node);
         let host = self.hosts.get_mut(&node).expect("a leader has its host");
         let core = w.cluster_core(node, self.core).expect("a leader is alive");
         let id = send(host, core, now, wall);
         self.pending.insert((node, id), asker);
+        w.handed((node, self.core), ALARM);
     }
 
     fn send(&mut self, w: &mut World, ask: Ask, wc: WriteConcern, asker: Asker) {
         let g = self.group(&ask.at);
+        let until = self.time(w, asker.node).physical + self.setup.deadline_ms + DEADLINE_SKEW_MS;
         self.submit(w, g, asker, |host, core, now, wall| {
-            host.txn(core, TxnReq { g, op: ask.op, wc }, now, wall)
+            host.txn_until(core, TxnReq { g, op: ask.op, wc }, until, (now, wall))
         });
     }
 
@@ -355,8 +485,11 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
         });
     }
 
-    fn post(&mut self, w: &mut World, asks: Vec<Ask>) {
-        asks.into_iter().for_each(|ask| self.send(w, ask, MAJORITY, Asker::Nobody));
+    /// Sends from a node what nobody waits for.
+    fn post(&mut self, w: &mut World, node: u32, asks: Vec<Ask>) {
+        for ask in asks {
+            self.send(w, ask, MAJORITY, Asker { node, waits: Waits::Nobody });
+        }
     }
 
     fn view(&mut self, number: u64, change: impl FnOnce(&mut SessionView)) {
@@ -371,6 +504,10 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
         self.most_wrong |= most_are_wrong(w);
         if turn == ROUND as usize {
             next_round(w);
+            if self.nodes > 1 && !w.healed && w.rng.chance(HAND_OVER) {
+                let g = [self.ranges.0, self.ranges.1][w.rng.range(0, 2) as usize];
+                self.leaving = Some((g, w.rng.range(0, u64::from(self.nodes)) as u32));
+            }
             self.learn_changes(w);
             for at in 0..self.seats.len() {
                 match self.seats[at].as_ref().map(|s| matches!(s.state, State::Idle)) {
@@ -386,12 +523,20 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
         self.pump(w, script);
     }
 
+    /// Where a new session comes: to any node, and more often to one that leads a range.
+    fn place(&self, w: &mut World) -> u32 {
+        let g = [self.ranges.0, self.ranges.1][w.rng.range(0, 2) as usize];
+        let by_its_leader = w.rng.chance(BY_ITS_LEADER);
+        let leader = if by_its_leader { self.leader(w, g) } else { None };
+        leader.unwrap_or_else(|| w.rng.range(0, u64::from(self.nodes)) as u32)
+    }
+
     /// A new session on some node that is alive.
     fn sit(&mut self, w: &mut World, at: usize, script: &mut dyn Script<P, R>) {
         if self.failed.is_some() {
             return;
         }
-        let node = w.rng.range(0, u64::from(self.nodes)) as u32;
+        let node = self.place(w);
         if !w.nodes[node as usize].alive || !self.hosts.contains_key(&node) {
             return;
         }
@@ -493,14 +638,35 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
                 let until = w.now() + Nanos::from_millis(ms);
                 return self.wait(w, at, State::Sleeping(until), ms);
             }
-            Question::Send(asks) => return self.ask(w, at, asks, MAJORITY),
-            Question::Soon(ask) => return self.ask(w, at, vec![ask], LEADER),
+            Question::Send(asks) => {
+                // The answer of a commit of one entry may be lost with its leader too, whether the others have it or not.
+                let commit = |ask: &&Ask| matches!(&ask.op, TxnOp::Rows(op) if matches!(**op, RowOp::Commit { .. }));
+                let Some(g) = asks.iter().find(commit).map(|ask| self.group(&ask.at)) else {
+                    return self.ask(w, at, asks, MAJORITY);
+                };
+                if !w.healed && w.rng.chance(GIVE_UP) {
+                    self.post(w, node, asks);
+                    // What a session is told when nobody will answer.
+                    return Some(Answered::Done);
+                }
+                let answered = self.ask(w, at, asks, MAJORITY);
+                self.cut_off(w, g);
+                return answered;
+            }
+            Question::Soon(asks) => {
+                let last = asks.last().map(|ask| self.group(&ask.at));
+                let answered = self.ask(w, at, asks, LEADER);
+                if let Some(g) = last {
+                    self.cut_off(w, g);
+                }
+                return answered;
+            }
             Question::PostAfter(ask, then) => {
-                self.send(w, ask, MAJORITY, Asker::Then(then));
+                self.send(w, ask, MAJORITY, Asker { node, waits: Waits::Then(then) });
                 Answered::Done
             }
             Question::Post(asks) => {
-                self.post(w, asks);
+                self.post(w, node, asks);
                 Answered::Done
             }
             Question::Get(keys, read) => {
@@ -510,21 +676,25 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
                 self.seats[at].as_mut()?.state =
                     State::Asking(Kind::Get, keys.iter().map(|_| None).collect());
                 for (slot, key) in keys.into_iter().enumerate() {
-                    let asker = Asker::Session(at, number, slot);
+                    let asker = Asker { node, waits: Waits::Session(at, number, slot) };
                     self.read(w, key, None, (read.clone(), false, None), asker);
                 }
                 return None;
             }
             Question::Scan(start, end, read, limit, backward) => {
+                let how = (limit, backward);
+                if let Some(page) = self.read_here(w, node, (&start, &end), &read, how) {
+                    return Some(Answered::Page(Ok(page)));
+                }
                 self.seats[at].as_mut()?.state =
                     State::Asking(Kind::Scan { limit, backward }, vec![None]);
-                let asker = Asker::Session(at, number, 0);
+                let asker = Asker { node, waits: Waits::Session(at, number, 0) };
                 self.read(w, start, Some((end, limit)), (read, backward, None), asker);
                 return None;
             }
             Question::Changed(start, end, read, since, limit) => {
                 self.seats[at].as_mut()?.state = State::Asking(Kind::Changed, vec![None]);
-                let asker = Asker::Session(at, number, 0);
+                let asker = Asker { node, waits: Waits::Session(at, number, 0) };
                 let how = Some(RowsScan::Changed { since });
                 self.read(w, start, Some((end, limit)), (read, false, how), asker);
                 return None;
@@ -569,7 +739,7 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
                     State::Asking(Kind::Send, keys.iter().map(|_| None).collect());
                 for (slot, key) in keys.into_iter().enumerate() {
                     let g = self.group(&key);
-                    let asker = Asker::Session(at, number, slot);
+                    let asker = Asker { node, waits: Waits::Session(at, number, slot) };
                     self.submit(w, g, asker, |host, core, now, wall| {
                         host.delete(
                             core,
@@ -656,9 +826,10 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
         }
         let seat = self.seats[at].as_mut()?;
         seat.state = State::Asking(Kind::Send, asks.iter().map(|_| None).collect());
-        let number = seat.number;
+        let (number, node) = (seat.number, seat.node);
         for (slot, ask) in asks.into_iter().enumerate() {
-            self.send(w, ask, wc, Asker::Session(at, number, slot));
+            let waits = Waits::Session(at, number, slot);
+            self.send_or_hold(w, ask, wc, Asker { node, waits });
         }
         None
     }
@@ -671,10 +842,10 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
         answer: Answer,
         script: &mut dyn Script<P, R>,
     ) {
-        let (at, number, slot) = match asker {
-            Asker::Nobody => return,
-            Asker::Then(then) => return self.post(w, then(answer)),
-            Asker::Session(at, number, slot) => (at, number, slot),
+        let (at, number, slot) = match asker.waits {
+            Waits::Nobody => return,
+            Waits::Then(then) => return self.post(w, asker.node, then(answer)),
+            Waits::Session(at, number, slot) => (at, number, slot),
         };
         let Some(seat) = self.seats[at].as_mut().filter(|s| s.number == number) else { return };
         let State::Asking(_, answers) = &mut seat.state else { return };
@@ -691,8 +862,14 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
 
     /// Delivers the answers of the ranges and wakes those whose time has come.
     pub fn pump(&mut self, w: &mut World, script: &mut dyn Script<P, R>) {
+        // Before a leader hears of what was applied: the sessions of its node do not wait for it.
+        self.hold(w);
+        for (node, core, op, r) in std::mem::take(&mut w.events) {
+            self.done(w, (node, core), op, r);
+        }
         self.most_wrong |= most_are_wrong(w);
         self.shipper.step(w);
+        self.hand_over(w);
         for node in 0..self.nodes {
             if !w.nodes[node as usize].alive {
                 continue;
@@ -703,11 +880,21 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
             host.poll(core, now, wall);
             host.follow_state(core);
             let _ = host.take_checksum_reports();
+            for lost in host.take_lost_rows() {
+                w.trace.note(w.now(), &format!("n{node} loses {lost:?}"));
+                // One that led again later was asked for nothing.
+                let handed = self.handed.get(&(node, lost.range));
+                if handed.is_some_and(|(at, term)| now < *at + LEAVING && *term == lost.term) {
+                    let _ = self.forgot.set(format!("n{node} handed a range over with {lost:?}"));
+                }
+            }
             for (req, r) in host.take_replies() {
                 if let Some(asker) = self.pending.remove(&(node, req)) {
+                    Self::carry_clock(w, node, asker.node);
                     self.ready.push_back((asker, r));
                 }
             }
+            w.settle(node, self.core);
         }
         for at in 0..self.seats.len() {
             let due = self.seats[at].as_ref().and_then(|s| match &s.state {
@@ -732,12 +919,13 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
     fn aside(&mut self, w: &mut World, at: usize, script: &mut dyn Script<P, R>) {
         let idle = self.seats[at].as_ref().filter(|s| matches!(s.state, State::Idle));
         let Some(known) = idle.and_then(|s| self.known.get(&s.node)) else { return };
-        if let Some(plan) = script.aside(w, at, &|database| known.changes(database).count) {
+        if let Some(plan) = script.aside(w, at, &|database| known.changes(database)) {
             self.answer(w, at, Answered::Plan(plan), script);
         }
     }
 
-    pub fn on_done(
+    /// An operation of a core ended.
+    fn done(
         &mut self,
         w: &mut World,
         (node, core): (u32, u16),
@@ -747,15 +935,23 @@ impl<P: Send + 'static, R: Send + 'static> Driver<P, R> {
         if core != self.core {
             return;
         }
+        let now = w.local(node);
         let Some(host) = self.hosts.get_mut(&node) else { return };
         // The core answered before it froze, if it is frozen now: the answer is not lost.
         let Some(c) = w.paused_core(node, core) else { return };
         host.on_done(c, op, r);
+        // As the server does: whoever waited for it goes on at once, unless the core is frozen.
+        if let Some(c) = w.cluster_core(node, core) {
+            host.go_on(c, now, crate::workloads::GO_ON_MOST);
+        }
     }
 
     /// A node crashes with its sessions; what others had in flight there gets an uncertain answer.
     pub fn on_crash(&mut self, w: &mut World, node: u32, script: &mut dyn Script<P, R>) {
         self.hosts.remove(&node);
+        self.caches.remove(&node);
+        self.holding.retain(|h| h.asker.node != node);
+        self.handed.retain(|(n, _), _| *n != node);
         self.known.remove(&node);
         self.gone.insert(node, micros(w, node));
         self.shipper.on_crash(node);

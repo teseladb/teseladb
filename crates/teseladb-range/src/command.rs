@@ -70,6 +70,8 @@ pub const KIND_LOCK_ROWS: u16 = 33;
 pub const KIND_RELEASE_LOCKS: u16 = 34;
 /// `kind` of a [`Command::Rows`] that writes values with their order.
 pub const KIND_PUT_ROWS: u16 = 35;
+/// `kind` of a [`Command::Rows`] that commits its transaction.
+pub const KIND_COMMIT_ROWS: u16 = 39;
 /// `kind` of a [`Command::EndTxn`] whose record has the orders its transaction undid.
 pub const KIND_END_ROWS: u16 = 36;
 /// `kind` of a [`Command::EndTxn`] whose record is of a prepared transaction.
@@ -286,7 +288,7 @@ pub struct Resolution {
 }
 
 /// What a [`Command::Rows`] does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowsKind {
     /// Locks.
     Lock,
@@ -294,6 +296,8 @@ pub enum RowsKind {
     Release,
     /// Writes values.
     Put,
+    /// Writes the values of a transaction that commits with the entry, at its mark (`spec/tla/KeptWrites.tla`).
+    Commit(crate::rows::Done),
 }
 
 /// A command of a range.
@@ -586,6 +590,7 @@ impl Command {
             Command::Rows { kind: RowsKind::Lock, .. } => KIND_LOCK_ROWS,
             Command::Rows { kind: RowsKind::Release, .. } => KIND_RELEASE_LOCKS,
             Command::Rows { kind: RowsKind::Put, .. } => KIND_PUT_ROWS,
+            Command::Rows { kind: RowsKind::Commit(_), .. } => KIND_COMMIT_ROWS,
             Command::SequenceReserve { .. } => KIND_SEQUENCE_RESERVE,
             Command::ResolveIntents { docs: Some(d), .. } if sized(d) => KIND_RESOLVE_INTENTS_SIZED,
             Command::ResolveIntents { docs: Some(_), .. } => KIND_RESOLVE_INTENTS_COUNTED,
@@ -619,6 +624,7 @@ impl Command {
             KIND_LOCK_ROWS
             | KIND_RELEASE_LOCKS
             | KIND_PUT_ROWS
+            | KIND_COMMIT_ROWS
             | KIND_END_ROWS
             | KIND_PREPARE_TXN
             | KIND_SEQUENCE_RESERVE => FORMAT_ROWS,

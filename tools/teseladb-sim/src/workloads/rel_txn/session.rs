@@ -230,8 +230,11 @@ impl Conn {
             Ok(()) => fate,
             Err(e) => {
                 self.why = Some(format!("{:?} at the end: {}", e.code, e.message));
-                let _ = txns.rollback(s);
-                Conn::fate(&e)
+                // One that is undone without a complaint did not commit, whatever its commit said.
+                match txns.rollback(s) {
+                    Ok(()) if fate == Fate::Committed => Fate::Aborted,
+                    _ => Conn::fate(&e),
+                }
             }
         }
     }

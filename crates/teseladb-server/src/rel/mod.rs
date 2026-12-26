@@ -4,14 +4,18 @@
 //! What the sessions of the node leave for the others is behind one lock, which a shard takes for an instant and never
 //! while it waits. Each shard has the services of its sessions ([`side::Side`]).
 
+pub(crate) mod asked;
 pub(crate) mod audit;
 mod cluster;
+pub(crate) mod commits;
 mod config;
 mod conn;
 mod crew;
 mod dial;
 mod first_password;
+pub(crate) mod here;
 pub mod identity;
+mod joins;
 mod listener;
 mod models;
 mod network;
@@ -123,6 +127,8 @@ impl Reach for Handle {
 /// What the shards of the node share.
 pub struct RelNode {
     handle: NodeHandle,
+    /// What tells this time that the node runs from every other: what the others left is of nobody.
+    run: u64,
     presence: Arc<NodePresence>,
     tls: Option<TlsPort>,
     access: Access,
@@ -215,6 +221,7 @@ impl RelNode {
             sessions: Mutex::new(Sessions::new(handle.node.0, first)),
             root: teseladb_keys::rel::TableSpace { database: 0, table: TABLE }.prefix(),
             handle,
+            run: u64::from_le_bytes(random()),
             presence,
             tls,
             access,

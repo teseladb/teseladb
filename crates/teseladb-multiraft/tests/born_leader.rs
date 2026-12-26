@@ -57,6 +57,8 @@ fn cut_with_followers_late(late: u32) -> (NodeId, Option<(NodeId, u32)>) {
     c.settle();
     for _ in 0..100 {
         if let Some(n) = born_leader(&c) {
+            let term = c.nodes[&n].core.status(BORN).unwrap().hard_state.term;
+            assert_eq!(term, 1, "followers {late} ticks late: it asked for votes in one term");
             return (l, Some((n, ticks)));
         }
         c.tick();

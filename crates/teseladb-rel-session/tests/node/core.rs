@@ -11,6 +11,7 @@ use teseladb_rel_core::services::Isolation;
 use teseladb_rel_core::{CacheId, Datum, Oid, SqlError, SqlResult};
 use teseladb_rel_session::channel::{Arrived, Moment, Port};
 use teseladb_rel_session::encoding::{Encoding, to_client, to_server};
+use teseladb_rel_session::node::leases::Seat;
 use teseladb_rel_session::wiring::{Core, Place};
 use teseladb_sqlwire::rel::frame::Message;
 
@@ -157,7 +158,7 @@ pub fn core_of(cluster: &Rc<TestCluster>, initial: &Initial, nodes: &Nodes) -> C
     let place = Place {
         cluster: cluster.clone(),
         peers: Rc::new(nodes.clone()),
-        holder: (nodes.1 as u64 + 1) << 16,
+        seat: Seat { holder: (nodes.1 as u64 + 1) << 16, run: 1 },
         root: [ROOT, b"~"].concat(),
         files: ServerFiles::default(),
         programs: ServerPrograms::default(),

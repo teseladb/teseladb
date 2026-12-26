@@ -62,6 +62,25 @@ impl Cluster {
 
     /// The range on `nodes` voters.
     pub fn of(nodes: u64, lsm: LsmConfig, pending: usize) -> Cluster {
+        Cluster::of_span(nodes, lsm, pending, (START, END))
+    }
+
+    /// The range on three voters over other keys.
+    pub fn over(span: (&[u8], &[u8])) -> Cluster {
+        Cluster::of_span(
+            3,
+            LsmConfig { dir: "core-00/lsm".into(), ..LsmConfig::default() },
+            1024,
+            span,
+        )
+    }
+
+    fn of_span(
+        nodes: u64,
+        lsm: LsmConfig,
+        pending: usize,
+        (start, end): (&[u8], &[u8]),
+    ) -> Cluster {
         let mut c = Cluster {
             nodes: BTreeMap::new(),
             now: Nanos::ZERO,
@@ -83,11 +102,13 @@ impl Cluster {
             };
             let mut core = MultiRaftCore::new(cfg, store, i);
             let l = Rc::new(RefCell::new(Lsm::recover(&lsm, &mut disk).unwrap().0));
-            let sm = RangeSm::open(G, START.to_vec(), END.to_vec(), l.clone(), &mut disk).unwrap();
+            let mut sm =
+                RangeSm::open(G, start.to_vec(), end.to_vec(), l.clone(), &mut disk).unwrap();
+            sm.set_core(0);
             core.create_group(GroupDesc { group: G, voters: voters.clone(), learners: vec![] }, sm)
                 .unwrap();
             let mut host = RangeHost::new(l, clock.clone());
-            host.add_range(G, START.to_vec(), END.to_vec());
+            host.add_range(G, start.to_vec(), end.to_vec());
             let node = Node { disk, core, host, replies: vec![], rolled: vec![], clock };
             c.nodes.insert(id(i), node);
         }

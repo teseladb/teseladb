@@ -5,16 +5,16 @@ use std::rc::Rc;
 use teseladb_hlc::Hlc;
 use teseladb_range::changed::{ChangedPage, Since};
 use teseladb_range::host::{RangeError, Reply, TxnOp};
-use teseladb_range::intents::{TxnId, TxnStatus, pred, record_key};
+use teseladb_range::intents::{IntentOwner, TxnId, TxnStatus, pred, record_key};
 use teseladb_range::push::Known;
 use teseladb_range::pushdown::{self, Program, Room};
-use teseladb_range::rows::{Peeked, RowEnd, RowOp, RowReply, sequence};
+use teseladb_range::rows::{Holder, LockMode, Peeked, RowEnd, RowOp, RowReply, sequence};
 use teseladb_rel_core::error::{SqlError, SqlResult};
 
 use super::ids::{txn_id, xid_of};
 use super::write::{Name, counted};
-use super::{Client, Mark, TRIES, again, failed, unexpected};
-use crate::port::{Cluster, Pieces, Read};
+use super::{Client, KEYS, Mark, TRIES, again, failed, unexpected};
+use crate::port::{Ask, Cluster, Pieces, Read};
 
 /// A value read, with the write that left it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,11 +52,13 @@ impl Client {
     /// Learns what stopped a read at a mark.
     fn unstop(&mut self, mark: &Mark, at: &[u8], e: RangeError) -> SqlResult<Stop> {
         match e {
-            RangeError::ReadIntent { owner, .. } => {
-                let r = self.push_above(owner.txn, mark.ts())?;
-                if r.status.is_final() {
-                    // Whoever comes after does not find it.
-                    self.clean(&r, vec![owner.key]);
+            RangeError::ReadIntent { owners, .. } => {
+                let txns: Vec<TxnId> = owners.iter().map(|o| o.txn).collect();
+                for (r, owner) in self.push_all_above(&txns, mark.ts())?.iter().zip(owners) {
+                    if r.status.is_final() {
+                        // Whoever comes after does not find it.
+                        self.clean(r, vec![owner.key]);
+                    }
                 }
                 Ok(Stop::Again)
             }
@@ -85,10 +87,14 @@ impl Client {
         let _ = self.release_keys(r.txn, &end, &keys);
     }
 
-    fn read_at(&mut self, mark: &Mark, seen: Option<u32>) -> Read {
+    /// A read at a mark; with `elsewhere`, of keys where this transaction has nothing. One that reads for another does not
+    /// know where that one wrote.
+    fn read_at(&mut self, mark: &Mark, seen: Option<u32>, elsewhere: bool) -> Read {
         self.look_from(mark.ts());
         let uncertain_to = Some(mark.uncertain_to.get()).filter(|to| *to > mark.ts());
-        Read { ts: mark.ts(), uncertain_to, view: self.view(seen) }
+        let mut view = self.view(seen);
+        view.rows.elsewhere = elsewhere && self.own.is_some();
+        Read { ts: mark.ts(), uncertain_to, view }
     }
 
     /// Notes what a read at a mark found out, for when it has to be validated.
@@ -105,8 +111,24 @@ impl Client {
         seen: Option<u32>,
         keys: &[Vec<u8>],
     ) -> SqlResult<Vec<Option<Value>>> {
-        let found = self.stored(mark, seen, keys)?;
-        found.into_iter().map(|v| v.map(|bytes| value(&bytes, None)).transpose()).collect()
+        let mut out = vec![None; keys.len()];
+        let (mut left, mut places) = (Vec::new(), Vec::new());
+        for (at, key) in keys.iter().enumerate() {
+            match self.own_flying(key, seen)? {
+                Some(own) => {
+                    mark.reads.borrow_mut().key(key);
+                    out[at] = own;
+                }
+                None => {
+                    left.push(key.clone());
+                    places.push(at);
+                }
+            }
+        }
+        for (at, found) in places.into_iter().zip(self.stored(mark, seen, &left)?) {
+            out[at] = found.map(|bytes| value(&bytes, None)).transpose()?;
+        }
+        Ok(out)
     }
 
     /// What some counters have at a mark, or a little more: what the log has, which goes ahead of the numbers given.
@@ -135,7 +157,8 @@ impl Client {
         let mut tries = 0;
         while !left.is_empty() {
             let part = self.by_range(&left)?.first().map_or(left.len(), |p| p.end);
-            let read = self.read_at(mark, seen);
+            let elsewhere = !left[..part].iter().any(|key| self.has_touched(key));
+            let read = self.read_at(mark, seen, elsewhere);
             match self.cluster.get(&left[..part], &read)? {
                 Ok(values) => {
                     left.drain(..part).for_each(|k| mark.reads.borrow_mut().key(&k));
@@ -175,14 +198,16 @@ impl Client {
     ) -> SqlResult<Rows> {
         for _ in 0..TRIES {
             let (from, to, more) = self.first_part(start, end, backward)?;
-            let read = self.read_at(mark, seen);
-            let (rows, next) = match self.cluster.scan((&from, &to), &read, limit, backward)? {
+            let elsewhere = !self.has_touched_in((&from, &to));
+            let read = self.read_at(mark, seen, elsewhere);
+            let page = match self.cluster.scan((&from, &to), &read, limit, backward)? {
                 Ok(page) => page,
                 Err(e) => {
                     self.unstop(mark, &from, e)?;
                     continue;
                 }
             };
+            let (rows, next) = self.with_flying(page, (&from, &to), seen, (limit, backward));
             // What was looked at: up to where it goes on, or all of the part.
             let looked = match (&next, backward) {
                 (None, _) => (from.clone(), to.clone()),
@@ -209,7 +234,9 @@ impl Client {
     ) -> SqlResult<Option<(T, Option<Vec<u8>>)>> {
         for _ in 0..TRIES {
             let (from, to, more) = self.first_part(start, end, false)?;
-            let read = self.read_at(mark, seen);
+            self.land_in((&from, &to), seen)?;
+            let elsewhere = !self.has_touched_in((&from, &to));
+            let read = self.read_at(mark, seen, elsewhere);
             let (found, next) = match ask(&*self.cluster, (&from, &to), &read)? {
                 None => return Ok(None),
                 Some(Ok(part)) => part,
@@ -313,6 +340,10 @@ impl Client {
         limit: u32,
         dirty: bool,
     ) -> SqlResult<Rows> {
+        if let Some(own) = self.own_flying_in((start, end))? {
+            self.go_on()?;
+            return Ok((own.map(|v| (start.to_vec(), v)).into_iter().collect(), None));
+        }
         let (keys, next) = self.peek((start, end), limit)?;
         self.go_on()?;
         let mut rows = Vec::with_capacity(keys.len());
@@ -323,6 +354,25 @@ impl Client {
             }
         }
         Ok((rows, next))
+    }
+
+    /// Takes away what the transaction that stops a read of an interval of one range left from there to its end, if it ended or
+    /// has said nothing for too long: whether it did.
+    pub(crate) fn take_left(&mut self, owner: &IntentOwner, end: &[u8]) -> SqlResult<bool> {
+        let op = RowOp::Peek { span: (owner.key.clone(), end.to_vec()), limit: KEYS as u32 };
+        let ask = Ask { at: owner.key.clone(), op: TxnOp::Rows(Box::new(op)) };
+        // Whoever reads tries again what the range could not do.
+        let Some(Ok(Reply::Rows(there))) = self.cluster.send(vec![ask])?.pop() else {
+            return Ok(false);
+        };
+        let RowReply::Peeked(there, _) = *there else { return Ok(false) };
+        let is_its = |p: &Peeked| {
+            p.writing.as_ref().is_some_and(|w| w.0 == owner.txn)
+                || p.locks.iter().any(|l| l.txn == owner.txn)
+        };
+        let batch: Vec<Vec<u8>> = there.into_iter().filter(is_its).map(|p| p.key).collect();
+        let holder = Holder { txn: owner.txn, mode: LockMode::Update, ts: owner.ts, ahead: false };
+        Ok(self.cleaned((&owner.key, &batch), &[holder])? > 0)
     }
 
     /// Some keys of an interval as they are, `limit` at most, and where to go on.
@@ -396,11 +446,19 @@ impl Client {
 
     /// How the transaction of a number ended; `None` when it has not, or nothing is known of it any more.
     pub fn outcome(&mut self, xid: u64) -> SqlResult<Option<bool>> {
-        Ok(match self.state_of(txn_id(xid))? {
-            Known::Pushed => None,
-            Known::Committed(_) => Some(true),
-            Known::Aborted => Some(false),
-        })
+        let txn = txn_id(xid);
+        if let Some(Known::Committed(_)) = self.known.get(&txn) {
+            return Ok(Some(true));
+        }
+        match self.record_now(txn)?.map(|r| r.status) {
+            Some(TxnStatus::Committed) => Ok(Some(true)),
+            Some(TxnStatus::Pending) => Ok(None),
+            // One that commits with one entry has no record of its own: who met it may have left one.
+            other => Ok(match self.decided_somewhere(txn)? {
+                Some(_) => Some(true),
+                None => other.map(|_| false),
+            }),
+        }
     }
 
     /// The mark of the newest thing it wrote.

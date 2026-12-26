@@ -785,19 +785,14 @@ impl Net {
         !self.events.is_empty()
     }
 
-    /// Delivers what was read on open connections (before the turn's clock, as the reads of a
-    /// poller came first) and closes those that ended. Returns whether there was any.
-    pub(crate) fn read<L: CoreLogic>(&mut self, logic: &mut L, now: Nanos) -> bool {
-        let mut worked = false;
+    /// Delivers what was read on open connections, which goes before the rest of the turn's work, as
+    /// the reads of a poller came first, and closes those that ended.
+    pub(crate) fn read<L: CoreLogic>(&mut self, logic: &mut L, now: Nanos) {
         let mut rest = VecDeque::new();
         while let Some(ev) = self.events.pop_front() {
             match ev {
-                NetEvent::Data(token, buf) => {
-                    worked = true;
-                    self.on_data(token, buf.as_slice(), logic, now);
-                }
+                NetEvent::Data(token, buf) => self.on_data(token, buf.as_slice(), logic, now),
                 NetEvent::Closed(token, why) => {
-                    worked = true;
                     if self.conns.contains_key(&token) {
                         self.close(token, why, logic);
                     }
@@ -806,12 +801,6 @@ impl Net {
             }
         }
         self.events = rest;
-        worked
-    }
-
-    /// Whether events that come after the turn's clock wait.
-    pub(crate) fn has_inputs(&self) -> bool {
-        !self.events.is_empty()
     }
 
     /// Takes the dials, accepted and relayed connections that arrived, in order.

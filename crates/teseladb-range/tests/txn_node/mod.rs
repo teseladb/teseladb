@@ -88,35 +88,51 @@ impl Node {
         n
     }
 
+    /// Another range of the core, which this replica leads on its own too.
+    pub fn add_range(&mut self, g: GroupId, (start, end): (&[u8], &[u8])) {
+        let lsm = self.host.lsm().clone();
+        let mut sm = RangeSm::open(g, start.to_vec(), end.to_vec(), lsm, &mut self.disk).unwrap();
+        sm.set_core(0);
+        let desc = GroupDesc { group: g, voters: vec![NodeId(1)], learners: vec![] };
+        self.core.create_group(desc, sm).unwrap();
+        self.host.add_range(g, start.to_vec(), end.to_vec());
+        self.settle();
+    }
+
     pub fn wall(&self) -> u64 {
         WALL + self.now.0 / 1_000_000
     }
 
     pub fn settle(&mut self) {
         for _ in 0..10_000 {
-            let mut moved = false;
             self.now = self.now + Nanos::from_millis(1);
-            let (now, wall) = (self.now, self.wall());
-            self.core.on_tick(now, wall);
-            while let Some(op) = self.core.poll_io(now) {
-                let done = teseladb_raftlog::Disk::execute(&mut self.disk, op);
-                self.core.on_io_done(done, now);
-                moved = true;
-            }
-            let c = self.host.lsm().borrow_mut().run_io(&mut self.disk, now);
-            moved |= !c.flushed.is_empty();
-            for (op, r) in self.core.drain_actions().done {
-                moved |= self.host.on_done(&mut self.core, op, r);
-            }
-            moved |= self.host.poll(&mut self.core, now, wall);
-            let replies = self.host.take_replies();
-            moved |= !replies.is_empty();
-            self.replies.extend(replies);
-            if !moved {
+            self.core.on_tick(self.now, self.wall());
+            if !self.turn() {
                 return;
             }
         }
         panic!("the node never settled");
+    }
+
+    /// One round of everything at the time it is: whether something moved.
+    pub fn turn(&mut self) -> bool {
+        let mut moved = false;
+        let (now, wall) = (self.now, self.wall());
+        while let Some(op) = self.core.poll_io(now) {
+            let done = teseladb_raftlog::Disk::execute(&mut self.disk, op);
+            self.core.on_io_done(done, now);
+            moved = true;
+        }
+        let c = self.host.lsm().borrow_mut().run_io(&mut self.disk, now);
+        moved |= !c.flushed.is_empty();
+        for (op, r) in self.core.drain_actions().done {
+            moved |= self.host.on_done(&mut self.core, op, r);
+        }
+        moved |= self.host.poll(&mut self.core, now, wall);
+        let replies = self.host.take_replies();
+        moved |= !replies.is_empty();
+        self.replies.extend(replies);
+        moved
     }
 
     /// Sends `op` and settles: its answer.

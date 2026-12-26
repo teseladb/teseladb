@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use teseladb_rel_core::array::Array;
 use teseladb_rel_core::services::Direction;
-use teseladb_rel_core::{Datum, Oid, Row, Session, SqlError, SqlResult, states};
+use teseladb_rel_core::{Datum, HashMap, Oid, Row, Session, SqlError, SqlResult, states};
 use teseladb_rel_nodes::{Bitmapset, BoolExprType, Node, SubLinkType, SubPlan};
 
 use super::compile::int_list;
@@ -13,8 +13,10 @@ use super::{Context, Env, Program, Projection};
 use crate::hash::TupleTable;
 use crate::lookup::{Site, hash_functions, operator_function, same_side_operators};
 use crate::node::PlanNode;
+use crate::rows::{bytes_of, hash_mem};
 use crate::state::{EState, ParamExec, set_of};
 use crate::typing::need;
+use crate::volatile::plan_changes;
 
 /// A subquery ready to run many times.
 pub(super) struct SubRun {
@@ -26,6 +28,72 @@ pub(super) struct SubRun {
     given: Bitmapset,
     test: Option<Program>,
     hashed: Option<Hashed>,
+    memo: Option<Memo>,
+}
+
+/// The value a subquery gave for each value of its parameters, while they fit. The reference runs it for every row.
+struct Memo {
+    /// The parameters it is given, in order, and those it takes from above, which hold for all that is kept.
+    given: Vec<i32>,
+    above: Bitmapset,
+    /// How many times a parameter had changed when it was last looked at.
+    looked: u64,
+    values: HashMap<Vec<u8>, Option<Datum>>,
+    used: usize,
+    hits: u64,
+}
+
+/// What an entry of a memo takes besides its bytes.
+const MEMO_ENTRY: usize = 64;
+
+impl Memo {
+    /// For a subquery that is one value, whose rows depend on nothing but its parameters.
+    fn new(s: &mut Session, es: &EState, n: &SubPlan) -> SqlResult<Option<Memo>> {
+        use SubLinkType as L;
+        let one = matches!(n.sub_link_type, L::ExprSublink | L::ExistsSublink | L::ArraySublink);
+        if !one || n.par_param.is_empty() {
+            return Ok(None);
+        }
+        let plans = &es.stmt.subplans;
+        let plan =
+            plans.get((n.plan_id as usize).wrapping_sub(1)).and_then(|p| Some((p, p.plan()?)));
+        let Some((node, plan)) = plan else { return Ok(None) };
+        // One that its plan does not say it reads would not be looked at.
+        if plan.ext_param.is_empty() || plan_changes(s, plans, node)? {
+            return Ok(None);
+        }
+        Ok(Some(Memo {
+            above: plan.ext_param.difference(&set_of(&n.par_param)),
+            given: int_list(&n.par_param)?,
+            looked: es.clock(),
+            values: HashMap::default(),
+            used: 0,
+            hits: 0,
+        }))
+    }
+
+    /// What it is looked for by, once what does not hold any more is gone.
+    fn key(&mut self, s: &mut Session, es: &Rc<EState>) -> SqlResult<Vec<u8>> {
+        if !es.changed(self.looked, &self.above).is_empty() {
+            self.values.clear();
+            self.used = 0;
+        }
+        self.looked = es.clock();
+        let values = self.given.iter().map(|id| es.param(s, *id)).collect::<SqlResult<_>>()?;
+        Ok(bytes_of(&Row(values)))
+    }
+
+    /// Keeps a value if it fits; `false` once there is no more room and what is kept is seldom asked for.
+    fn keep(&mut self, limit: usize, key: Vec<u8>, value: &Option<Datum>) -> bool {
+        let of_value = if let Some(Datum::Bytes(bytes)) = value { bytes.len() } else { 0 };
+        let more = MEMO_ENTRY + key.len() + of_value;
+        if self.used + more > limit {
+            return self.hits >= self.values.len() as u64;
+        }
+        self.used += more;
+        self.values.insert(key, value.clone());
+        true
+    }
 }
 
 /// The rows of a subquery kept to look for equal ones.
@@ -91,6 +159,7 @@ impl SubRun {
             given: set_of(&n.par_param),
             test: Program::option(s, env, n.testexpr.as_ref())?,
             hashed: if n.use_hash_table { Some(Hashed::new(s, env, n)?) } else { None },
+            memo: Memo::new(s, env.es, n)?,
             plan: Rc::new(n.clone()),
         })
     }
@@ -100,8 +169,27 @@ impl SubRun {
         s.check()?;
         match &mut self.hashed {
             Some(hashed) => hashed.run(s, cx, &self.node, &self.params),
-            None => self.scan(s, cx),
+            None => self.recall(s, cx),
         }
+    }
+
+    /// The value it gave for the same parameters, or a new one.
+    fn recall(&mut self, s: &mut Session, cx: &Context<'_>) -> SqlResult<Option<Datum>> {
+        let es = cx.es;
+        // A second look at a changed row reads other rows, and what a statement calls may change what a function reads.
+        let holds = es.recheck.borrow().is_none() && !es.calls_out.get();
+        let Some(memo) = self.memo.as_mut().filter(|_| holds) else { return self.scan(s, cx) };
+        let key = memo.key(s, es)?;
+        if let Some(value) = memo.values.get(&key) {
+            memo.hits += 1;
+            return Ok(value.clone());
+        }
+        let value = self.scan(s, cx)?;
+        let limit = hash_mem(s);
+        if self.memo.as_mut().is_some_and(|memo| !memo.keep(limit, key, &value)) {
+            self.memo = None;
+        }
+        Ok(value)
     }
 
     fn scan(&mut self, s: &mut Session, cx: &Context<'_>) -> SqlResult<Option<Datum>> {

@@ -33,7 +33,7 @@ impl Writer {
             return Ok(None);
         }
         let Ran::Done(version) = self.run(s, plan)? else { return Ok(None) };
-        self.count(s, changes.len())?;
+        self.count(changes.len())?;
         Ok(Some(keys.iter().map(|key| row_id(version, key)).collect()))
     }
 

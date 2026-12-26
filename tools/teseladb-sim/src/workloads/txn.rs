@@ -41,6 +41,8 @@ pub const CUT: &[u8] = b"\x01m";
 const END: &[u8] = b"\x03";
 /// Value type of a transaction's write.
 const VALUE_TYPE: u8 = 1;
+/// The turn that no client has: that of the answers of the ranges.
+const ANSWERS: u32 = u32::MAX;
 const MAJORITY: WriteConcern = WriteConcern { w: W::Majority, j: true };
 /// One step of a client's transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -398,6 +400,7 @@ impl TxnDriver {
         let c = w.cluster_core(node, self.core).expect("alive");
         let id = host.txn(c, TxnReq { g, op, wc: MAJORITY }, now, wall);
         self.pending.insert((node, id), asker);
+        w.handed((node, self.core), ANSWERS);
         None
     }
 
@@ -433,6 +436,7 @@ impl TxnDriver {
         let core = w.cluster_core(node, self.core).expect("alive");
         let id = host.read_with(core, spec, now, wall);
         self.pending.insert((node, id), Asker::Read(client));
+        w.handed((node, self.core), ANSWERS);
         None
     }
 
@@ -454,6 +458,7 @@ impl TxnDriver {
         let req = WriteReq { g, keys: vec![key], m, dedup: None, wc: MAJORITY };
         let id = host.mutate(core, req, now, wall);
         self.pending.insert((node, id), Asker::Touch(client));
+        w.handed((node, self.core), ANSWERS);
         None
     }
 
@@ -694,7 +699,9 @@ impl TxnDriver {
                 c.waiting = Waiting::Nothing;
                 self.advance(w, client, script);
             }
-            Err(RangeError::ReadIntent { owner, .. }) => {
+            Err(RangeError::ReadIntent { owners, .. }) => {
+                // One key has one intent of others.
+                let owner = owners.into_iter().next().expect("the owner of an intent");
                 c.waiting = Waiting::Push(key);
                 let op = push_for(&owner, c.coord.read_ts());
                 let g = self.route().range_of(&owner.record_key).expect("every key has a range");
@@ -736,6 +743,9 @@ impl TxnDriver {
 
     /// Delivers the hosts' answers and lets the coordinators beat.
     pub fn pump(&mut self, w: &mut World, script: &mut dyn Script) {
+        for (node, core, op, r) in std::mem::take(&mut w.events) {
+            self.done(w, (node, core), op, r);
+        }
         self.watch_clocks(w);
         self.shipper.step(w);
         for node in 0..self.nodes {
@@ -754,6 +764,7 @@ impl TxnDriver {
                     self.answer(w, asker, r, script);
                 }
             }
+            w.settle(node, core);
         }
         self.step_recoveries(w);
         self.reap(w);
@@ -770,7 +781,7 @@ impl TxnDriver {
     }
 
     /// A core's operation finished.
-    pub fn on_done(
+    fn done(
         &mut self,
         w: &mut World,
         (node, core): (u32, u16),
@@ -780,10 +791,15 @@ impl TxnDriver {
         if core != self.core {
             return;
         }
+        let now = w.local(node);
         let Some(host) = self.hosts.get_mut(&node) else { return };
         // The core answered before it froze, if it is frozen now: the answer is not lost.
         let Some(c) = w.paused_core(node, core) else { return };
         host.on_done(c, op, r);
+        // As the server does: whoever waited for it goes on at once, unless the core is frozen.
+        if let Some(c) = w.cluster_core(node, core) {
+            host.go_on(c, now, crate::workloads::GO_ON_MOST);
+        }
     }
 
     /// A node crashes: what it had in flight gets an uncertain answer.
@@ -829,6 +845,7 @@ impl TxnDriver {
         let core = w.cluster_core(node, self.core).expect("alive");
         let id = host.read_with(core, spec, now, wall);
         self.pending.insert((node, id), Asker::ReapScan);
+        w.handed((node, self.core), ANSWERS);
     }
 
     /// The records read: the reaper looks at them at the reading node's clock.
@@ -991,6 +1008,9 @@ impl<S: Script> Workload for TxnWorkload<S> {
     }
 
     fn on_client(&mut self, w: &mut World, client: u32) {
+        if client == ANSWERS {
+            return self.driver.pump(w, &mut self.script);
+        }
         if !self.driver.busy(client) {
             let steps = self.script.plan(w, client);
             self.driver.begin(w, client, steps);
@@ -1000,9 +1020,6 @@ impl<S: Script> Workload for TxnWorkload<S> {
     }
 
     fn on_completions(&mut self, w: &mut World, _node: u32, _core: u16, _c: Completions) {
-        for (node, core, op, r) in std::mem::take(&mut w.events) {
-            self.driver.on_done(w, (node, core), op, r);
-        }
         self.driver.pump(w, &mut self.script);
     }
 
@@ -1159,11 +1176,11 @@ mod tests {
     #[test]
     fn completions_of_other_cores_lost_hosts_and_crashed_nodes_are_dropped() {
         let (mut w, mut d) = setup();
-        d.on_done(&mut w, (0, 1), OpId(1), Err(OpError::GroupNotFound));
+        d.done(&mut w, (0, 1), OpId(1), Err(OpError::GroupNotFound));
         d.hosts.remove(&1);
-        d.on_done(&mut w, (1, 0), OpId(1), Err(OpError::GroupNotFound));
+        d.done(&mut w, (1, 0), OpId(1), Err(OpError::GroupNotFound));
         w.crash_node(2);
-        d.on_done(&mut w, (2, 0), OpId(1), Err(OpError::GroupNotFound));
+        d.done(&mut w, (2, 0), OpId(1), Err(OpError::GroupNotFound));
         // A live node without its host is skipped by the pump.
         let mut s = Quiet::default();
         d.pump(&mut w, &mut s);

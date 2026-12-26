@@ -51,7 +51,7 @@ pub enum Command {
 /// Usage.
 pub const USAGE: &str = "\
 usage: teseladb-sim [--seeds <n> | --seed <s>] [--start <s>] [--jobs <n>] [--plan none|light|default|heavy]
-                    [--fault-rate <pct>] [--workload <name>|all] [--nodes 3|5|7] [--cores 1..4]
+                    [--fault-rate <pct>] [--workload <name>|all] [--nodes 1|3|5|7] [--cores 1..4]
                     [--steps <n>] [--sim-time <duration>] [--variant <cfg>] [--trace <file>]
                     [--history <file>]
        teseladb-sim --check-history <file> [--checkers linearizable,durability]
@@ -118,8 +118,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 cfg.workload = w.to_owned();
             }
             "--nodes" => match num(val()?)? {
-                n @ (3 | 5 | 7) => cfg.nodes = n as u32,
-                _ => return Err("--nodes accepts 3, 5 or 7".into()),
+                n @ (1 | 3 | 5 | 7) => cfg.nodes = n as u32,
+                _ => return Err("--nodes accepts 1, 3, 5 or 7".into()),
             },
             "--cores" => match num(val()?)? {
                 c @ 1..=4 => cfg.cores = c as u16,
@@ -144,6 +144,10 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             return Err("--seed and --seeds do not go together".into());
         }
         (run.start, run.seeds) = (s, 1);
+    }
+    let least = teseladb_sim::registry::Registry::builtin().least_nodes(&cfg.workload);
+    if cfg.nodes < least {
+        return Err(format!("--workload {} needs --nodes {least} or more", cfg.workload));
     }
     cfg.trace = run.trace.is_some();
     cfg.history = run.history.is_some();

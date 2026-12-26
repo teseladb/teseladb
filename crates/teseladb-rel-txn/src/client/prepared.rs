@@ -4,7 +4,7 @@
 use teseladb_hlc::Hlc;
 use teseladb_keys::rel::TableSpace;
 use teseladb_range::host::{RangeError, Reply, TxnOp};
-use teseladb_range::intents::{TxnId, TxnRecord, TxnStatus, record_key, succ};
+use teseladb_range::intents::{Push, TxnId, TxnRecord, TxnStatus, is_abandoned, record_key, succ};
 use teseladb_range::rows::record::{Prepared, RecordChange};
 use teseladb_range::rows::{LockMode, Peeked, RowEnd, Span};
 use teseladb_rel_core::SqlResult;
@@ -52,7 +52,7 @@ impl Client {
         Ok(())
     }
 
-    fn record_now(&self, txn: TxnId) -> SqlResult<Option<TxnRecord>> {
+    pub(super) fn record_now(&self, txn: TxnId) -> SqlResult<Option<TxnRecord>> {
         match self.one(record_key(txn), TxnOp::ReadRecord { txn })? {
             Ok(Reply::Record(r)) => Ok(Some(r)),
             Err(RangeError::NoSuchTransaction) => Ok(None),
@@ -61,13 +61,30 @@ impl Client {
         }
     }
 
-    /// The names taken: who has each one, and the last mark at which one that had it committed.
-    fn names(&self) -> SqlResult<Vec<(Option<TxnId>, Option<Hlc>)>> {
+    /// The record of another transaction, which is undone first when it has said nothing since `intent_ts` or for too long.
+    pub(super) fn record_unless_abandoned(
+        &self,
+        txn: TxnId,
+        intent_ts: Hlc,
+    ) -> SqlResult<Option<TxnRecord>> {
+        let record = self.record_now(txn)?;
+        if !is_abandoned(record.as_ref(), txn, intent_ts, self.cluster.now()) {
+            return Ok(record);
+        }
+        let push = TxnOp::PushTxn { txn, push: Push::AbortIfAbandoned { intent_ts } };
+        match self.one(record_key(txn), push)? {
+            Ok(Reply::Record(r)) => Ok(Some(r)),
+            Ok(other) => Err(unexpected(&other)),
+            Err(e) => Err(failed(&e)),
+        }
+    }
+
+    /// The names taken, with who has each one and the last mark at which one that had it committed.
+    fn names(&self) -> SqlResult<Vec<Peeked>> {
         let space = TableSpace { database: 0, table: 0 };
         let mut names = Vec::new();
         self.all(&(space.part(NAMES), space.part(NAMES + 1)), |_, keys| {
-            let name = |p: Peeked| (p.writing.map(|w| w.0), p.committed.map(|c| c.0));
-            names.extend(keys.into_iter().map(name));
+            names.extend(keys);
             Ok(())
         })?;
         Ok(names)
@@ -76,7 +93,7 @@ impl Client {
     /// The prepared transactions, by name.
     pub fn prepared(&self) -> SqlResult<Vec<TxnRecord>> {
         let mut found = Vec::new();
-        for txn in self.names()?.into_iter().filter_map(|n| n.0) {
+        for (txn, _) in self.names()?.into_iter().filter_map(|n| n.writing) {
             found.extend(self.record_now(txn)?.filter(is_prepared));
         }
         Ok(found)
@@ -100,42 +117,47 @@ impl Client {
     /// 40001.
     pub(super) fn guard(&mut self) -> SqlResult<()> {
         let own = self.own.map(|o| o.id);
-        for (txn, committed) in self.names()? {
-            if let Some(at) = committed {
+        for name in self.names()? {
+            if let Some((at, _)) = name.committed {
                 self.floor = self.floor.max(succ(at));
             }
-            let Some(txn) = txn.filter(|t| Some(*t) != own) else { continue };
-            let mut waited = 0;
-            while let Some(r) = self.record_now(txn)? {
-                match r.status {
-                    TxnStatus::Aborted => break,
-                    TxnStatus::Committed => {
-                        self.floor = self.floor.max(succ(r.commit_ts));
-                        break;
-                    }
-                    TxnStatus::Pending => {}
-                }
-                if let Some(p) = r.sql.as_ref().and_then(|s| s.prepared.as_ref()) {
-                    let reads = reads_of(&p.state)?;
-                    if self.keys.keys().any(|k| inside(&reads, k)) {
-                        return Err(dependencies());
-                    }
-                    break;
-                }
-                // What it read is not known yet, and two that are being prepared would wait for each other.
-                if waited >= BEING_PREPARED_MS {
-                    return Err(dependencies());
-                }
-                self.cluster.sleep_ms(1)?;
-                self.beat()?;
-                waited += 1;
+            let Some((txn, _)) = name.writing.filter(|w| Some(w.0) != own) else { continue };
+            let reads = self.kept_as_read(txn, name.ts)?;
+            if self.keys.keys().any(|k| inside(&reads, k)) {
+                return Err(dependencies());
             }
         }
         Ok(())
     }
 
+    /// What nobody changes until the end of the transaction that has a name since a mark: nothing when it already ended.
+    fn kept_as_read(&mut self, txn: TxnId, since: Hlc) -> SqlResult<Vec<Span>> {
+        for _ in 0..=BEING_PREPARED_MS {
+            // Its record was there before its name. One that is not there went with its leader, and its transaction does not
+            // know it yet: whoever waits for it creates it again (`spec/tla/PreparedReads.tla`).
+            let record = self.record_unless_abandoned(txn, since)?;
+            match record.as_ref().map(|r| (r.status, r.commit_ts)) {
+                Some((TxnStatus::Aborted, _)) => return Ok(Vec::new()),
+                Some((TxnStatus::Committed, at)) => {
+                    self.floor = self.floor.max(succ(at));
+                    return Ok(Vec::new());
+                }
+                Some((TxnStatus::Pending, _)) | None => {}
+            }
+            if let Some(p) = record.and_then(|r| r.sql).and_then(|s| s.prepared) {
+                return reads_of(&p.state);
+            }
+            self.cluster.sleep_ms(1)?;
+            self.beat()?;
+        }
+        // What it read is not known yet, and two that are being prepared would wait for each other.
+        Err(dependencies())
+    }
+
     /// Takes a name for the transaction: `false` when another has it.
     pub fn take_name(&mut self, gid: &str) -> SqlResult<bool> {
+        // Who commits meanwhile finds by its record that it is being prepared.
+        self.has_record()?;
         let put =
             Put { key: name_key(gid), value: None, wants: Wants::Any, mode: LockMode::Update };
         let written = self.write(&[put], &[], Waits::default())?;
@@ -168,16 +190,19 @@ impl Client {
         let Some(holder) = from.own else { return Ok(()) };
         let order = self.orders.take()?;
         keys.iter().for_each(|k| self.touch(k, order));
+        self.in_log = true;
         self.release_keys(holder.id, &RowEnd::Handed(to, order), keys)
     }
 
     /// Leaves the transaction prepared. From here on this is another one that has done nothing.
     pub fn leave_prepared(&mut self, prepared: Prepared) -> SqlResult<()> {
-        let own = self.own()?;
+        let own = self.has_record()?;
+        self.land()?;
         let prepared = Prepared { next: self.orders.last().saturating_add(1), ..prepared };
+        let (spans, undone) = self.left();
         let change = RecordChange::Prepare {
-            spans: self.spans.intervals(),
-            undone: self.orders.undone().clone(),
+            spans,
+            undone,
             // Its reads stand whatever its mark is.
             validated: None,
             ts: self.floor,

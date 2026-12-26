@@ -38,6 +38,8 @@ fn a_single_replica_applies_kv_commands() {
     )
     .unwrap();
     let mut out = Vec::new();
+    // It gives no mark until it has read its clock.
+    core.on_tick(Nanos::ZERO, 1_800_000_000_000);
     run(&mut core, &mut disk, &mut out);
     let put = Command::Put { key: b"k".to_vec(), value: b"v".to_vec() };
     let a = core.propose(g, &put.encode(), Nanos::ZERO).unwrap();

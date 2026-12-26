@@ -1,7 +1,6 @@
-use std::rc::Weak;
-
 use super::*;
 use crate::testing::kit;
+use teseladb_rel_testkit::Kit;
 
 const DB: Oid = Oid(5);
 
@@ -35,7 +34,7 @@ fn a_statement_stays_at_its_version_and_holds_back_only_the_second_change() {
     assert!(kit.clock.get() >= before + TTL + MAX_SKEW);
     other.clock.set(kit.clock.get());
     assert_eq!(b.check(&mut other.session).unwrap_err().code, states::T_R_SERIALIZATION_FAILURE);
-    b.end(&mut other.session).unwrap();
+    b.end(&mut other.session);
     assert_eq!(b.acquire(&mut other.session, DB).unwrap(), first + 2);
 }
 
@@ -306,26 +305,71 @@ fn a_statement_that_waits_for_another_goes_on_at_the_newest_version() {
     assert_eq!(b.acquire(t, DB).unwrap(), first + 1);
 }
 
-/// A core that is told of a change while it gives back a lease.
+/// What is done while a request is in its way.
+type During = Box<dyn FnOnce(&mut Session)>;
+
+/// A core whose ranges fail, or that does something else while it waits for them.
 #[derive(Default)]
-struct Told {
+struct Shaky {
     host: MemoryHost,
-    leases: RefCell<Weak<Leases<Told>>>,
+    /// How many of the next leases are written and answered with an error.
+    lost: Cell<u32>,
+    /// How many of the next ones are not taken out.
+    kept: Cell<u32>,
+    /// What happens before the next one is written again or taken out, and once it is asked for.
+    at_renew: RefCell<Option<During>>,
+    at_release: RefCell<Option<During>>,
+    at_lease: RefCell<Option<During>>,
+    /// And once every core is told that someone waits.
+    at_want: RefCell<Option<During>>,
 }
 
-impl Host for Told {
-    fn lease(&self, s: &mut Session, database: Oid, expiry: i64) -> SqlResult<u64> {
-        self.host.lease(s, database, expiry)
+impl Shaky {
+    fn new() -> (Rc<Shaky>, Rc<Leases<Shaky>>) {
+        let host = Rc::new(Shaky { host: MemoryHost::new(), ..Shaky::default() });
+        (host.clone(), Rc::new(Leases::new(host)))
     }
-    fn renew(&self, s: &mut Session, database: Oid, version: u64, expiry: i64) -> SqlResult<()> {
-        self.host.renew(s, database, version, expiry)
+
+    /// The versions of its leases, as the others see them.
+    fn seen(&self, s: &mut Session) -> Vec<u64> {
+        self.host.leases(s, DB).unwrap().iter().map(|l| l.version).collect()
     }
-    fn release(&self, s: &mut Session, database: Oid, version: u64) -> SqlResult<()> {
-        self.host.release(s, database, version)?;
-        match self.leases.take().upgrade() {
-            Some(leases) => leases.leave(s, database),
-            None => Ok(()),
-        }
+
+    /// Whether this one of some fails.
+    fn fails(left: &Cell<u32>) -> SqlResult<()> {
+        let now = left.get();
+        left.set(now.saturating_sub(1));
+        if now == 0 { Ok(()) } else { Err(SqlError::internal("no range answers")) }
+    }
+}
+
+fn run(during: &RefCell<Option<During>>, s: &mut Session) {
+    if let Some(during) = during.take() {
+        during(s);
+    }
+}
+
+impl Host for Shaky {
+    fn lease(&self, s: &mut Session, database: Oid, row: u64, expiry: i64) -> SqlResult<u64> {
+        let version = self.host.lease(s, database, row, expiry)?;
+        run(&self.at_lease, s);
+        Shaky::fails(&self.lost).map(|()| version)
+    }
+    fn renew(
+        &self,
+        s: &mut Session,
+        database: Oid,
+        row: u64,
+        version: u64,
+        expiry: i64,
+    ) -> SqlResult<()> {
+        run(&self.at_renew, s);
+        self.host.renew(s, database, row, version, expiry)
+    }
+    fn release(&self, s: &mut Session, database: Oid, row: u64) -> SqlResult<()> {
+        run(&self.at_release, s);
+        Shaky::fails(&self.kept)?;
+        self.host.release(s, database, row)
     }
     fn leases(&self, s: &mut Session, database: Oid) -> SqlResult<Vec<Lease>> {
         self.host.leases(s, database)
@@ -339,6 +383,10 @@ impl Host for Told {
     fn notify(&self, s: &mut Session, database: Oid, version: u64) -> SqlResult<()> {
         self.host.notify(s, database, version)
     }
+    fn want(&self, s: &mut Session, database: Oid, committed: u64) {
+        self.host.want(s, database, committed);
+        run(&self.at_want, s);
+    }
     fn notices(&self, database: Oid) -> Notices {
         self.host.notices(database)
     }
@@ -347,17 +395,233 @@ impl Host for Told {
     }
 }
 
+/// A core whose statement began before a change that is done, and whoever changes the schema again.
+fn behind() -> (Rc<Shaky>, Rc<Leases<Shaky>>, Rc<Leases<MemoryHost>>, Kit, Kit) {
+    let (mut kit, mut other) = (kit(), kit());
+    let (host, a) = Shaky::new();
+    let b = Rc::new(Leases::new(Rc::new(host.host.core(1))));
+    b.start(&mut other.session);
+    assert_eq!(b.acquire(&mut other.session, DB).unwrap(), 0);
+    a.change(&mut kit.session, DB).unwrap();
+    b.leave(&mut other.session, DB).unwrap();
+    (host, a, b, kit, other)
+}
+
+/// How long the next change waits.
+fn next_change(a: &Leases<Shaky>, kit: &mut Kit) -> i64 {
+    let before = kit.clock.get();
+    a.change(&mut kit.session, DB).unwrap();
+    kit.clock.get() - before
+}
+
+/// The core has nothing newer, and keeps the lease for its next statement until someone waits for it.
+#[test]
+fn a_lease_of_an_older_version_that_nobody_uses_goes_back_when_a_change_waits_for_it() {
+    let (host, a, b, mut kit, mut other) = behind();
+    b.end(&mut other.session);
+    assert_eq!(host.seen(&mut kit.session), [0]);
+    host.at_want.replace(Some(Box::new(move |_| b.leave_older(&mut other.session, DB).unwrap())));
+    assert_eq!(next_change(&a, &mut kit), POLL.cast_signed());
+}
+
+#[test]
+fn a_change_waits_for_a_statement_at_an_older_version_and_no_longer() {
+    let (host, a, b, mut kit, mut other) = behind();
+    let seen = host.clone();
+    host.at_want.replace(Some(Box::new(move |s| {
+        b.leave_older(&mut other.session, DB).unwrap();
+        assert_eq!(seen.seen(s), [0]);
+        b.end(&mut other.session);
+    })));
+    assert_eq!(next_change(&a, &mut kit), POLL.cast_signed());
+}
+
+/// Whoever changes the schema has read nothing of it since another core changed it, as when it commits what another session
+/// prepared.
+#[test]
+fn a_change_does_not_wait_for_what_its_own_core_left_behind() {
+    let (mut kit, mut other) = (kit(), kit());
+    let (a, b) = two();
+    a.acquire(&mut kit.session, DB).unwrap();
+    b.change(&mut other.session, DB).unwrap();
+    let before = kit.clock.get();
+    a.change(&mut kit.session, DB).unwrap();
+    assert_eq!(kit.clock.get(), before);
+}
+
+/// A node that was out did not hear that someone waits.
+#[test]
+fn who_waits_for_the_leases_of_older_versions_says_so_again() {
+    let (host, a, b, mut kit, mut other) = behind();
+    b.end(&mut other.session);
+    let back = host.clone();
+    host.at_want.replace(Some(Box::new(move |_| {
+        let hears: During = Box::new(move |_| b.leave_older(&mut other.session, DB).unwrap());
+        back.at_want.replace(Some(hears));
+    })));
+    assert_eq!(next_change(&a, &mut kit), WANT_AGAIN + POLL.cast_signed());
+}
+
+/// Its versions are nobody's, and no statement of it ends.
+#[test]
+fn what_a_session_that_is_gone_worked_at_goes_back_when_the_leases_are_renewed() {
+    let (host, a, b, mut kit, mut other) = behind();
+    let versions = other.session.slot::<SchemaInUse>().take();
+    b.free(versions);
+    assert_eq!(b.acquire(&mut kit.session, DB).unwrap(), 1);
+    b.renew(&mut other.session).unwrap();
+    assert_eq!(host.seen(&mut kit.session), [1]);
+    assert_eq!(next_change(&a, &mut kit), 0);
+}
+
+/// The core knows of every row that can be there until its range says that it is not: nobody else would take it out, and a
+/// change waits for it until it runs out.
+#[test]
+fn a_lease_that_is_not_taken_out_is_taken_out_later_and_no_statement_fails() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    let (host, a) = Shaky::new();
+    a.start(s);
+    let first = a.acquire(s, DB).unwrap();
+    a.change(s, DB).unwrap();
+    // The statement ends with a version that nobody else uses once another session has the last one.
+    a.end(s);
+    a.start(s);
+    host.kept.set(2);
+    assert_eq!(a.acquire(s, DB).unwrap(), first + 1);
+    a.end(s);
+    assert_eq!(host.seen(s), [first, first + 1]);
+    a.renew(s).unwrap();
+    assert_eq!(host.seen(s), [first + 1]);
+    // Whoever is asked for them hears that they are still there.
+    host.kept.set(1);
+    a.leave(s, DB).unwrap_err();
+    a.leave(s, DB).unwrap();
+    assert!(host.seen(s).is_empty());
+}
+
+#[test]
+fn a_lease_that_was_written_and_not_answered_for_is_taken_out() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    let (host, a) = Shaky::new();
+    host.lost.set(1);
+    a.acquire(s, DB).unwrap_err();
+    assert_eq!(host.seen(s), [0]);
+    // One that is asked for meanwhile is of another row.
+    a.start(s);
+    host.kept.set(1);
+    assert_eq!(a.acquire(s, DB).unwrap(), 0);
+    assert_eq!(host.seen(s), [0, 0]);
+    a.renew(s).unwrap();
+    assert_eq!(host.seen(s), [0]);
+    a.check(s).unwrap();
+}
+
+/// Two statements of a core ask at once, and the second one has its answer first: both work under one lease, and what the
+/// other wrote goes.
+#[test]
+fn two_leases_of_a_version_asked_for_at_once_leave_one() {
+    let (mut kit, mut other) = (kit(), kit());
+    let (host, a) = Shaky::new();
+    let (meanwhile, long) = (a.clone(), Rc::new(RefCell::new(None)));
+    let kept = long.clone();
+    host.at_lease.replace(Some(Box::new(move |_| {
+        meanwhile.start(&mut other.session);
+        assert_eq!(meanwhile.acquire(&mut other.session, DB).unwrap(), 0);
+        kept.replace(Some(other));
+    })));
+    let s = &mut kit.session;
+    a.start(s);
+    assert_eq!(a.acquire(s, DB).unwrap(), 0);
+    assert_eq!(host.seen(s), [0]);
+    a.end(s);
+    a.leave(s, DB).unwrap();
+    // The other one still works under it.
+    assert_eq!(host.seen(s), [0]);
+    let mut other = long.take().unwrap();
+    a.check(&mut other.session).unwrap();
+    a.end(&mut other.session);
+    a.leave(s, DB).unwrap();
+    assert!(host.seen(s).is_empty());
+}
+
+/// The ranges of a database do not answer, and the statements of the others go on.
+#[test]
+fn what_cannot_be_given_back_keeps_no_other_lease_from_being_renewed() {
+    const OTHERS: std::ops::Range<u32> = 6..14;
+    let mut kit = kit();
+    let s = &mut kit.session;
+    let (host, a) = Shaky::new();
+    a.start(s);
+    OTHERS.for_each(|d| assert_eq!(a.acquire(s, Oid(d)).unwrap(), 0));
+    host.lost.set(1);
+    a.acquire(s, DB).unwrap_err();
+    s.env().sleep((TTL / 2 + 1).cast_unsigned()).unwrap();
+    host.kept.set(1);
+    a.renew(s).unwrap_err();
+    s.env().sleep((TTL / 2).cast_unsigned()).unwrap();
+    a.check(s).unwrap();
+}
+
+/// Taken out while it was being written again, it would be there once more after its range said that it was not.
+#[test]
+fn a_lease_given_back_while_it_is_renewed_is_taken_out_after() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    let (host, a) = Shaky::new();
+    a.acquire(s, DB).unwrap();
+    s.env().sleep((TTL / 2 + 1).cast_unsigned()).unwrap();
+    let meanwhile = a.clone();
+    host.at_renew.replace(Some(Box::new(move |s| meanwhile.leave(s, DB).unwrap())));
+    a.renew(s).unwrap();
+    assert!(host.seen(s).is_empty());
+}
+
+/// Its range answers after its end, and a change went on meanwhile: whoever works under it cannot commit.
+#[test]
+fn a_lease_renewed_after_its_end_is_worth_nothing() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    let (host, a) = Shaky::new();
+    a.start(s);
+    a.acquire(s, DB).unwrap();
+    s.env().sleep((TTL / 2 + 1).cast_unsigned()).unwrap();
+    let other = host.clone();
+    host.at_renew.replace(Some(Box::new(move |s| {
+        s.env().sleep(TTL.cast_unsigned()).unwrap();
+        assert!(other.advance(s, DB, 0).unwrap());
+    })));
+    a.renew(s).unwrap();
+    assert_eq!(a.check(s).unwrap_err().code, states::T_R_SERIALIZATION_FAILURE);
+}
+
+/// Nothing changed all that time: the version is still the committed one once the new lease is there.
+#[test]
+fn a_statement_whose_lease_ended_goes_on_under_a_new_one_of_the_same_version() {
+    let mut kit = kit();
+    let s = &mut kit.session;
+    let (host, a) = Shaky::new();
+    a.start(s);
+    a.acquire(s, DB).unwrap();
+    s.env().sleep(TTL.cast_unsigned()).unwrap();
+    a.check(s).unwrap_err();
+    a.renew(s).unwrap();
+    a.check(s).unwrap();
+    assert_eq!(host.seen(s), [0]);
+}
+
 #[test]
 fn a_lease_given_back_before_the_statement_uses_it_is_asked_for_again() {
     let mut kit = kit();
     let s = &mut kit.session;
-    let host = Rc::new(Told { host: MemoryHost::new(), ..Told::default() });
-    let leases = Rc::new(Leases::new(host.clone()));
+    let (host, leases) = Shaky::new();
     let first = leases.acquire(s, DB).unwrap();
     assert!(host.advance(s, DB, first).unwrap());
     host.notify(s, DB, first + 1).unwrap();
     // It gives back the lease of the first version as it takes that of the second.
-    host.leases.replace(Rc::downgrade(&leases));
+    let told = leases.clone();
+    host.at_release.replace(Some(Box::new(move |s| told.leave(s, DB).unwrap())));
     leases.start(s);
     assert_eq!(leases.acquire(s, DB).unwrap(), first + 1);
     leases.check(s).unwrap();

@@ -273,7 +273,9 @@ impl Store for SessionStore {
         rel: &Rc<Relation>,
         spec: ScanSpec,
     ) -> SqlResult<Box<dyn RowScan>> {
-        let (index, index_only) = (spec.index, spec.index_only);
+        // The row that a scan of the whole table finds by its key is a row of that scan (DP-069).
+        let index = spec.index.filter(|_| !spec.counts_as_table);
+        let index_only = spec.index_only;
         let scan = self.0.scan(s, rel, spec)?;
         Ok(if counts(s) { counting(s, rel, scan, index, index_only) } else { scan })
     }
@@ -488,6 +490,10 @@ impl Store for SessionStore {
 
     fn about(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Placement> {
         self.0.about(s, rel)
+    }
+
+    fn leaders(&self, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<Vec<u64>> {
+        self.0.leaders(s, rel)
     }
 
     fn fetch_many(

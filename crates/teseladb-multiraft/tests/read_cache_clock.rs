@@ -369,6 +369,45 @@ fn the_half_of_a_split_takes_its_first_term_at_the_clock_of_the_leader_that_cut_
     assert!(nobody >= wall(&c) + MARGIN, "this node does not lead the range it was cut from");
 }
 
+/// The log of the range it was cut from may have let go of the cut by then: a snapshot past it, which the range takes at
+/// once, as its log no longer tells the whole of its keys. What the snapshot keeps of the terms still says which one
+/// proposed the cut. Asked of the log alone, 9 of the 12 tables made in a new cluster took the clock of a node 250 ms
+/// ahead (`fresh_cluster`), and the next statement waited for the wall clock to get there.
+#[test]
+fn the_half_of_a_split_starts_at_the_clock_of_the_leader_whose_log_let_go_of_the_cut() {
+    const BORN: GroupId = GroupId(20);
+    const OF_AN_OLD_CUT: GroupId = GroupId(21);
+    let (mut c, _clock) = alone();
+    lead_alone(&mut c, G);
+    c.ticks(PAST_THE_MARGIN);
+    let born = |c: &mut Cluster, g: GroupId, cut: u64| {
+        let desc = GroupDesc { group: g, voters: vec![id(1)], learners: vec![] };
+        core_of(c).create_group_cut_from(desc, cached(), (G, cut)).unwrap();
+        c.settle();
+        minimum(c, g)
+    };
+    let let_go_of = |c: &mut Cluster| {
+        let cut = c.nodes[&id(1)].core.status(G).unwrap().hard_state.commit;
+        c.propose(id(1), b"past the cut").unwrap();
+        c.settle();
+        assert!(core_of(c).snapshot_now(G), "a snapshot past the cut");
+        c.settle();
+        assert_eq!(core_of(c).store().group(G).unwrap().term(cut), None, "its log has it no more");
+        cut
+    };
+    let cut = let_go_of(&mut c);
+    let own = born(&mut c, BORN, cut);
+    assert!(own <= wall(&c) + 1, "its cache starts {} ms above the wall clock", own - wall(&c));
+    // Another term of the same node: the terms the snapshot carries tell the old cut from one of its own.
+    core_of(&mut c).close_group(G).unwrap();
+    core_of(&mut c).create_group(recovered(G), cached()).unwrap();
+    c.settle();
+    c.ticks(PAST_THE_MARGIN);
+    let_go_of(&mut c);
+    let old = born(&mut c, OF_AN_OLD_CUT, cut);
+    assert!(old >= wall(&c) + MARGIN, "another leader may have read between the terms");
+}
+
 /// A replica that led wins a later term after another node led one in between: that node read
 /// at its own clock, and the margin over the wall clock stands (FR-005). The entries of the term
 /// in between are in its log, above the last one of the term it led.

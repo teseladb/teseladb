@@ -329,6 +329,33 @@ fn only_the_leader_measures_the_load_of_its_range() {
     assert_eq!(c.nodes.get_mut(&l).unwrap().host.load_cut(GroupId(99), now), None);
 }
 
+/// A threshold set while a range is led holds for its leader too (007 FR-006). It kept the one of when it took the
+/// term: with the cuts turned off, a range already led went on being cut (26-12-2026).
+#[test]
+fn a_leader_follows_the_threshold_set_while_it_leads() {
+    let mut c = cluster();
+    let l = c.elect();
+    // The load is counted by the monotonic clock, which only the ticks move.
+    let second = u32::try_from(Nanos::from_millis(1_000).0 / TICK.0).unwrap();
+    let cut_after_twelve_seconds = |c: &mut Cluster| {
+        for round in 0..12u8 {
+            for k in 0..10u8 {
+                let w = c.mutate_key(l, &[KEY, &[k][..]].concat(), round, MAJORITY);
+                c.settle();
+                assert!(matches!(c.reply(l, w), Some(Ok(_))), "written");
+            }
+            c.ticks_following(second);
+        }
+        let now = c.now;
+        c.nodes.get_mut(&l).unwrap().host.load_cut(G, now)
+    };
+    assert_eq!(cut_after_twelve_seconds(&mut c), None, "far below the one it was elected with");
+    c.nodes.get_mut(&l).unwrap().host.set_load_split_ops(5);
+    assert!(cut_after_twelve_seconds(&mut c).is_some(), "above the one set since");
+    c.nodes.get_mut(&l).unwrap().host.set_load_split_ops(u64::MAX);
+    assert_eq!(cut_after_twelve_seconds(&mut c), None, "and below the one that turns the cuts off");
+}
+
 /// The threshold goes up every thirtieth of the history the cluster keeps, at most every minute and
 /// at least every second (`teselaHistoryRetention`, 007 FR-019): with 5 minutes of history a
 /// minute between rounds kept the last one's versions a fifth longer than asked.

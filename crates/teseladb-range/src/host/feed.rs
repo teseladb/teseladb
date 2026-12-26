@@ -153,6 +153,11 @@ impl RangeHost {
             self.reply(id, Err(RangeError::NotLeader { hint: f.hint }));
             return;
         }
+        // As in a read (`RangeHost::on_done`): whoever takes over does not know of it.
+        if core.gave_way(f.g) {
+            self.confirm_changes(core, id, f);
+            return;
+        }
         let own = core.read_mark(self.now).is_some_and(|m| f.to <= m);
         f.state = FeedState::Admit { own };
         self.reqs.insert(id, Req::Changes(f));
@@ -176,6 +181,17 @@ impl RangeHost {
             self.reqs.insert(id, Req::Changes(f));
             return false;
         }
+        self.confirm_changes(core, id, f);
+        true
+    }
+
+    /// Asks the core to confirm the leadership for a read at a mark.
+    fn confirm_changes<S: StateMachine>(
+        &mut self,
+        core: &mut MultiRaftCore<S>,
+        id: ReqId,
+        f: FeedReq,
+    ) {
         match core.read(f.g, ReadConcern::Majority.mode(), self.now) {
             Ok(op) => {
                 self.ops.insert(op, id);
@@ -183,7 +199,6 @@ impl RangeHost {
             }
             Err(e) => self.reply(id, Err(super::op_error(e))),
         }
-        true
     }
 
     /// Reads the versions of a stream's read; `true` once it is answered.
@@ -226,9 +241,9 @@ impl RangeHost {
                     return true;
                 };
                 let concern = ReadConcern::Majority;
-                if admit_read(&l.latches, &mut l.cache, &f.start, &f.end, f.to, concern)
-                    != ReadWait::Free
-                {
+                let wait = admit_read(&l.latches, &mut l.cache, &f.start, &f.end, f.to, concern);
+                if let ReadWait::On(held) = wait {
+                    self.waiting.wait_latch(f.g, held, id);
                     self.reqs.insert(id, Req::Changes(f));
                     return false;
                 }

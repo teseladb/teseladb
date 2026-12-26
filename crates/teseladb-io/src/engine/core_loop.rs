@@ -34,6 +34,31 @@ pub const REST_AFTER: Nanos = Nanos::from_secs(1);
 /// clock read in the same tick that checked it for jumps (005 FR-007).
 pub const REST_TICK: Duration = Duration::from_millis(100);
 
+/// How late a tick runs for [`CoreLogic::stood_still`]: the least that another node waits, without a word from the leader
+/// of a range, before it stands for election.
+pub const STOOD_STILL: Duration = Duration::from_millis(150);
+
+/// A core that did not run for [`STOOD_STILL`] or more, and what its thread did since the tick before (012 FR-015).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoodStill {
+    /// How late the tick ran.
+    pub late: Nanos,
+    /// The time since the tick before.
+    pub since: Nanos,
+    /// Of that, on a processor.
+    pub ran: Nanos,
+    /// Of that, ready to run and waiting for a processor.
+    pub waited: Nanos,
+}
+
+impl StoodStill {
+    /// Of the time since the tick before, the rest: it slept, waiting for its next turn or inside a system call.
+    #[must_use]
+    pub fn slept(&self) -> Nanos {
+        self.since.saturating_since(self.ran).saturating_since(self.waited)
+    }
+}
+
 /// Why a core's link to another node went down ([`CoreLogic::peer_unreachable`]): the node's log
 /// says it, so that a link between live nodes that drops can be told from a node that stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,13 +108,15 @@ pub trait CoreLogic {
     type Msg: Send + 'static;
     /// Periodic tick; `wall_ms` is the node's wall clock.
     fn tick(&mut self, now: Nanos, wall_ms: u64);
+    /// The tick that comes next, at `wall_ms`, is late by [`STOOD_STILL`] or more.
+    fn stood_still(&mut self, _stop: &StoodStill, _wall_ms: u64) {}
     /// The core leaves its rest for work that arrived: the clock part of a tick, so that what
     /// the work stamps comes from a wall clock read now (005 FR-007); the rest of the tick comes
     /// at its time (H-044).
     fn wake(&mut self, now: Nanos, wall_ms: u64);
     /// A turn with work starts, on a core that is not at rest: `wall_ms` is the node's wall
-    /// clock read now, for what the turn stamps and compares (005 FR-032). Between two ticks
-    /// the logic had the reading of the last one, up to a tick old.
+    /// clock read now, once all that the turn takes had arrived, for what the turn stamps and
+    /// compares (005 FR-006, FR-032).
     fn clock(&mut self, now: Nanos, wall_ms: u64);
     /// Whether the logic leaves the background work of its storage for a later turn (012
     /// FR-030): the driver says so before it asks for the turn's disk operations, when messages

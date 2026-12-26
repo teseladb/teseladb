@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use teseladb_rel_core::ids::pg_type as t;
 use teseladb_rel_core::usage::Usage;
-use teseladb_rel_core::{Oid, SqlResult, functions as f};
+use teseladb_rel_core::{Oid, Row, SqlResult, functions as f};
 use teseladb_rel_nodes::explain::Purpose;
 use teseladb_rel_nodes::instrument::{Detail, Measure, NodeReport, Report, SortMethod};
 use teseladb_rel_nodes::pipeline::Collect;
@@ -16,7 +16,9 @@ use teseladb_rel_testkit::Kit;
 
 use crate::execute;
 use crate::node::sort_tests::{INNER, OUTER, over, read, some, sort, statement, table};
-use crate::node::tests::{EQ, FUNCTIONS, LT, int, op, param, plan, result, sublink, targets, var};
+use crate::node::tests::{
+    EQ, FUNCTIONS, LT, PLUS, int, op, param, plan, result, sublink, targets, var,
+};
 
 /// Numbers the nodes of a plan from its top, the outer side first.
 fn number(node: &mut Node, next: &mut i32) {
@@ -239,4 +241,83 @@ fn the_numbers_of_the_subqueries() {
     let node = &report.nodes[&0];
     assert_eq!((counts(node), node.facts.filtered), ((2, 1), [8, 0]));
     assert_eq!(counts(&report.nodes[&7]), (1, 1));
+}
+
+/// A subquery that reads some parameters, the first of which it is given.
+fn correlated(kind: SubLinkType, plan_id: i32, given: i32, arg: Node) -> Node {
+    let par_param = vec![Node::IntItem(given)];
+    SubPlan { plan_id, par_param, args: vec![arg], ..sublink(kind) }.into()
+}
+
+fn below(mut node: Node, id: i32, params: &[usize]) -> Node {
+    let plan = node.plan_mut().unwrap();
+    plan.plan_node_id = id;
+    plan.all_param = params.iter().copied().collect();
+    plan.ext_param = plan.all_param.clone();
+    node
+}
+
+/// The first column of what a statement gives, and how many times the node 7 ran.
+fn runs(kit: &mut Kit, mut stmt: PlannedStmt) -> (Vec<Option<i32>>, u64) {
+    number(stmt.plan_tree.as_mut().unwrap(), &mut 0);
+    let s = &mut kit.session;
+    *s.slot::<Measure>() = COUNTS;
+    let mut running = execute(s, Rc::new(stmt), Rc::new([])).unwrap();
+    let mut dest = Collect::default();
+    running.run(s, true, 0, &mut dest).unwrap();
+    running.finish(s).unwrap();
+    let first = |row: &Row| row.0[0].as_ref().map(|v| v.as_i32().unwrap());
+    (dest.rows.iter().map(first).collect(), running.report().nodes[&7].loops)
+}
+
+/// The reference runs it for every row.
+#[test]
+fn a_subquery_runs_once_for_each_value_it_is_given() {
+    let mut kit = Kit::new(FUNCTIONS);
+    let both = tables(&mut kit);
+    let mut of = |list: Vec<Node>, kind: SubLinkType| {
+        let mut tree = read(1, vec![]);
+        let link = correlated(kind, 1, 0, var(1, 2));
+        tree.plan_mut().unwrap().targetlist = targets(vec![link]);
+        let subplans = vec![below(result(list, None).into(), 7, &[0])];
+        runs(&mut kit, PlannedStmt { subplans, ..statement(&both, tree, 1) })
+    };
+    let next = || op(PLUS, param(0, t::INT4OID), int(1));
+    let expected: Vec<_> = (1..=10).map(|a| Some(a % 3 + 1)).collect();
+    assert_eq!(of(vec![next()], SubLinkType::ExprSublink), (expected.clone(), 3));
+    // One with a function that gives something else each time runs each time.
+    let (funcid, funcresulttype) = (f::F_RANDOM_, t::FLOAT8OID);
+    let random = FuncExpr { funcid, funcresulttype, ..FuncExpr::default() };
+    assert_eq!(of(vec![next(), random.into()], SubLinkType::ExprSublink), (expected, 10));
+}
+
+#[test]
+fn what_a_subquery_gave_holds_until_what_is_above_changes() {
+    let mut kit = Kit::new(FUNCTIONS);
+    let both = tables(&mut kit);
+    // Whether some `xs.a` and `xt.a` add up to 6.
+    let sum = op(PLUS, param(0, t::INT4OID), param(1, t::INT4OID));
+    let inner = below(result(vec![sum], None).into(), 7, &[0, 1]);
+    let added = correlated(SubLinkType::ExprSublink, 1, 0, var(2, 1));
+    let middle = below(read(2, vec![op(EQ, added, int(6))]), 8, &[1]);
+    let exists = correlated(SubLinkType::ExistsSublink, 2, 1, var(1, 1));
+    let tree = read(1, vec![exists]);
+    let stmt = PlannedStmt { subplans: vec![inner, middle], ..statement(&both, tree, 2) };
+    // `xs.a` has 1, 2, 2 and 5: the second 2 does not run it again. The rows found end the scan of `xs`.
+    assert_eq!(runs(&mut kit, stmt), (vec![Some(1), Some(4), Some(5)], 7 * 3 + 3 + 2 + 1));
+}
+
+#[test]
+fn what_a_subquery_gave_is_let_go_when_it_does_not_fit() {
+    let mut kit = Kit::new(FUNCTIONS);
+    let many: Vec<_> = (0..5_000).map(|a| [a, a]).collect();
+    let many = table(&mut kit, "many", &some(&many));
+    kit.session.guc.set("work_mem", "64");
+    let mut tree = read(1, vec![]);
+    let link = correlated(SubLinkType::ExprSublink, 1, 0, var(1, 2));
+    tree.plan_mut().unwrap().targetlist = targets(vec![link]);
+    let next = op(PLUS, param(0, t::INT4OID), int(1));
+    let subplans = vec![below(result(vec![next], None).into(), 7, &[0])];
+    let stmt = PlannedStmt { subplans, ..statement(&[many], tree, 1) };
+    assert_eq!(runs(&mut kit, stmt), ((1..=5_000).map(Some).collect(), 5_000));
 }

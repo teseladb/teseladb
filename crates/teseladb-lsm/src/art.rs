@@ -829,6 +829,22 @@ impl<V> Art<V> {
         }
     }
 
+    /// Moves `at` to the first entry after those whose sort key starts as its own does for `shared` bytes, or to none: the
+    /// nodes of its way that branch beyond those bytes hold nothing else, and the way above them leads on, so it costs the
+    /// same whatever the number of entries it goes past.
+    pub(crate) fn step_past(&self, at: &mut Place<V>, shared: usize) {
+        assert!(ptr::eq(at.art, self), "a place of another map");
+        let mut depth = 0;
+        let inside = at.path.iter().position(|(inner, _)| {
+            // SAFETY: as in `step`: a node of this map (checked above), which stays allocated while the map lives.
+            let branch = depth + unsafe { &**inner }.prefix.len();
+            depth = branch + 1;
+            branch >= shared
+        });
+        at.path.truncate(inside.unwrap_or(at.path.len()));
+        self.step(at);
+    }
+
     /// The value `leaf` has now; null without a leaf.
     fn value_now(&self, leaf: *const Leaf<V>) -> *const V {
         if leaf.is_null() {
@@ -1498,6 +1514,34 @@ mod tests {
                     assert_eq!(found, searched.map(|e| e.key().to_vec()), "seed {seed}");
                     assert_eq!(rest(&m, &mut at), sorted[from..], "seed {seed} {probe:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_place_goes_past_the_keys_that_start_alike_wherever_it_stands_among_them() {
+        let m = map();
+        let mut all: Vec<Vec<u8>> = random_keys(7, 600);
+        // Many that start alike, among them the first and the last ones, and some alone.
+        for start in [b"\x00\x01".as_slice(), b"mid", b"n", b"\xFE\xFE\xFE"] {
+            all.extend((0..300u16).map(|i| [start, &i.to_be_bytes(), &[7, 7]].concat()));
+        }
+        for (n, k) in all.iter().enumerate() {
+            m.insert(k.as_slice(), n as u64);
+        }
+        let keys = keys(&m);
+        let mut at = Place::default();
+        for shared in 1..=4 {
+            for (i, k) in keys.iter().enumerate() {
+                m.place(k, false, &mut at);
+                m.step_past(&mut at, shared);
+                let alike = |other: &&Vec<u8>| other.get(..shared) == k.get(..shared);
+                let next = i + keys[i..].iter().take_while(alike).count();
+                let want = if k.len() < shared { continue } else { keys.get(next) };
+                assert_eq!(m.at(&at).map(|e| e.key().to_vec()).as_ref(), want, "{k:?} {shared}");
+                // It walks on from there.
+                m.step(&mut at);
+                assert_eq!(m.at(&at).map(|e| e.key().to_vec()).as_ref(), keys.get(next + 1));
             }
         }
     }

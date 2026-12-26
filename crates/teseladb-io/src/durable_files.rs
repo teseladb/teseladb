@@ -225,7 +225,8 @@ impl DurableDisk {
                 let opened = DurableDisk::open_through(&self.root.join(path), false).map_err(e)?;
                 self.keep(*file, opened);
             }
-            IoOp::WriteAt { file, offset, data, .. } => {
+            IoOp::WriteAt { file, offset, data, .. }
+            | IoOp::WriteJoint { file, offset, data, .. } => {
                 let f = self.file(*file)?;
                 self.write(&f, *offset, data)?;
             }

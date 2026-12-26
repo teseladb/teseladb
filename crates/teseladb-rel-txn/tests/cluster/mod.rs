@@ -1,5 +1,6 @@
-//! A cluster of one node with two ranges, over the leaders of `teseladb-range` as they are: only the network and the
-//! threads are not there. A request runs the node until it is answered.
+//! A cluster with two ranges, led by its first node, over the leaders of `teseladb-range` as they are: only the network and
+//! the threads are not there. It has that node alone unless it is asked for more. A request runs the nodes until it is
+//! answered.
 #![allow(dead_code)]
 
 pub mod conn;
@@ -14,26 +15,32 @@ use teseladb_keys::rel::TableSpace;
 use teseladb_keys::rel::row;
 use teseladb_lsm::columns::typed::RowKinds;
 use teseladb_lsm::{ColumnPieces, KnownRows, Lsm, LsmConfig};
-use teseladb_multiraft::{CoreConfig, GroupDesc, MultiRaftCore, NodeClock};
-use teseladb_raftlog::{CoreStore, Disk, MemDisk, StorageConfig};
+use teseladb_multiraft::{CoreConfig, GroupDesc, Joint, MultiRaftCore, NodeClock, PeerFrame};
+use teseladb_raftlog::{CoreStore, Disk, IoOp, MemDisk, StorageConfig};
 use teseladb_range::ack::{W, WriteConcern};
 use teseladb_range::changed::{ChangedPage, Since};
 use teseladb_range::host::{
-    ChangesReq, DeleteReq, RangeError, RangeHost, ReadSpec, Reply, ReqId, RowsScan, TxnOp, TxnReq,
-    next_key, values_of,
+    ChangesReq, DeleteReq, JoinReq, RangeError, RangeHost, ReadSpec, Reply, ReqId, RowsScan, TxnOp,
+    TxnReq, next_key, values_of,
 };
+use teseladb_range::intents::{TxnId, TxnRecord, record_key};
 use teseladb_range::push::TxnView;
 use teseladb_range::pushdown::{self, Program, Room};
 use teseladb_range::read::ReadConcern;
-use teseladb_range::rows::record::RecordChange;
-use teseladb_range::rows::{RowEnd, RowOp};
+use teseladb_range::rows::record::{RecordChange, change};
+use teseladb_range::rows::{RowEnd, RowOp, RowReply};
 use teseladb_range::sm::RangeSm;
 use teseladb_range::written::Written;
-use teseladb_rel_core::error::SqlResult;
+use teseladb_rel_core::error::{SqlError, SqlResult};
+use teseladb_rel_core::states;
+use teseladb_rel_txn::clear::clear;
+use teseladb_rel_txn::client::{Pulse, Pulses};
 use teseladb_rel_txn::deadlock::{SessionView, Wait};
 use teseladb_rel_txn::locks::Object;
 use teseladb_rel_txn::locks::node::{Blocked, NodeAsk, NodeLocks, Owner};
-use teseladb_rel_txn::port::{Ask, Cluster, Held, History, Page, Part, Pieces, Read, Then};
+use teseladb_rel_txn::port::{
+    Ask, Cluster, Held, History, JointAsk, Page, Part, Pieces, Read, Then, Together,
+};
 use teseladb_rel_txn::size::{self, Sizes, Writes};
 use teseladb_rel_txn::snapshot::Exported;
 use teseladb_rel_txn::xid::FIRST_GIVEN;
@@ -55,7 +62,11 @@ impl RowKinds for Catalog {
 }
 
 const WALL: u64 = 1_800_000_000_000;
+/// How often a session that waits looks at how things are.
+const LOOK_MS: u64 = 50;
 const ROUNDS: usize = 100_000;
+/// How often the time of a node goes on.
+const TICK: Nanos = Nanos::from_millis(10);
 /// Where the first range ends.
 pub const BORDER: &[u8] = b"\x01m";
 const START: &[u8] = b"\x01";
@@ -63,10 +74,28 @@ const END: &[u8] = b"\xff";
 const GROUPS: [(GroupId, &[u8], &[u8]); 2] =
     [(GroupId(7), START, BORDER), (GroupId(8), BORDER, END)];
 
+/// A replica of the ranges, with its disk and what waits for it.
+struct Replica {
+    disk: MemDisk,
+    core: MultiRaftCore<RangeSm>,
+    host: RangeHost,
+    /// What it writes.
+    written: Arc<Written>,
+    writing: VecDeque<IoOp>,
+    /// When the first of those is done, if it is one that takes time.
+    done_at: Option<Nanos>,
+}
+
 struct Node {
     disk: MemDisk,
     core: MultiRaftCore<RangeSm>,
     host: RangeHost,
+    /// The other nodes.
+    others: Vec<Replica>,
+    /// How long a sync of the log takes, and what waits for the disk of this node.
+    sync_ms: u64,
+    writing: VecDeque<IoOp>,
+    done_at: Option<Nanos>,
     now: Nanos,
     replies: Vec<(ReqId, Result<Reply, RangeError>)>,
     xids: XidTable,
@@ -86,6 +115,8 @@ struct Node {
     late: VecDeque<Box<dyn FnOnce()>>,
     /// What nobody waits for, while it is kept from getting there.
     kept: Option<Vec<Ask>>,
+    /// Whether what nobody waits for goes on while its session does, as in a node.
+    apart: bool,
     /// How many requests the ranges have been sent.
     asked: usize,
     /// The first key of each read the ranges have been sent.
@@ -98,6 +129,13 @@ struct Node {
     heard: Vec<(&'static str, Vec<u8>)>,
     /// What happens before what a transaction undid is taken away from its keys, once.
     at_undo: Option<Box<dyn FnOnce()>>,
+    /// The commits whose answer is lost and those that are lost themselves.
+    lose_commits: (u32, u32),
+    /// Whether it commits what is of its two ranges with an entry in each one, as a node that is their only replica does
+    /// (033 FR-022). Without it, it says that it cannot and the transaction commits by its record.
+    joins: bool,
+    /// Whether nobody answers.
+    deaf: bool,
     /// Where the rows of each node start, as if each piece was a range that it leads.
     leaders: Vec<(Vec<u8>, u64)>,
     /// The node of each session that is not in the first one.
@@ -106,13 +144,19 @@ struct Node {
     scans: Option<Vec<(u64, Interval)>>,
     /// Whether the files take one operation in each turn, and not all there are.
     by_steps: bool,
+    /// The next request of a kind takes some milliseconds more, all its ranges together.
+    slow: Option<(&'static str, u64)>,
+    /// What happens before the next request of a kind gets to its range.
+    before: Option<(&'static str, Box<dyn FnOnce()>)>,
+    /// Whether the next record that begins goes with the leader that answered.
+    lose_record: bool,
 }
 
 /// The keys from one to another.
 pub type Interval = (Vec<u8>, Vec<u8>);
 
 /// The cluster from the seat of a session.
-pub struct TestCluster(Rc<RefCell<Node>>, u64, Memory);
+pub struct TestCluster(Rc<RefCell<Node>>, u64, Memory, Pulses);
 
 /// What the sessions of a node know of the sizes, and whether it has the replicas.
 #[derive(Clone, Default)]
@@ -137,11 +181,13 @@ impl Node {
     fn turn(&mut self) {
         self.now = self.now + Nanos::from_millis(1);
         let (now, wall) = (self.now, self.wall());
-        self.core.on_tick(now, wall);
-        while let Some(op) = self.core.poll_io(now) {
-            let done = Disk::execute(&mut self.disk, op);
-            self.core.on_io_done(done, now);
+        // Several nodes keep the time of one: a range that rests goes quiet, and wakes up to write in its log.
+        let ticks = self.others.is_empty() || now.0.is_multiple_of(TICK.0);
+        if ticks {
+            self.core.on_tick(now, wall);
         }
+        let waits = (&mut self.writing, &mut self.done_at);
+        write_log(&mut self.core, &mut self.disk, waits, self.sync_ms, now);
         let lsm = self.host.lsm().clone();
         if self.by_steps {
             let op = lsm.borrow_mut().poll_io(now);
@@ -151,12 +197,42 @@ impl Node {
         } else {
             lsm.borrow_mut().run_io(&mut self.disk, now);
         }
-        for (op, r) in self.core.drain_actions().done {
+        let actions = self.core.drain_actions();
+        for (op, r) in actions.done {
             self.host.on_done(&mut self.core, op, r);
         }
         self.host.poll(&mut self.core, now, wall);
         let replies = self.host.take_replies();
         self.replies.extend(replies);
+        let mut sent: Vec<_> = actions.send.into_iter().map(|(to, f)| (NodeId(1), to, f)).collect();
+        for (at, other) in self.others.iter_mut().enumerate() {
+            if ticks {
+                other.core.on_tick(now, wall);
+            }
+            sent.extend(other.turn(NodeId(at as u64 + 2), self.sync_ms, now, wall));
+        }
+        for (from, to, f) in sent {
+            match to.0.checked_sub(2) {
+                None => self.core.on_peer_message(from, f, now),
+                Some(at) => self.others[at as usize].core.on_peer_message(from, f, now),
+            }
+        }
+    }
+
+    /// Lets time go by until the first node leads the ranges.
+    fn lead(&mut self) {
+        for _ in 0..ROUNDS {
+            self.turn();
+            if GROUPS.iter().all(|(g, ..)| self.core.leader_ready(*g)) {
+                return;
+            }
+            for (g, ..) in GROUPS {
+                for other in self.others.iter_mut().filter(|o| o.core.leader_ready(g)) {
+                    other.core.transfer_leader(g, NodeId(1));
+                }
+            }
+        }
+        panic!("the first node never led the ranges")
     }
 
     fn answer(&mut self, id: ReqId) -> Result<Reply, RangeError> {
@@ -167,6 +243,31 @@ impl Node {
             self.turn();
         }
         panic!("request {id} was never answered")
+    }
+}
+
+/// Writes the log of a node: what is there goes to the disk in order, and a sync takes its time.
+fn write_log(
+    core: &mut MultiRaftCore<RangeSm>,
+    disk: &mut MemDisk,
+    (writing, done_at): (&mut VecDeque<IoOp>, &mut Option<Nanos>),
+    sync_ms: u64,
+    now: Nanos,
+) {
+    loop {
+        while let Some(op) = core.poll_io(now) {
+            writing.push_back(op);
+        }
+        let Some(op) = writing.front() else { return };
+        if matches!(op, IoOp::Sync { .. })
+            && *done_at.get_or_insert(now + Nanos::from_millis(sync_ms)) > now
+        {
+            return;
+        }
+        *done_at = None;
+        let op = writing.pop_front().expect("there is one");
+        let done = Disk::execute(disk, op);
+        core.on_io_done(done, now);
     }
 }
 
@@ -190,22 +291,21 @@ fn kind_of(op: &TxnOp) -> &'static str {
         RowOp::Refresh { .. } => "refresh",
         RowOp::Peek { .. } => "peek",
         RowOp::Wait { .. } => "wait",
+        RowOp::Commit { .. } => "commit",
+        RowOp::Prove { .. } => "prove",
+        RowOp::Decided { .. } => "look",
         _ => "number",
     }
 }
 
-impl TestCluster {
-    /// The size of an interval is worked out from so many of its rows.
-    pub fn look_at(&self, rows: u64) {
-        self.0.borrow_mut().looked = rows;
-    }
-
-    pub fn new() -> Rc<TestCluster> {
+impl Replica {
+    fn new(node: NodeId, nodes: u64) -> Replica {
         let mut disk = MemDisk::new();
-        let clock = NodeClock::for_node(NodeId(1));
+        let clock = NodeClock::for_node(node);
         let store = CoreStore::recover(&StorageConfig::default(), 0, &mut disk).unwrap().0;
-        let cfg = CoreConfig { clock: clock.clone(), ..CoreConfig::new(NodeId(1), 0) };
-        let mut core = MultiRaftCore::new(cfg, store, 1);
+        let instance = node.0 * 1_000;
+        let cfg = CoreConfig { clock: clock.clone(), instance, ..CoreConfig::new(node, 0) };
+        let mut core = MultiRaftCore::new(cfg, store, node.0);
         let lcfg = LsmConfig {
             dir: "core-00/lsm".into(),
             block_bytes: 4096,
@@ -222,16 +322,58 @@ impl TestCluster {
                 RangeSm::open(g, start.clone(), end.clone(), lsm.clone(), &mut disk).unwrap();
             sm.set_core(0);
             sm.count_in(written.clone());
-            let desc = GroupDesc { group: g, voters: vec![NodeId(1)], learners: vec![] };
-            core.create_group(desc, sm).unwrap();
+            let voters = (1..=nodes).map(NodeId).collect();
+            core.create_group(GroupDesc { group: g, voters, learners: vec![] }, sm).unwrap();
             host.add_range(g, start, end);
         }
+        Replica { disk, core, host, written, writing: VecDeque::new(), done_at: None }
+    }
+
+    /// A turn of a node that only follows, with what it sends.
+    fn turn(
+        &mut self,
+        node: NodeId,
+        sync_ms: u64,
+        now: Nanos,
+        wall: u64,
+    ) -> Vec<(NodeId, NodeId, PeerFrame)> {
+        let waits = (&mut self.writing, &mut self.done_at);
+        write_log(&mut self.core, &mut self.disk, waits, sync_ms, now);
+        let lsm = self.host.lsm().clone();
+        lsm.borrow_mut().run_io(&mut self.disk, now);
+        let actions = self.core.drain_actions();
+        for (op, r) in actions.done {
+            self.host.on_done(&mut self.core, op, r);
+        }
+        self.host.poll(&mut self.core, now, wall);
+        actions.send.into_iter().map(|(to, f)| (node, to, f)).collect()
+    }
+}
+
+impl TestCluster {
+    /// The size of an interval is worked out from so many of its rows.
+    pub fn look_at(&self, rows: u64) {
+        self.0.borrow_mut().looked = rows;
+    }
+
+    pub fn new() -> Rc<TestCluster> {
+        TestCluster::of(1)
+    }
+
+    /// One with so many nodes.
+    pub fn of(nodes: u64) -> Rc<TestCluster> {
+        let Replica { disk, core, host, written, writing, done_at } =
+            Replica::new(NodeId(1), nodes);
         let mut xids = XidTable::default();
         xids.add_block(FIRST_GIVEN..FIRST_GIVEN + BLOCK);
         let mut n = Node {
             disk,
             core,
             host,
+            others: (2..=nodes).map(|n| Replica::new(NodeId(n), nodes)).collect(),
+            sync_ms: 0,
+            writing,
+            done_at,
             now: Nanos::ZERO,
             replies: vec![],
             xids,
@@ -246,19 +388,27 @@ impl TestCluster {
             later: vec![],
             late: VecDeque::new(),
             kept: None,
+            apart: false,
             asked: 0,
             reads: vec![],
             requests: vec![],
             written,
             heard: vec![],
             at_undo: None,
+            lose_commits: (0, 0),
+            joins: false,
+            deaf: false,
             leaders: GROUPS.iter().map(|(_, from, _)| (from.to_vec(), 1)).collect(),
             seats: vec![],
             scans: None,
             by_steps: false,
+            slow: None,
+            before: None,
+            lose_record: false,
         };
+        n.lead();
         (0..1_000).for_each(|_| n.turn());
-        TestCluster(Rc::new(RefCell::new(n)), 0, Memory::default()).seat()
+        TestCluster(Rc::new(RefCell::new(n)), 0, Memory::default(), Pulses::default()).seat()
     }
 
     /// The same cluster for another session.
@@ -274,13 +424,13 @@ impl TestCluster {
             wait: None,
             schema: Vec::new(),
         });
-        Rc::new(TestCluster(self.0.clone(), session, self.2.clone()))
+        Rc::new(TestCluster(self.0.clone(), session, self.2.clone(), Pulses::default()))
     }
 
     /// The same cluster from another node, which has no replica of its ranges.
     pub fn afar(&self) -> Rc<TestCluster> {
         let memory = Memory { is_far: true, ..Memory::default() };
-        Rc::new(TestCluster(self.0.clone(), self.1, memory))
+        Rc::new(TestCluster(self.0.clone(), self.1, memory, Pulses::default()))
     }
 
     /// The keys from each of these on, in order, are of a range that a node leads.
@@ -375,6 +525,57 @@ impl TestCluster {
         n.later.push((at, Box::new(run)));
     }
 
+    /// The next requests with a commit of one entry fail for who sent them, `lost.0` that got there and then `lost.1` that
+    /// did not.
+    pub fn lose_commits(&self, lost: (u32, u32)) {
+        self.0.borrow_mut().lose_commits = lost;
+    }
+
+    /// From now on what is of the two ranges commits with an entry in each one (033 FR-022).
+    pub fn joins_commits(&self) {
+        self.0.borrow_mut().joins = true;
+    }
+
+    /// Asks each range for its part of a commit and waits for all of them: the mark of the commit, `None` when a range
+    /// refused, or what a range failed with.
+    fn join(&self, parts: Vec<JointAsk>, wc: WriteConcern) -> Result<Option<Hlc>, RangeError> {
+        let mut n = self.0.borrow_mut();
+        let entries = parts.iter().filter(|part| part.writes()).count();
+        let (ranges, entries) =
+            (u32::try_from(parts.len()).unwrap(), u16::try_from(entries).unwrap());
+        let joint = Arc::new(Joint::new(parts[0].txn.0, vec![0], ranges, entries));
+        let mut ids = Vec::with_capacity(parts.len());
+        for part in parts {
+            let (g, writes, joint) = (group(&part.at), part.writes(), joint.clone());
+            let JointAsk { txn, left, undone, floor, .. } = part;
+            let req = JoinReq { g, txn, left, undone, floor, joint, writes, wc };
+            let (now, wall) = (n.now, n.wall());
+            let Node { host, core, .. } = &mut *n;
+            ids.push(host.join(core, req, None, (now, wall)));
+        }
+        let mut at = Some(Hlc { physical: 0, logical: 0 });
+        for id in ids {
+            match n.answer(id)? {
+                Reply::Rows(rows) => match *rows {
+                    RowReply::Committed(part) => at = at.and(part),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            }
+        }
+        Ok(at)
+    }
+
+    /// Nobody answers from now on.
+    pub fn go_deaf(&self) {
+        self.0.borrow_mut().deaf = true;
+    }
+
+    /// Everybody answers again.
+    pub fn hear(&self) {
+        self.0.borrow_mut().deaf = false;
+    }
+
     /// Leaves something for when the record of a transaction says that it undid something, which is still in its keys.
     pub fn at_undo(&self, run: impl FnOnce() + 'static) {
         self.0.borrow_mut().at_undo = Some(Box::new(run));
@@ -388,6 +589,11 @@ impl TestCluster {
     /// What nobody waits for does not get to the ranges until it is let go.
     pub fn keep_posts(&self) {
         self.0.borrow_mut().kept.get_or_insert_default();
+    }
+
+    /// From now on nobody waits for what nobody has to wait for.
+    pub fn post_apart(&self) {
+        self.0.borrow_mut().apart = true;
     }
 
     /// What was kept gets there.
@@ -405,6 +611,89 @@ impl TestCluster {
         };
         if let Some(run) = due {
             run();
+        }
+    }
+
+    /// A sync of the log takes so long from now on.
+    pub fn syncs_take(&self, ms: u64) {
+        self.0.borrow_mut().sync_ms = ms;
+    }
+
+    /// How many entries the logs of the ranges have.
+    pub fn entries(&self) -> u64 {
+        let node = self.0.borrow();
+        GROUPS.iter().filter_map(|(g, ..)| node.core.last_index(*g)).sum()
+    }
+
+    /// How many syncs of its log the first node has done.
+    pub fn syncs(&self) -> u64 {
+        self.0.borrow().core.store().metrics().syncs
+    }
+
+    /// The next request of a kind takes some milliseconds before its range looks at it.
+    pub fn slow(&self, kind: &'static str, ms: u64) {
+        self.0.borrow_mut().slow = Some((kind, ms));
+    }
+
+    /// Leaves something for when the next request of a kind is about to get to its range.
+    pub fn before(&self, kind: &'static str, run: impl FnOnce() + 'static) {
+        self.0.borrow_mut().before = Some((kind, Box::new(run)));
+    }
+
+    /// The next record that begins is answered by a leader that goes before anyone else has it.
+    pub fn lose_record(&self) {
+        self.0.borrow_mut().lose_record = true;
+    }
+
+    /// The answer of that leader, if this is that record.
+    fn lost_record(&self, asks: &[Ask]) -> Option<Vec<Result<Reply, RangeError>>> {
+        let [Ask { op: TxnOp::Rows(op), .. }] = asks else { return None };
+        let RowOp::Record { txn, op: begin @ RecordChange::Begin { read_ts } } = &**op else {
+            return None;
+        };
+        if !std::mem::take(&mut self.0.borrow_mut().lose_record) {
+            return None;
+        }
+        let zero = Hlc { physical: 0, logical: 0 };
+        let record = change(None, *txn, begin.clone(), *read_ts, zero).unwrap();
+        Some(vec![Ok(Reply::Record(record))])
+    }
+
+    /// Waits as a session does for a range that does not answer.
+    fn wait_slow(&self, is_it: impl Fn(&str) -> bool) {
+        let run = self.0.borrow_mut().before.take_if(|(kind, _)| is_it(kind));
+        if let Some((_, run)) = run {
+            run();
+        }
+        let mut n = self.0.borrow_mut();
+        let Some((_, ms)) = n.slow.take_if(|(kind, _)| is_it(kind)) else { return };
+        drop(n);
+        for _ in 0..ms / LOOK_MS {
+            self.pass(LOOK_MS);
+            self.beat_late(0)();
+        }
+    }
+
+    /// Takes what the transactions of the session have to say after some milliseconds, and gives what sends it.
+    pub fn beat_late(&self, ms: u64) -> impl FnOnce() + 'static {
+        let now = self.now();
+        let due = self.3.due(Hlc { physical: now.physical + ms, ..now });
+        let cluster = TestCluster(self.0.clone(), self.1, self.2.clone(), Pulses::default());
+        move || {
+            for (pulse, ask) in due {
+                let majority = WriteConcern { w: W::Majority, j: true };
+                pulse.heard(now, &cluster.ask(vec![ask], majority).remove(0));
+            }
+        }
+    }
+
+    /// The record of a transaction.
+    pub fn record(&self, txn: TxnId) -> TxnRecord {
+        let ask = Ask { at: record_key(txn), op: TxnOp::ReadRecord { txn } };
+        let majority = WriteConcern { w: W::Majority, j: true };
+        match self.ask(vec![ask], majority).remove(0) {
+            Ok(Reply::Record(record)) => record,
+            other => panic!("{other:?}"),
         }
     }
 
@@ -552,6 +841,10 @@ impl Cluster for TestCluster {
         Hlc { physical: n.wall(), logical: 0 }
     }
 
+    fn keep_alive(&self, pulse: &Rc<Pulse>) {
+        self.3.keep(pulse);
+    }
+
     fn uncertain_ms(&self) -> u64 {
         self.0.borrow().uncertain_ms
     }
@@ -574,6 +867,10 @@ impl Cluster for TestCluster {
             kept.extend(asks);
             return;
         }
+        if self.0.borrow().apart {
+            self.submit(asks, WriteConcern { w: W::Majority, j: true });
+            return;
+        }
         self.send(asks).unwrap();
     }
 
@@ -594,15 +891,68 @@ impl Cluster for TestCluster {
         if let Some(run) = run {
             run();
         }
+        self.wait_slow(|kind| asks.iter().any(|a| kind_of(&a.op) == kind));
+        let cancelled = || SqlError::new(states::QUERY_CANCELED, "cancelled");
+        if self.0.borrow().deaf {
+            return Err(cancelled());
+        }
+        let commits = |a: &Ask| match &a.op {
+            TxnOp::Rows(op) => matches!(**op, RowOp::Commit { .. }),
+            _ => false,
+        };
+        let lost = self.0.borrow().lose_commits;
+        if asks.iter().any(commits) && lost != (0, 0) {
+            if lost.0 > 0 {
+                self.0.borrow_mut().lose_commits.0 -= 1;
+                self.ask(asks, WriteConcern { w: W::Majority, j: true });
+            } else {
+                self.0.borrow_mut().lose_commits.1 -= 1;
+            }
+            return Err(cancelled());
+        }
         Ok(self.ask(asks, WriteConcern { w: W::Majority, j: true }))
     }
 
-    fn send_soon(&self, ask: Ask) -> SqlResult<Result<Reply, RangeError>> {
-        Ok(self.ask(vec![ask], WriteConcern { w: W::Nodes(1), j: false }).remove(0))
+    fn send_soon(&self, asks: Vec<Ask>) -> SqlResult<Vec<Result<Reply, RangeError>>> {
+        self.wait_slow(|kind| asks.iter().any(|a| kind_of(&a.op) == kind));
+        if let Some(answer) = self.lost_record(&asks) {
+            return Ok(answer);
+        }
+        Ok(self.ask(asks, WriteConcern { w: W::Nodes(1), j: false }))
+    }
+
+    fn commit_together(&self, parts: Vec<JointAsk>, soon: bool) -> SqlResult<Together> {
+        if !self.0.borrow().joins {
+            return Ok(Together::Refused);
+        }
+        let cancelled = || SqlError::new(states::QUERY_CANCELED, "cancelled");
+        if self.0.borrow().deaf {
+            return Err(cancelled());
+        }
+        let wc = match soon {
+            true => WriteConcern { w: W::Nodes(1), j: false },
+            false => WriteConcern { w: W::Majority, j: true },
+        };
+        // The answer of a commit is lost, as that of one entry: it was made, or it never got there.
+        let lost = self.0.borrow().lose_commits;
+        if lost != (0, 0) {
+            if lost.0 > 0 {
+                self.0.borrow_mut().lose_commits.0 -= 1;
+                self.join(parts, wc).expect("the ranges answer");
+            } else {
+                self.0.borrow_mut().lose_commits.1 -= 1;
+            }
+            return Err(cancelled());
+        }
+        Ok(match self.join(parts, wc) {
+            Ok(Some(at)) => Together::Committed(at),
+            Ok(None) => Together::Refused,
+            Err(e) => Together::Unknown(e),
+        })
     }
 
     fn post_after(&self, ask: Ask, then: Then) {
-        let cluster = TestCluster(self.0.clone(), self.1, self.2.clone());
+        let cluster = TestCluster(self.0.clone(), self.1, self.2.clone(), Pulses::default());
         self.later(100, move || {
             let answer = cluster.send(vec![ask]).unwrap().remove(0);
             cluster.post(then(answer));
@@ -615,6 +965,7 @@ impl Cluster for TestCluster {
         read: &Read,
     ) -> SqlResult<Result<Vec<Option<Vec<u8>>>, RangeError>> {
         let Some(last) = keys.last() else { return Ok(Ok(Vec::new())) };
+        self.wait_slow(|kind| kind == "get");
         let scan = Some(([last.as_slice(), &[0]].concat(), keys.len()));
         let how = Some(RowsScan::Keys(keys.into()));
         Ok(self.read_rows(&keys[0], scan, false, read, how).map(|r| match r {
@@ -689,30 +1040,19 @@ impl Cluster for TestCluster {
         }))
     }
 
-    fn clear(&self, (start, end): (&[u8], &[u8])) -> SqlResult<()> {
-        let read = Read { ts: self.now(), uncertain_to: None, view: TxnView::default() };
-        for (from, to) in [(start, end.min(BORDER)), (start.max(BORDER), end)] {
-            if from >= to {
-                continue;
-            }
-            let mut rows = Vec::new();
-            let mut next = Some(from.to_vec());
-            while let Some(at) = next.take() {
-                let (page, more) = self.scan((&at, to), &read, 10_000, false)?.unwrap();
-                rows.extend(page);
-                next = more;
-            }
-            for (key, _) in rows {
-                let mut n = self.0.borrow_mut();
-                let (now, wall) = (n.now, n.wall());
-                let Node { host, core, .. } = &mut *n;
-                let wc = WriteConcern { w: W::Majority, j: true };
-                let d = DeleteReq { g: group(&key), key, dedup: None, wc };
-                let id = host.delete(core, d, now, wall);
-                n.answer(id).unwrap();
-            }
-        }
-        Ok(())
+    fn clear(&self, span: (&[u8], &[u8])) -> SqlResult<()> {
+        let session = TestCluster(self.0.clone(), self.1, self.2.clone(), Pulses::default());
+        let session: Rc<dyn Cluster> = Rc::new(session);
+        let remove = |key: Vec<u8>| {
+            let mut n = self.0.borrow_mut();
+            let (now, wall) = (n.now, n.wall());
+            let Node { host, core, .. } = &mut *n;
+            let wc = WriteConcern { w: W::Majority, j: true };
+            let d = DeleteReq { g: group(&key), key, dedup: None, wc };
+            let id = host.delete(core, d, now, wall);
+            n.answer(id).map(drop)
+        };
+        clear(&session, span, &|keys| Ok(keys.into_iter().try_for_each(remove)))
     }
 
     fn history(&self, (start, end): (&[u8], &[u8]), from: Hlc, to: Hlc) -> SqlResult<History> {
@@ -894,6 +1234,7 @@ impl Cluster for TestCluster {
 
     fn sleep_ms(&self, ms: u64) -> SqlResult<()> {
         self.pass(ms);
+        self.others();
         Ok(())
     }
 }

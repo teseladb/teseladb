@@ -94,6 +94,44 @@ fn transfer_disables_the_lease_and_moves_leadership() {
     assert_eq!(net.leader(), Some(to));
 }
 
+/// Once it told another voter to take its place, a leader reads nothing more in its term, for itself or for a follower:
+/// what it read up to then is all its successor has to start above (005 FR-005). While that voter still lacks some of the
+/// log, it reads as always.
+#[test]
+fn a_leader_that_gave_way_reads_nothing_more() {
+    let mut net = Net::new(3, 0, 28);
+    let l = net.elect(300);
+    net.ticks(10);
+    let others: Vec<_> = (1..=3).map(id).filter(|&n| n != l).collect();
+    let (to, other) = (others[0], others[1]);
+    let answered = |net: &Net, n, ctx| net.nodes[&n].read_states.iter().any(|r| r.ctx == ctx);
+    net.isolate(to);
+    net.propose(l, b"v1").expect("propose succeeds");
+    net.deliver();
+    let node = net.nodes.get_mut(&l).expect("get_mut succeeds");
+    node.raw.transfer_leader(to, &node.store);
+    assert!(node.raw.is_transferring() && !node.raw.gave_way(), "it still lacks an entry");
+    assert_eq!(node.raw.read_index(1, &node.store), Ok(()));
+    net.deliver();
+    assert!(answered(&net, l, 1));
+
+    net.heal();
+    net.drop_types.insert(MessageType::TimeoutNow as u8);
+    for _ in 0..10 {
+        net.ticks(1);
+        if net.nodes[&l].raw.gave_way() {
+            break;
+        }
+    }
+    let node = net.nodes.get_mut(&l).expect("get_mut succeeds");
+    assert!(node.raw.gave_way(), "it has the whole log and was told");
+    assert_eq!(node.raw.read_index(2, &node.store), Err(ProposeError::Dropped));
+    let node = net.nodes.get_mut(&other).expect("get_mut succeeds");
+    node.raw.read_index(3, &node.store).expect("it knows its leader");
+    net.deliver();
+    assert!(!answered(&net, l, 2) && !answered(&net, other, 3));
+}
+
 #[test]
 fn transfer_to_a_lagging_follower_waits_until_it_catches_up() {
     let mut net = Net::new(3, 0, 26);

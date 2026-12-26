@@ -44,39 +44,16 @@ fn a_quiet_group_elects_a_new_leader_when_its_leader_is_cut_off_silently() {
     assert!(c.sm(l).data.ends_with(b"b"));
 }
 
-/// A peer whose connections stay open but that answers nothing (a paused process, packets dropped) turns silent for
-/// every other node once the pings of their cores no longer hear it, quiescent groups or not; the others stay heard
-/// (025 FR-025: the native SQL counts a peer that turns silent as lost).
-#[test]
-fn a_peer_that_answers_nothing_turns_silent_and_the_others_stay_heard() {
-    let mut c = Cluster::new(3);
-    let l = c.elect();
-    c.propose(l, b"a").unwrap();
-    c.ticks(400);
-    assert!(c.nodes.values().all(|n| n.core.is_quiesced(G)), "quiescent");
-    for n in c.nodes.keys().copied().collect::<Vec<_>>() {
-        assert!(c.nodes[&n].core.silent_peers(c.now).is_empty(), "quiet groups still ping");
-    }
-    let others = c.others(l);
-    let (f, g) = (others[0], others[1]);
-    c.isolate(g);
-    c.ticks(ELECT_WITHIN_TICKS);
-    assert_eq!(c.nodes[&f].core.silent_peers(c.now), vec![g]);
-    assert_eq!(c.nodes[&l].core.silent_peers(c.now), vec![g]);
-    c.heal();
-    c.ticks(100);
-    assert!(c.nodes[&f].core.silent_peers(c.now).is_empty(), "heard again");
-}
-
-/// Each peer a core begins to hold silent is told once, with how long it had not heard it (the
-/// node's log says so): not again while it stays silent, again after it is heard and goes silent
-/// once more.
+/// Each peer a core begins to hold silent (a paused process, packets dropped: its connections stay open) is told once,
+/// with how long it had not heard it (the node's log says so): not again while it stays silent, again after it is heard
+/// and goes silent once more. The groups are quiescent, and the peers that are alive are heard all the same.
 #[test]
 fn a_peer_held_silent_is_told_once_with_how_long_it_was_not_heard() {
     let mut c = Cluster::new(3);
     let l = c.elect();
     c.propose(l, b"a").unwrap();
     c.ticks(400);
+    assert!(c.nodes.values().all(|n| n.core.is_quiesced(G)), "quiescent");
     let f = c.others(l)[0];
     assert!(c.nodes.get_mut(&f).unwrap().core.take_silenced().is_empty(), "all heard");
     let g = c.others(l)[1];
@@ -118,7 +95,6 @@ fn a_core_that_was_held_up_does_not_hold_its_live_peers_silent() {
     c.nodes.get_mut(&f).unwrap().core.on_tick(held, wall);
     let told = c.nodes.get_mut(&f).unwrap().core.take_silenced();
     assert!(told.is_empty(), "a held-up core blamed its live peers: {told:?}");
-    assert!(c.nodes[&f].core.silent_peers(held).is_empty());
     c.ticks(5);
     assert_eq!(c.nodes[&f].core.status(G).unwrap().leader, l, "the range keeps its leader");
     assert!(c.nodes.get_mut(&f).unwrap().core.take_silenced().is_empty());
@@ -208,9 +184,12 @@ fn a_quiet_single_leader_wakes_and_reads_with_its_lease_again() {
     let now = c.now;
     assert!(c.nodes[&l].core.is_quiesced(G));
     assert!(!c.nodes[&l].core.lease_readable(G, now), "no lease while quiet");
+    assert!(c.nodes[&l].core.clock_serves(now) && !c.nodes[&l].core.lease_covers(G, now));
     assert!(c.nodes.get_mut(&l).unwrap().core.wake_leader(G));
     assert!(!c.nodes[&l].core.is_quiesced(G));
     assert!(c.nodes[&l].core.lease_readable(G, now), "its lease again");
+    assert!(c.nodes[&l].core.clock_serves(now) && c.nodes[&l].core.lease_covers(G, now));
+    assert!(!c.nodes[&l].core.lease_covers(GroupId(G.0 + 1), now), "a group it does not have");
     assert!(!c.nodes.get_mut(&l).unwrap().core.wake_leader(G), "already awake");
     assert!(!c.nodes.get_mut(&l).unwrap().core.wake_leader(GroupId(999)), "no such group");
 }

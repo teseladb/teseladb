@@ -152,9 +152,11 @@ pub(crate) fn start(
                 })
             });
         }
-        (IoOp::WriteAt { file: id, offset, data, .. }, Some(f)) => {
-            write(f, *id, *offset, data.clone())
-        }
+        (
+            IoOp::WriteAt { file: id, offset, data, .. }
+            | IoOp::WriteJoint { file: id, offset, data, .. },
+            Some(f),
+        ) => write(f, *id, *offset, data.clone()),
         (IoOp::Sync { .. }, Some(mut f)) => {
             let started = std::time::Instant::now();
             caught(f.file.flush()).then(move |r: Result<(), IoErrno>| {

@@ -14,7 +14,8 @@
 # `TESELADB_LINUX_FREE_GIB` (50) is the room a build of tests wants on the volume's disk and
 # `TESELADB_LINUX_DEBUG` the debug information of the tests' build (none). `TESELADB_LINUX_SCCACHE_SIZE`
 # (60G) is the size of the compiler cache the runs share in `/target/sccache`. `TESELADB_LINUX_TIMEOUT`, in
-# seconds, ends each test program that runs longer (it then fails), so that a hang ends the run. Every other
+# seconds, ends each test program that runs longer (it then fails), so that a hang ends the run. With
+# `TESELADB_LINUX_WHOLE` set, a program that fails prints all it wrote and not its failures alone. Every other
 # `TESELADB_*` variable of the caller (`TESELADB_KILL_ROUNDS`…) reaches the tests.
 # The container is privileged (io_uring, the engine's huge pages and NUMA binding, and the tests of
 # the port on AF_XDP, 012 FR-033, which make `veth` pairs and namespaces inside it, load the XDP
@@ -151,7 +152,7 @@ docker run --rm --privileged "$IMAGE" sh -c \
 docker run --rm -i --privileged --dns 127.0.0.1 ${cpuset[@]+"${cpuset[@]}"} \
   --tmpfs /full:rw,size=1m --ulimit memlock=-1 -e TESELADB_FULL_DIR=/full \
   ${passed_env[@]+"${passed_env[@]}"} -e MODE="$mode" -e FREE_GIB="$FREE_GIB" -e TEST_FILTER="$filter" \
-  -e TEST_TIMEOUT="${TESELADB_LINUX_TIMEOUT:-}" \
+  -e TEST_TIMEOUT="${TESELADB_LINUX_TIMEOUT:-}" -e TEST_WHOLE="${TESELADB_LINUX_WHOLE:-}" \
   -e CARGO_HOME=/cargo-home -e CARGO_TARGET_DIR="$TARGET_DIR" -e TARGET="$TARGET" \
   -e CARGO_PROFILE_DEV_DEBUG="$TEST_DEBUG" -e RUSTC_WRAPPER=sccache -e CARGO_INCREMENTAL=0 -e SCCACHE_DIR=/target/sccache \
   -e SCCACHE_BASEDIRS="$PWD" -e SCCACHE_CACHE_SIZE="${TESELADB_LINUX_SCCACHE_SIZE:-60G}" \
@@ -232,8 +233,12 @@ for run in "${runs[@]}"; do
     # and the last lines alone showed the logs without it. The whole message of the panic: a
     # test that reports what each node held when it gave up says it in a dozen lines, and six
     # showed the first node's alone.
-    echo "$out" | grep -E -A40 "panicked at|^error|^failures:" | head -160
-    echo "$out" | tail -40
+    if [[ -n $TEST_WHOLE ]]; then
+      echo "$out"
+    else
+      echo "$out" | grep -E -A40 "panicked at|^error|^failures:" | head -160
+      echo "$out" | tail -40
+    fi
     echo "FAILED: $name"
     fail=1
   fi

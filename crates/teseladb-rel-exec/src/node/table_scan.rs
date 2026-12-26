@@ -15,6 +15,7 @@ use teseladb_rel_nodes::{
     Bitmapset, CurrentOfExpr, Node, SampleScan, Scan, SeqScan, TidRangeScan, TidScan,
 };
 
+use super::own_key::{OwnKey, own_key};
 use super::scan::{Rows, ScanNode, place_of, wanted_columns};
 use super::{ExecNode, Place};
 use crate::current::current_of;
@@ -31,6 +32,8 @@ use crate::state::{EState, Slot};
 pub(super) struct TableRows {
     rel: Rc<Relation>,
     columns: Option<Vec<i16>>,
+    /// The key of the only row that can meet the condition, when it says one.
+    key: Option<OwnKey>,
     scan: Option<Box<dyn RowScan>>,
     /// The direction the scan was opened in.
     opened: Direction,
@@ -44,7 +47,17 @@ pub(super) struct TableRows {
 impl TableRows {
     pub fn new(rel: Rc<Relation>, columns: Option<Vec<i16>>, share: Share) -> TableRows {
         let opened = Direction::Forward;
-        TableRows { rel, columns, scan: None, opened, limit: 0, share, kept: None, is_large: false }
+        TableRows {
+            rel,
+            columns,
+            key: None,
+            scan: None,
+            opened,
+            limit: 0,
+            share,
+            kept: None,
+            is_large: false,
+        }
     }
 
     /// The next row of the store.
@@ -53,7 +66,20 @@ impl TableRows {
             Some(scan) => scan,
             None => {
                 let (columns, limit) = (self.columns.clone(), self.limit);
-                let spec = ScanSpec { direction, columns, limit, ..ScanSpec::default() };
+                let (index, keys) = match &self.key {
+                    Some(key) => (Some(key.index), key.keys.clone()),
+                    None => (None, Vec::new()),
+                };
+                let counts_as_table = index.is_some();
+                let spec = ScanSpec {
+                    index,
+                    keys,
+                    direction,
+                    columns,
+                    limit,
+                    counts_as_table,
+                    ..ScanSpec::default()
+                };
                 self.opened = direction;
                 self.scan.insert(self.share.open(s, &self.rel, spec)?)
             }
@@ -122,11 +148,10 @@ pub(super) fn sequential(
     n: &SeqScan,
 ) -> SqlResult<Box<dyn ExecNode>> {
     let rel = es.scanned(s, n.scan.scanrelid)?;
-    let rows = TableRows::new(
-        rel.clone(),
-        wanted_columns(&n.scan, &[]),
-        Share::new(es, n.scan.plan.parallel_aware, Some(&rel)),
-    );
+    let columns = wanted_columns(&n.scan, &[]);
+    let share = Share::new(es, n.scan.plan.parallel_aware, Some(&rel));
+    let key = own_key(s, es, &rel, &n.scan)?;
+    let rows = TableRows { key, ..TableRows::new(rel.clone(), columns, share) };
     Ok(Box::new(ScanNode::new(s, es, &n.scan, rel.desc.clone(), rows)?))
 }
 

@@ -10,7 +10,7 @@
 //! copy forward of the oldest file run, in the background class while the writer goes on.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -468,6 +468,8 @@ pub(super) struct Flight {
     /// When the oldest sync waiting for the next group was taken.
     first_taken: Option<Instant>,
     group: Option<Group>,
+    /// The cores whose requests the log holds back, each since when (012 FR-047).
+    held: BTreeMap<u16, Instant>,
 }
 
 impl Flight {
@@ -477,6 +479,21 @@ impl Flight {
         let waited = u64::try_from(now.saturating_duration_since(asked).as_nanos());
         teseladb_stages::record(Stage::LogQueueWait, waited.unwrap_or(u64::MAX));
         self.first_taken.get_or_insert(now);
+    }
+
+    /// The requests taken are in `state`: counts how long it held back those of each core that it let go.
+    pub(super) fn count_held(&mut self, state: &LogState) {
+        let held: BTreeSet<u16> = state.held_cores().collect();
+        self.held.retain(|core, at| {
+            let still = held.contains(core);
+            if !still {
+                teseladb_stages::record(Stage::LogHeld, since(*at));
+            }
+            still
+        });
+        for core in held {
+            self.held.entry(core).or_insert_with(Instant::now);
+        }
     }
 
     /// No sync waits for a group any more.
@@ -613,6 +630,7 @@ fn run(
                 }
             }
         }
+        flight.count_held(&state);
         let mut worked = took;
         disk.take_done(&mut results);
         for (done, _) in results.drain(..) {

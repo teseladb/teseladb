@@ -3,9 +3,9 @@
 
 use std::rc::Rc;
 
-use teseladb_range::rows::LockMode;
+use teseladb_range::rows::{LockMode, Peeked};
 use teseladb_rel_core::{Oid, SqlError, SqlResult};
-use teseladb_rel_txn::client::{Client, Put, Waits, Wants, Written};
+use teseladb_rel_txn::client::{Client, Put, Value, Waits, Wants, Written};
 use teseladb_rel_txn::port::Cluster;
 use teseladb_types::{Decoder, Encoder};
 
@@ -19,21 +19,42 @@ const DEADLOCK_MS: u64 = 1_000;
 /// The settings of the cluster by the name of their variables, in the order they were written.
 pub type Settings = Vec<(String, String)>;
 
-/// The last committed values of the keys that start with a prefix, with what follows it.
-pub(super) fn all(cluster: &Rc<dyn Cluster>, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+/// What a read of an interval gives of the keys that start with a prefix, page after page.
+fn each<T>(
+    cluster: &Rc<dyn Cluster>,
+    prefix: &[u8],
+    read: impl Fn(&mut Client, (&[u8], &[u8])) -> SqlResult<(Vec<T>, Option<Vec<u8>>)>,
+) -> SqlResult<Vec<T>> {
     let (mut from, end) = teseladb_rel_store::kv::whole(prefix.to_vec());
     let mut out = Vec::new();
     loop {
-        let mut client = Client::new(cluster.clone());
-        let (rows, next) = client.latest((&from, &end), PAGE, false)?;
-        out.extend(
-            rows.into_iter().map(|(key, v)| (key[prefix.len()..].to_vec(), v.bytes.to_vec())),
-        );
+        let (rows, next) = read(&mut Client::new(cluster.clone()), (&from, &end))?;
+        out.extend(rows);
         match next {
             Some(at) => from = at,
             None => return Ok(out),
         }
     }
+}
+
+/// The last committed values of the keys that start with a prefix, with what follows it.
+pub(super) fn all(cluster: &Rc<dyn Cluster>, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    let rest = |(key, v): (Vec<u8>, Value)| (key[prefix.len()..].to_vec(), v.bytes.to_vec());
+    each(cluster, prefix, |client, span| {
+        let (rows, next) = client.latest(span, PAGE, false)?;
+        Ok((rows.into_iter().map(rest).collect(), next))
+    })
+}
+
+/// What follows a prefix in the keys that start with it and have a value, and in those that someone is writing: they may have
+/// one at any moment.
+pub(super) fn keys(cluster: &Rc<dyn Cluster>, prefix: &[u8]) -> SqlResult<Vec<Vec<u8>>> {
+    let has = |p: &Peeked| p.committed.as_ref().is_some_and(|(_, value)| value.is_some());
+    each(cluster, prefix, |client, span| {
+        let (rows, next) = client.peek(span, PAGE)?;
+        let there = rows.into_iter().filter(|p| p.writing.is_some() || has(p));
+        Ok((there.map(|p| p.key[prefix.len()..].to_vec()).collect(), next))
+    })
 }
 
 /// Writes a key in a transaction of its own; whether it had what was expected.

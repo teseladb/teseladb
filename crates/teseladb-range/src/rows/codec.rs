@@ -176,6 +176,16 @@ pub(crate) fn put_changes(e: &mut Encoder, changes: &[Change]) {
     });
 }
 
+/// Writes that a transaction committed in its entry, with the greatest key it had.
+pub(crate) fn put_done(e: &mut Encoder, done: &Done) {
+    e.u128(done.txn.0).bytes(&done.reach);
+}
+
+/// Reads what [`put_done`] wrote.
+pub(crate) fn get_done(d: &mut Decoder<'_>) -> Decoded<Done> {
+    Ok(Done { txn: get_txn(d)?, reach: get_vec(d)? })
+}
+
 /// Reads what [`put_changes`] wrote.
 pub(crate) fn get_changes(d: &mut Decoder<'_>) -> Decoded<Vec<Change>> {
     get_all(d, |d| {
@@ -189,12 +199,23 @@ pub(crate) fn get_changes(d: &mut Decoder<'_>) -> Decoded<Vec<Change>> {
     })
 }
 
+fn put_left(e: &mut Encoder, l: &Left) {
+    put_opt(e.bytes(&l.key).u8(l.mode as u8), l.order.as_ref(), |e, order| {
+        e.u32(*order);
+    });
+}
+
+fn get_left(d: &mut Decoder<'_>) -> Decoded<Left> {
+    Ok(Left { key: get_vec(d)?, mode: get_mode(d)?, order: get_opt(d, |d| d.u32())? })
+}
+
 fn put_writer(e: &mut Encoder, w: &Writer) {
     e.u128(w.txn.0).u32(w.order);
     put_undone(e, &w.undone);
     put_all(e, &w.keep, |e, k| {
         e.u32(*k);
     });
+    put_all(e.bool(w.in_memory), &w.had, put_left);
 }
 
 fn get_writer(d: &mut Decoder<'_>) -> Decoded<Writer> {
@@ -203,29 +224,61 @@ fn get_writer(d: &mut Decoder<'_>) -> Decoded<Writer> {
         order: d.u32()?,
         undone: get_undone(d)?,
         keep: get_all(d, |d| d.u32())?,
+        in_memory: d.bool()?,
+        had: get_all(d, get_left)?,
     })
 }
 
 fn put_write(e: &mut Encoder, w: &RowWrite) {
     e.bytes(&w.key).u8(w.mode as u8);
     put_op(e, &w.op);
-    match &w.expect {
+    put_expect(e, &w.expect);
+}
+
+fn put_expect(e: &mut Encoder, expect: &Expect) {
+    match expect {
         Expect::Any => e.u8(0),
         Expect::Absent => e.u8(1),
         Expect::Write(name) => e.u8(2).bytes(name),
     };
 }
 
-fn get_write(d: &mut Decoder<'_>) -> Decoded<RowWrite> {
-    let (key, mode, op) = (get_vec(d)?, get_mode(d)?, get_op(d)?);
+fn get_expect(d: &mut Decoder<'_>) -> Decoded<Expect> {
     let offset = d.position();
-    let expect = match d.u8()? {
+    Ok(match d.u8()? {
         0 => Expect::Any,
         1 => Expect::Absent,
         2 => Expect::Write(get_vec(d)?),
         _ => return Err(DecodeError::InvalidValue { offset }),
-    };
-    Ok(RowWrite { key, op, expect, mode })
+    })
+}
+
+fn put_sight(e: &mut Encoder, sight: &Sight) {
+    match sight {
+        Sight::Unsure => {
+            e.u8(0);
+        }
+        Sight::Value { value, own, expected } => {
+            put_opt(e.u8(1).bool(*own).bool(*expected), value.as_ref(), put_vec);
+        }
+    }
+}
+
+fn get_sight(d: &mut Decoder<'_>) -> Decoded<Sight> {
+    let offset = d.position();
+    Ok(match d.u8()? {
+        0 => Sight::Unsure,
+        1 => {
+            let (own, expected) = (d.bool()?, d.bool()?);
+            Sight::Value { value: get_opt(d, get_vec)?, own, expected }
+        }
+        _ => return Err(DecodeError::InvalidValue { offset }),
+    })
+}
+
+fn get_write(d: &mut Decoder<'_>) -> Decoded<RowWrite> {
+    let (key, mode, op) = (get_vec(d)?, get_mode(d)?, get_op(d)?);
+    Ok(RowWrite { key, op, expect: get_expect(d)?, mode })
 }
 
 fn put_end(e: &mut Encoder, end: &RowEnd) {
@@ -350,9 +403,10 @@ pub fn encode_op(op: &RowOp) -> Vec<u8> {
             put_writer(e.u8(0), by);
             put_all(&mut e, writes, put_write);
         }
-        RowOp::Lock { by, mode, keys } => {
+        RowOp::Lock { by, mode, keys, expect, give } => {
             put_writer(e.u8(1), by);
-            put_all(e.u8(*mode as u8), keys, put_vec);
+            put_all(e.u8(*mode as u8).bool(*give), keys, put_vec);
+            put_all(&mut e, expect, put_expect);
         }
         RowOp::Release { txn, end, keys } => {
             put_end(e.u8(2).u128(txn.0), end);
@@ -388,6 +442,15 @@ pub fn encode_op(op: &RowOp) -> Vec<u8> {
         RowOp::Ahead { key, first, second } => {
             e.u8(11).bytes(key).u128(first.0).u128(second.0);
         }
+        RowOp::Prove { txn, left } => put_all(e.u8(12).u128(txn.0), left, put_left),
+        RowOp::Commit { txn, left, undone, floor } => {
+            put_all(e.u8(13).u128(txn.0), left, put_left);
+            put_undone(&mut e, undone);
+            put_hlc(&mut e, *floor);
+        }
+        RowOp::Decided { txn, key } => {
+            e.u8(14).u128(txn.0).bytes(key);
+        }
     }
     e.finish()
 }
@@ -402,7 +465,16 @@ pub fn decode_op(bytes: &[u8]) -> Decoded<RowOp> {
     let d = &mut d;
     let op = match d.u8()? {
         0 => RowOp::Write { by: get_writer(d)?, writes: get_all(d, get_write)? },
-        1 => RowOp::Lock { by: get_writer(d)?, mode: get_mode(d)?, keys: get_all(d, get_vec)? },
+        1 => {
+            let (by, mode, give) = (get_writer(d)?, get_mode(d)?, d.bool()?);
+            RowOp::Lock {
+                by,
+                mode,
+                keys: get_all(d, get_vec)?,
+                expect: get_all(d, get_expect)?,
+                give,
+            }
+        }
         2 => RowOp::Release { txn: get_txn(d)?, end: get_end(d)?, keys: get_all(d, get_vec)? },
         3 => RowOp::Record { txn: get_txn(d)?, op: get_change(d)? },
         4 => RowOp::Refresh {
@@ -436,6 +508,14 @@ pub fn decode_op(bytes: &[u8]) -> Decoded<RowOp> {
         9 => RowOp::Last { key: get_vec(d)? },
         10 => RowOp::Set { key: get_vec(d)?, value: d.i64()?, called: d.bool()? },
         11 => RowOp::Ahead { key: get_vec(d)?, first: get_txn(d)?, second: get_txn(d)? },
+        12 => RowOp::Prove { txn: get_txn(d)?, left: get_all(d, get_left)? },
+        13 => RowOp::Commit {
+            txn: get_txn(d)?,
+            left: get_all(d, get_left)?,
+            undone: get_undone(d)?,
+            floor: get_hlc(d)?,
+        },
+        14 => RowOp::Decided { txn: get_txn(d)?, key: get_vec(d)? },
         _ => return Err(DecodeError::InvalidValue { offset: 0 }),
     };
     d.finish()?;
@@ -509,9 +589,10 @@ pub fn encode_reply(reply: &RowReply) -> Vec<u8> {
     match reply {
         RowReply::Written(ts) => put_hlc(e.u8(0), *ts),
         RowReply::Refused(at, why) => put_refusal(e.u8(1).u32(*at), why),
-        RowReply::Locked(ts, held) => {
+        RowReply::Locked(ts, held, sights) => {
             put_hlc(e.u8(2), *ts);
             put_all(&mut e, held, |e, (at, holders)| put_all(e.u32(*at), holders, put_holder));
+            put_all(&mut e, sights, |e, (at, sight)| put_sight(e.u32(*at), sight));
         }
         RowReply::Released => {
             e.u8(3);
@@ -546,6 +627,8 @@ pub fn encode_reply(reply: &RowReply) -> Vec<u8> {
         RowReply::Exhausted(descending) => {
             e.u8(12).bool(*descending);
         }
+        RowReply::Proved(ts) => put_opt(e.u8(13), ts.as_ref(), |e, ts| put_hlc(e, *ts)),
+        RowReply::Committed(ts) => put_opt(e.u8(14), ts.as_ref(), |e, ts| put_hlc(e, *ts)),
     }
     e.finish()
 }
@@ -562,7 +645,9 @@ pub fn decode_reply(bytes: &[u8]) -> Decoded<RowReply> {
         0 => RowReply::Written(get_hlc(d)?),
         1 => RowReply::Refused(d.u32()?, get_refusal(d)?),
         2 => {
-            RowReply::Locked(get_hlc(d)?, get_all(d, |d| Ok((d.u32()?, get_all(d, get_holder)?)))?)
+            let ts = get_hlc(d)?;
+            let held = get_all(d, |d| Ok((d.u32()?, get_all(d, get_holder)?)))?;
+            RowReply::Locked(ts, held, get_all(d, |d| Ok((d.u32()?, get_sight(d)?)))?)
         }
         3 => RowReply::Released,
         4 => RowReply::Fresh,
@@ -585,6 +670,8 @@ pub fn decode_reply(bytes: &[u8]) -> Decoded<RowReply> {
             RowReply::At(state, d.i64()?)
         }
         12 => RowReply::Exhausted(d.bool()?),
+        13 => RowReply::Proved(get_opt(d, get_hlc)?),
+        14 => RowReply::Committed(get_opt(d, get_hlc)?),
         _ => return Err(DecodeError::InvalidValue { offset: 0 }),
     };
     d.finish()?;

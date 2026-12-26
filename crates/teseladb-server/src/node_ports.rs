@@ -26,27 +26,31 @@ pub const ADMIN: &str = "administration port";
 /// The HTTP port of the REST API (019).
 pub const HTTP: &str = "HTTP port";
 
-/// How long the stop of a port waits for what still runs.
+/// How long a node that stops waits, once its ports closed, for what still runs on its engine.
 const STOP_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Ends the stop of port `name`, whose closing gave `closed`: waits up to [`STOP_DRAIN`] for what still runs
-/// on the engine. The node stops either way; a port that did not close cleanly, or work still running past the wait, are
-/// logged instead of passing unseen.
+/// The closing of port `name` gave `closed`. The node stops either way: one that did not close cleanly is logged instead of
+/// passing unseen.
 fn stopped(name: &str, closed: io::Result<()>) {
     if let Err(e) = closed {
         let what = format!("The {name} did not stop cleanly");
         crate::log::defer_failure(crate::log::Level::Warn, &what, &e);
     }
+}
+
+/// Waits up to [`STOP_DRAIN`] for the work that the ports of the node left on its engine: once for all of them, since what
+/// one leaves nobody tells apart from what the others do. Work still running past the wait is logged.
+pub fn drain() {
     match crate::shard_client::block_on(|| crate::engine_jobs::drain(STOP_DRAIN)) {
         Ok(true) => {}
         Ok(false) => {
-            let what = format!("Work still ran when the {name} stopped");
+            let what = "Work still ran when the ports of the node stopped";
             let waited = format!("{} s", STOP_DRAIN.as_secs());
-            crate::log::defer_failure(crate::log::Level::Warn, &what, &waited);
+            crate::log::defer_failure(crate::log::Level::Warn, what, &waited);
         }
         Err(e) => {
-            let what = format!("The {name} could not wait for what ran");
-            crate::log::defer_failure(crate::log::Level::Warn, &what, &e);
+            let what = "The node could not wait for what its ports left";
+            crate::log::defer_failure(crate::log::Level::Warn, what, &e);
         }
     }
 }
@@ -74,7 +78,7 @@ impl RelListener {
         self.1.waits_for()
     }
 
-    /// Stops it, once its sessions undid what they left in course.
+    /// Stops it, once its sessions undid what they left in course. [`drain`] waits for the rest of its work.
     pub fn stop(self) {
         let port = self.0;
         stopped(crate::rel::PORT_NAME, crate::shard_client::block_on(move || port.stop()));
@@ -195,7 +199,7 @@ mod on_linux {
             self.0.local_addr()
         }
 
-        /// Stops it and waits for its calls.
+        /// Stops it. [`super::drain`] waits for its calls.
         pub fn stop(self) {
             let port = self.0;
             super::stopped(super::ADMIN, block_on(move || port.stop()));
@@ -230,7 +234,7 @@ mod on_linux {
             self.0.addrs()
         }
 
-        /// Stops it and waits for its calls.
+        /// Stops it. [`super::drain`] waits for its calls.
         pub fn stop(self) {
             let port = self.0;
             super::stopped(super::HTTP, block_on(move || port.stop()));

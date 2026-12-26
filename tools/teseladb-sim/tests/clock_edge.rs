@@ -97,8 +97,8 @@ impl Workload for Edge {
         } else {
             assert_ne!(node, u32::MAX, "the leader's clock moved");
             assert_eq!(off, 0, "it ends at the edge");
-            // Its own view counts the frames' flight and, hearing one peer, takes the lower of
-            // two clocks as the median; either way it stays inside the margin.
+            // Its own view is the middle of what it knows of each peer and, hearing one, takes the
+            // lower of two clocks as the median; either way it stays inside the margin.
             let view = view.expect("it hears its peers");
             assert!(view.abs() <= MAX_CLOCK_OFFSET_MS, "inside the margin: {view} ms");
             // Leading at the edge, it was cut off and died past its lease.

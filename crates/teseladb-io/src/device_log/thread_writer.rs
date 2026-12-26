@@ -230,6 +230,7 @@ fn run(
                 Msg::Wake => {}
             }
         }
+        flight.count_held(&state);
         let mut worked = took;
         // A full disk is tried again after its wait, or when something new comes.
         if took || !state.disk_full() || woke_by_timer {

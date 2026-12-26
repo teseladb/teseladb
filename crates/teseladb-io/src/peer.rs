@@ -37,7 +37,8 @@ pub const HEADER_LEN: usize = 8;
 pub(crate) const LEN_COVERED: usize = 4;
 /// Handshake marker.
 pub const MAGIC: &[u8; 8] = b"TSLPEER1";
-/// The highest protocol version this binary speaks: 11 since the frames of embedding on another
+/// The highest protocol version this binary speaks: 12 since a core tells the others what it sees
+/// of their clocks in its pings (`0x05`, 005 FR-006, [`PING_VERSION`]). 11 since the frames of embedding on another
 /// node (`0x5F`, 026 FR-083, [`INFER_FRAMES_VERSION`]). 10 since a `JoinRequest` carries what the
 /// joining node announces of its inference (026 FR-017, [`JOIN_INFERENCE_VERSION`]). 9 since its
 /// nodes read keyed stages fed by other stages (025 FR-043, [`STAGE_CHAINS_VERSION`]), with the same
@@ -47,7 +48,10 @@ pub const MAGIC: &[u8; 8] = b"TSLPEER1";
 /// pieces ([`encode_frame_for`]). 5 since a forwarded request asks a node
 /// whether it applies the cluster's write gates (007 FR-029). 4 since a heartbeat carries its
 /// range's closed mark (007 FR-012).
-pub const PROTOCOL_VERSION: u16 = 11;
+pub const PROTOCOL_VERSION: u16 = 12;
+/// The first protocol version whose nodes read a [`PeerMsg::Ping`]: an older one gets it as heartbeats of no group,
+/// which is what a ping was.
+pub const PING_VERSION: u16 = 12;
 /// The first protocol version whose nodes read the inference of a joining node in its `JoinRequest`
 /// (026 FR-017).
 pub const JOIN_INFERENCE_VERSION: u16 = 10;
@@ -270,6 +274,19 @@ pub enum PeerMsg {
         /// The answers.
         resps: Vec<GroupHeartbeatResp>,
     },
+    /// `0x05`: what a core sends every 100 ms to each node it shares a group with, whatever its groups do (005 FR-006,
+    /// FR-016): that it is alive, its clock and what it sees of the receiver's. From protocol [`PING_VERSION`].
+    Ping {
+        /// Sender's wall clock (Unix ms).
+        wall_ms: u64,
+        /// Sender's HLC (005 FR-003).
+        hlc: Hlc,
+        /// The least sample that the sender has of the receiver's frames in the last second: its own wall clock when it
+        /// read one minus the receiver's when it sent it. `None` if it read none.
+        seen_ms: Option<i64>,
+        /// The receiver has not told the sender the same of its frames for a while: the sender wants it in an answer.
+        asks: bool,
+    },
     /// `0x1A`: a range's leader tells a node that left the range to drop its copy.
     RangeRetire {
         /// Range.
@@ -436,6 +453,7 @@ impl PeerMsg {
             PeerMsg::RaftBatch { .. } => 0x02,
             PeerMsg::Heartbeats { .. } => 0x03,
             PeerMsg::HeartbeatResps { .. } => 0x04,
+            PeerMsg::Ping { .. } => 0x05,
             PeerMsg::SnapshotChunk { .. } => 0x20,
             PeerMsg::SnapshotAck { .. } => 0x21,
             PeerMsg::Forward { hlc: None, .. } => 0x30,
@@ -489,6 +507,13 @@ impl PeerMsg {
                 e.u64(*wall_ms).u64(hlc.physical).u32(hlc.logical).var(rs.len() as u64);
                 for r in rs {
                     e.u64(r.group.0).var(r.term).bool(r.ok).var(r.lease_seq);
+                }
+            }
+            PeerMsg::Ping { wall_ms, hlc, seen_ms, asks } => {
+                e.u64(*wall_ms).u64(hlc.physical).u32(hlc.logical).bool(*asks);
+                e.bool(seen_ms.is_some());
+                if let Some(seen) = seen_ms {
+                    e.i64(*seen);
                 }
             }
             PeerMsg::RangeRetire { group } => {
@@ -644,6 +669,11 @@ impl PeerMsg {
                 }
                 PeerMsg::HeartbeatResps { wall_ms, hlc, resps: rs }
             }
+            0x05 => {
+                let (wall_ms, hlc, asks) = (d.u64()?, decode_hlc(d)?, d.bool()?);
+                let seen_ms = if d.bool()? { Some(d.i64()?) } else { None };
+                PeerMsg::Ping { wall_ms, hlc, seen_ms, asks }
+            }
             0x20 => PeerMsg::SnapshotChunk {
                 group: d.u64()?,
                 index: d.u64()?,
@@ -788,7 +818,7 @@ impl PeerMsg {
 fn known_kind(kind: u8) -> bool {
     matches!(
         kind,
-        0x01..=0x04
+        0x01..=0x05
             | 0x1a
             | RAFT_CHUNK_KIND
             | 0x20
@@ -879,7 +909,8 @@ pub fn encode_frame(msg: &PeerMsg, compress: bool, out: &mut Vec<u8>) -> Result<
 /// large for a frame goes as `RaftChunk` pieces of version [`FORWARD_CHUNK_VERSION`], up to
 /// [`MAX_CHUNKED_LEN`]. Before, it was refused, and its asker waited for an answer that never
 /// came. An SQL frame is refused for a node below [`SQL_FRAMES_VERSION`], and an SQL batch larger
-/// than [`MAX_SQL_FRAME_LEN`] (a row larger than a frame) goes in pieces as a `Forward` does.
+/// than [`MAX_SQL_FRAME_LEN`] (a row larger than a frame) goes in pieces as a `Forward` does. What an
+/// older node reads in another way goes that way ([`for_older`]).
 pub fn encode_frame_for(
     msg: &PeerMsg,
     compress: bool,
@@ -898,13 +929,8 @@ pub fn encode_frame_for(
         msg,
         PeerMsg::Forward { .. } | PeerMsg::ForwardResp { .. } | PeerMsg::Sql(SqlFrame::Batch(_))
     );
-    let bare;
-    let msg = if version < CLOCKED_FORWARD_VERSION {
-        bare = without_clock(msg);
-        bare.as_ref().unwrap_or(msg)
-    } else {
-        msg
-    };
+    let older = for_older(msg, version);
+    let msg = older.as_ref().unwrap_or(msg);
     match encode_frame(msg, compress, out) {
         Err(FrameError::TooLarge { .. }) if forward && version >= CHUNKED_FORWARD_VERSION => {
             let mut e = Encoder::new();
@@ -930,29 +956,37 @@ pub fn version_for(link: u16, msg: &PeerMsg) -> u16 {
 }
 
 /// Whether a connection whose nodes agreed on protocol `version` carries `msg`: an SQL frame needs
-/// [`SQL_FRAMES_VERSION`] and an inference frame [`INFER_FRAMES_VERSION`]. A node that sends one on
-/// a connection of an older protocol breaks it, and the connection closes as at any other invalid
+/// [`SQL_FRAMES_VERSION`], an inference frame [`INFER_FRAMES_VERSION`] and a ping [`PING_VERSION`]. A node that sends one
+/// on a connection of an older protocol breaks it, and the connection closes as at any other invalid
 /// frame.
 pub fn carries(version: u16, msg: &PeerMsg) -> bool {
     match msg {
         PeerMsg::Sql(_) => version >= SQL_FRAMES_VERSION,
         PeerMsg::Infer(_) => version >= INFER_FRAMES_VERSION,
+        PeerMsg::Ping { .. } => version >= PING_VERSION,
         _ => true,
     }
 }
 
-/// `msg` without its sender's HLC, for a node of a protocol that does not read it (`None`: `msg` has
-/// none).
-fn without_clock(msg: &PeerMsg) -> Option<PeerMsg> {
+/// `msg` as a node of protocol `version` reads it (`None`: as it is): a forwarded request or answer without its sender's
+/// HLC, and a ping as heartbeats of no group.
+fn for_older(msg: &PeerMsg, version: u16) -> Option<PeerMsg> {
     match msg {
-        PeerMsg::Forward { req, deadline_ms, hlc: Some(_), body } => Some(PeerMsg::Forward {
-            req: *req,
-            deadline_ms: *deadline_ms,
-            hlc: None,
-            body: body.clone(),
-        }),
-        PeerMsg::ForwardResp { req, hlc: Some(_), body } => {
+        PeerMsg::Forward { req, deadline_ms, hlc: Some(_), body }
+            if version < CLOCKED_FORWARD_VERSION =>
+        {
+            Some(PeerMsg::Forward {
+                req: *req,
+                deadline_ms: *deadline_ms,
+                hlc: None,
+                body: body.clone(),
+            })
+        }
+        PeerMsg::ForwardResp { req, hlc: Some(_), body } if version < CLOCKED_FORWARD_VERSION => {
             Some(PeerMsg::ForwardResp { req: *req, hlc: None, body: body.clone() })
+        }
+        PeerMsg::Ping { wall_ms, hlc, .. } if version < PING_VERSION => {
+            Some(PeerMsg::Heartbeats { wall_ms: *wall_ms, hlc: *hlc, beats: Vec::new() })
         }
         _ => None,
     }
@@ -1044,11 +1078,33 @@ mod tests {
 
     #[test]
     fn an_unknown_kind_is_not_decoded() {
-        assert!(PeerMsg::decode_payload(0x05, &mut Decoder::new(&[])).is_err());
+        assert!(PeerMsg::decode_payload(0x06, &mut Decoder::new(&[])).is_err());
     }
 
     fn goodbye() -> PeerMsg {
         PeerMsg::Goodbye { reason: "bye".into() }
+    }
+
+    #[test]
+    fn a_ping_says_what_its_sender_sees_and_an_older_node_gets_heartbeats_of_no_group() {
+        let hlc = Hlc { physical: 1_800_000_000_001, logical: 4 };
+        for seen_ms in [None, Some(3), Some(-6_000), Some(i64::MIN)] {
+            for asks in [false, true] {
+                let ping = PeerMsg::Ping { wall_ms: 1_800_000_000_000, hlc, seen_ms, asks };
+                let mut out = Vec::new();
+                encode_frame_for(&ping, false, PING_VERSION, &mut out).expect("written");
+                assert_eq!(decode_frame(&out), Ok(Some((ping.clone(), out.len()))));
+                assert!(carries(PING_VERSION, &ping) && !carries(PING_VERSION - 1, &ping));
+                // Before the first connection nobody knows what the node reads.
+                for older in [version_for(0, &ping), PROTOCOL_MIN, PING_VERSION - 1] {
+                    let mut out = Vec::new();
+                    encode_frame_for(&ping, false, older, &mut out).expect("written");
+                    let beats =
+                        PeerMsg::Heartbeats { wall_ms: 1_800_000_000_000, hlc, beats: Vec::new() };
+                    assert_eq!(decode_frame(&out), Ok(Some((beats, out.len()))), "{older}");
+                }
+            }
+        }
     }
 
     fn sql_end() -> PeerMsg {

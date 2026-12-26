@@ -1,6 +1,7 @@
 //! The transactions, the locks and the sequences (033).
 #![forbid(unsafe_code)]
 
+pub mod clear;
 pub mod client;
 pub mod deadlock;
 pub mod kv;

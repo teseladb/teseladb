@@ -832,6 +832,14 @@ pub(crate) fn group0_change(core0: &CoreSender<NodeMsg>, cmd: Group0Command) -> 
     group0_change_within(core0, cmd, ENROLL_WAIT)
 }
 
+/// Runs `cmd` on Group 0 through core 0 and gives what Group 0 said: what it refused is for the caller to read.
+pub(crate) fn group0_verdict(
+    core0: &CoreSender<NodeMsg>,
+    cmd: Group0Command,
+) -> Result<Result<(), Group0Error>, String> {
+    group0_ask(core0, cmd, ENROLL_WAIT).map(|(verdict, _)| verdict)
+}
+
 /// [`group0_change`] waiting at most `wait`.
 fn group0_change_within(
     core0: &CoreSender<NodeMsg>,
@@ -1816,8 +1824,8 @@ impl Node {
         for t in [self.embed_models.take(), self.reaper.take()].into_iter().flatten() {
             t.stop();
         }
-        // First the port of SQL, which tells its sessions and its own work that the node stops: the stop of any port waits
-        // for all that runs on the engine, and that work ends only once it is told.
+        // First the port of SQL, which tells its sessions and its own work that the node stops: that work ends only once it
+        // is told.
         if let Some(r) = self.rel.take() {
             r.stop();
         }
@@ -1827,6 +1835,7 @@ impl Node {
         if let Some(h) = self.http.take() {
             h.stop();
         }
+        crate::node_ports::drain();
         engine.stop_peers(None);
         let senders: Vec<_> = self.senders.iter().map(CoreSenders::sender).collect();
         stop_cores(&senders, std::mem::take(&mut self.cores_run));

@@ -150,5 +150,5 @@ pub use read::{
 pub use read_back::BackScan;
 pub use size::IntervalSize;
 pub use teseladb_keys::columns::Pieces as ColumnPieces;
-pub use time_iter::TimeScan;
+pub use time_iter::{Stop, TimeScan};
 pub use version::View;

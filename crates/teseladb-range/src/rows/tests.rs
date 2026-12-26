@@ -17,7 +17,7 @@ fn put(v: &str) -> IntentOp {
 }
 
 fn by(txn: TxnId, order: u32) -> Writer {
-    Writer { txn, order, undone: Vec::new(), keep: Vec::new() }
+    Writer { txn, order, undone: Vec::new(), keep: Vec::new(), in_memory: false, had: Vec::new() }
 }
 
 fn row(op: IntentOp, expect: Expect, mode: LockMode) -> RowWrite {
@@ -366,7 +366,14 @@ fn a_session_keeps_numbers_and_the_log_goes_ahead() {
 
 #[test]
 fn everything_goes_and_comes_back() {
-    let writer = Writer { txn: A, order: 7, undone: vec![(2, 4)], keep: vec![1, 5] };
+    let writer = Writer {
+        txn: A,
+        order: 7,
+        undone: vec![(2, 4)],
+        keep: vec![1, 5],
+        in_memory: true,
+        had: vec![Left { key: b"k".to_vec(), mode: LockMode::Share, order: Some(3) }],
+    };
     let span = (b"a".to_vec(), b"z".to_vec());
     let o = options(-1, -9, 9, true);
     let k = b"k".to_vec();
@@ -376,7 +383,13 @@ fn everything_goes_and_comes_back() {
             by: writer.clone(),
             writes: vec![row(put("v"), Expect::Write(k.clone()), mode)],
         },
-        RowOp::Lock { by: writer, mode, keys: vec![k.clone()] },
+        RowOp::Lock {
+            by: writer,
+            mode,
+            keys: vec![k.clone()],
+            expect: vec![Expect::Absent, Expect::Write(k.clone()), Expect::Any],
+            give: true,
+        },
         RowOp::Release { txn: A, end: RowEnd::Handed(B, 3), keys: vec![k.clone()] },
         RowOp::Release {
             txn: A,
@@ -402,6 +415,20 @@ fn everything_goes_and_comes_back() {
         RowOp::Peek { span: span.clone(), limit: 3 },
         RowOp::Wait { txn: A, key: k.clone(), mode, for_ms: 9, in_turn: true },
         RowOp::Ahead { key: k.clone(), first: A, second: B },
+        RowOp::Prove {
+            txn: A,
+            left: vec![
+                Left { key: k.clone(), mode: LockMode::Update, order: Some(7) },
+                Left { key: k.clone(), mode: LockMode::KeyShare, order: None },
+            ],
+        },
+        RowOp::Commit {
+            txn: A,
+            left: vec![Left { key: k.clone(), mode: LockMode::Update, order: Some(7) }],
+            undone: vec![(2, 5)],
+            floor: ts(4),
+        },
+        RowOp::Decided { txn: B, key: k.clone() },
         RowOp::Waiting { span },
         RowOp::Next { key: k.clone(), options: o, cache: 2 },
         RowOp::Last { key: k.clone() },
@@ -427,7 +454,14 @@ fn everything_goes_and_comes_back() {
         RowReply::Written(ts(1)),
         RowReply::Refused(2, Refusal::Held(vec![holder])),
         RowReply::Refused(2, Refusal::Changed { value: None, own: true }),
-        RowReply::Locked(ts(1), vec![(1, vec![holder])]),
+        RowReply::Locked(
+            ts(1),
+            vec![(1, vec![holder])],
+            vec![
+                (0, Sight::Unsure),
+                (2, Sight::Value { value: Some(k.clone()), own: true, expected: false }),
+            ],
+        ),
         RowReply::Meets(vec![holder]),
         RowReply::Peeked(vec![peeked], Some(k.clone())),
         RowReply::Turn(true),
@@ -435,6 +469,10 @@ fn everything_goes_and_comes_back() {
         RowReply::Numbers { first: 1, last: -2 },
         RowReply::At(Some(State { value: 1, called: true }), 31),
         RowReply::Exhausted(true),
+        RowReply::Proved(Some(ts(4))),
+        RowReply::Proved(None),
+        RowReply::Committed(Some(ts(4))),
+        RowReply::Committed(None),
     ];
     for r in replies {
         assert_eq!(decode_reply(&encode_reply(&r)).unwrap(), r);
@@ -443,7 +481,9 @@ fn everything_goes_and_comes_back() {
     let first = write(&c, &by(A, 1), &row(put("w"), Expect::Any, LockMode::NoKeyUpdate)).unwrap();
     let c = after(&c, &first, ts(3));
     let last = release(&c, A, &RowEnd::Committed(ts(4), Vec::new()), b"k").unwrap();
-    for kind in [RowsKind::Lock, RowsKind::Release, RowsKind::Put] {
+    let done = Done { txn: B, reach: b"k".to_vec() };
+    let kinds = [RowsKind::Lock, RowsKind::Release, RowsKind::Put, RowsKind::Commit(done)];
+    for kind in kinds {
         let changes = vec![first.clone(), last.clone()];
         let command = Command::Rows { kind, changes, live_delta: -5 };
         assert_eq!(command.format(), crate::command::FORMAT_ROWS);
@@ -455,7 +495,14 @@ fn everything_goes_and_comes_back() {
 fn the_locks_of_a_transaction_go_to_another_at_once() {
     let mut c = Current::default();
     for (txn, order) in [(A, 1), (B, 2)] {
-        let by = Writer { txn, order, undone: Vec::new(), keep: Vec::new() };
+        let by = Writer {
+            txn,
+            order,
+            undone: Vec::new(),
+            keep: Vec::new(),
+            in_memory: false,
+            had: Vec::new(),
+        };
         c = after(&c, &lock(&c, &by, b"k", LockMode::Share).unwrap().unwrap(), ts(3));
     }
     let to = TxnId(9);
@@ -475,4 +522,55 @@ fn who_only_stands_in_line_is_told_from_who_holds() {
         let reply = RowReply::Refused(0, Refusal::Held(vec![holder]));
         assert_eq!(decode_reply(&encode_reply(&reply)).unwrap(), reply);
     }
+}
+
+#[test]
+fn a_lock_says_what_the_key_has_when_it_is_not_what_was_expected() {
+    let (name, other) = (Expect::Write(b"n1".to_vec()), Expect::Write(b"n0".to_vec()));
+    let has = |v: &str, own, expected| {
+        Some(Sight::Value { value: Some(v.as_bytes().to_vec()), own, expected })
+    };
+    let c = committed("n1-a");
+    let of = |c: &Current, txn, expect: &Expect, give| sight(c, &by(txn, 5), expect, give);
+    assert_eq!(of(&c, A, &Expect::Any, false), None);
+    assert_eq!(of(&c, A, &name, false), None);
+    assert_eq!(of(&c, A, &name, true), has("n1-a", false, true));
+    assert_eq!(of(&c, A, &other, false), has("n1-a", false, false));
+    assert_eq!(of(&c, A, &Expect::Absent, false), has("n1-a", false, false));
+    let gone = Some(Sight::Value { value: None, own: false, expected: false });
+    assert_eq!(of(&Current::default(), A, &name, false), gone);
+    // Its own value counts, also over the committed one, and that of another may be committed already.
+    let w = write(&c, &by(A, 1), &row(put("n2"), Expect::Any, LockMode::NoKeyUpdate)).unwrap();
+    let c = after(&c, &w, ts(5));
+    assert_eq!(of(&c, A, &name, false), has("n2", true, false));
+    assert_eq!(of(&c, B, &name, false), Some(Sight::Unsure));
+    assert_eq!(of(&c, B, &Expect::Any, false), None);
+}
+
+#[test]
+fn the_first_of_each_exclusive_mode_and_all_who_share_are_next_in_a_row() {
+    use super::wait_queue::WaitQueue;
+    let mut q = WaitQueue::default();
+    let modes = [
+        LockMode::Share,
+        LockMode::Share,
+        LockMode::NoKeyUpdate,
+        LockMode::KeyShare,
+        LockMode::Share,
+        LockMode::Update,
+        LockMode::Update,
+        LockMode::NoKeyUpdate,
+        LockMode::Update,
+    ];
+    for (txn, mode) in (1..).zip(modes) {
+        q.join(b"k", (TxnId(txn), mode, false), if txn == 6 { 0 } else { 60_000 });
+    }
+    assert_eq!(q.next(b"k", 5_000), [1, 2, 3, 4, 5, 7].map(TxnId));
+    assert!(q.next(b"other", 5_000).is_empty());
+    q.leave(b"k", TxnId(3));
+    q.leave(b"k", TxnId(7));
+    assert_eq!(q.next(b"k", 5_000), [1, 2, 4, 5, 8, 9].map(TxnId));
+    // Taken in turn: each one looks for itself.
+    q.join(b"k", (TxnId(10), LockMode::Update, true), 60_000);
+    assert_eq!(q.next(b"k", 5_000).len(), 8);
 }

@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use teseladb_types::{Bytes, Nanos, Rng};
 
 use crate::disk::{Disk, FileId, IoDone, IoErrno, IoOp};
+use crate::sparse::Sparse;
 
 /// Sector size: the model's unit of atomic write.
 pub const SECTOR: usize = 512;
@@ -64,38 +65,67 @@ impl Default for SimDiskConfig {
 #[derive(Clone, Debug, Default)]
 struct Inode {
     /// Visible contents.
-    data: Vec<u8>,
+    data: Sparse,
     /// Length of the durable contents.
     durable_len: usize,
     /// What each unsynced change overwrote within the durable length, in order: its offset and
-    /// the bytes there before it.
-    undo: Vec<(usize, Vec<u8>)>,
+    /// what was there before it.
+    undo: Vec<(usize, Overwritten)>,
     /// Unsynced writes, in order: (offset, length).
     unsynced: Vec<(u64, usize)>,
+}
+
+/// What a change overwrote.
+#[derive(Clone, Debug)]
+enum Overwritten {
+    /// So many zeros of a reservation nothing was written in.
+    Zeros(usize),
+    /// These bytes.
+    Bytes(Vec<u8>),
+}
+
+impl Overwritten {
+    fn len(&self) -> usize {
+        match self {
+            Overwritten::Zeros(len) => *len,
+            Overwritten::Bytes(bytes) => bytes.len(),
+        }
+    }
+
+    /// Flips the bits of its byte `at`.
+    fn flip(&mut self, at: usize) {
+        if let Overwritten::Zeros(len) = self {
+            *self = Overwritten::Bytes(vec![0; *len]);
+        }
+        if let Overwritten::Bytes(bytes) = self {
+            bytes[at] ^= 0xff;
+        }
+    }
 }
 
 impl Inode {
     /// A file of `len` zeros, durable.
     fn zeros(len: usize) -> Inode {
-        Inode { data: vec![0; len], durable_len: len, undo: Vec::new(), unsynced: Vec::new() }
+        Inode { data: Sparse::zeros(len), durable_len: len, undo: Vec::new(), unsynced: Vec::new() }
     }
 
     /// Notes what a change of `[off, end)` overwrites of the durable contents.
     fn save(&mut self, off: usize, end: usize) {
         let hi = end.min(self.data.len()).min(self.durable_len);
         if off < hi {
-            self.undo.push((off, self.data[off..hi].to_vec()));
+            let was = if self.data.is_blank(off..hi) {
+                Overwritten::Zeros(hi - off)
+            } else {
+                Overwritten::Bytes(self.data.read(off..hi))
+            };
+            self.undo.push((off, was));
         }
     }
 
     /// Writes `bytes` at `off`, growing the file.
     fn write(&mut self, off: usize, bytes: &[u8]) {
-        let end = off + bytes.len();
-        self.save(off, end);
-        if self.data.len() < end {
-            grow(&mut self.data, end);
-        }
-        self.data[off..end].copy_from_slice(bytes);
+        self.save(off, off + bytes.len());
+        self.data.write(off, bytes);
         self.unsynced.push((off as u64, bytes.len()));
     }
 
@@ -103,23 +133,22 @@ impl Inode {
     fn truncate(&mut self, len: usize) {
         let cur = self.data.len();
         self.save(len, cur);
-        if len > cur {
-            grow(&mut self.data, len);
-        } else {
-            self.data.truncate(len);
-        }
+        self.data.set_len(len);
         self.unsynced.push((len.min(cur) as u64, len.abs_diff(cur)));
     }
 
     /// Goes back to the durable contents.
     fn revert(&mut self) {
         if self.data.len() < self.durable_len {
-            grow(&mut self.data, self.durable_len);
+            self.data.set_len(self.durable_len);
         }
-        for (off, bytes) in self.undo.drain(..).rev() {
-            self.data[off..off + bytes.len()].copy_from_slice(&bytes);
+        for (off, was) in self.undo.drain(..).rev() {
+            match was {
+                Overwritten::Zeros(len) => self.data.write_zeros(off..off + len),
+                Overwritten::Bytes(bytes) => self.data.write(off, &bytes),
+            }
         }
-        self.data.truncate(self.durable_len);
+        self.data.set_len(self.durable_len);
         self.unsynced.clear();
     }
 
@@ -133,29 +162,19 @@ impl Inode {
     /// Flips byte `at` of the durable contents, and of the visible ones when the file reaches it.
     fn corrupt(&mut self, at: usize) {
         // The first change since the sync that overwrote it holds the durable byte.
-        if let Some((off, bytes)) =
-            self.undo.iter_mut().find(|(off, b)| *off <= at && at < off + b.len())
+        if let Some((off, was)) =
+            self.undo.iter_mut().find(|(off, was)| *off <= at && at < off + was.len())
         {
-            bytes[at - *off] ^= 0xff;
+            was.flip(at - *off);
         }
-        if let Some(b) = self.data.get_mut(at) {
-            *b ^= 0xff;
+        if at < self.data.len() {
+            self.data.flip(at);
         }
     }
-}
-
-/// Grows `v` to `len` with zeros, reserving at most an eighth more than it holds: a file of tens
-/// of MiB does not take twice its size, as doubling the buffer would.
-fn grow(v: &mut Vec<u8>, len: usize) {
-    if len > v.capacity() {
-        let want = len.max(v.len() + v.len() / 8);
-        v.reserve_exact(want - v.len());
-    }
-    v.resize(len, 0);
 }
 
 /// Simulated disk (see the module documentation).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SimDisk {
     cfg: SimDiskConfig,
     inodes: HashMap<u64, Inode>,
@@ -245,6 +264,11 @@ impl SimDisk {
         self.injected.push_back((op, errno));
     }
 
+    /// Forgets the errors that no operation met yet.
+    pub fn forget_errors(&mut self) {
+        self.injected.clear();
+    }
+
     /// Bytes used (visible lengths).
     #[must_use]
     pub fn used(&self) -> u64 {
@@ -331,7 +355,7 @@ impl SimDisk {
             let off = off as usize;
             let lo_all = off.min(inode.data.len());
             let hi_all = (off + len).min(inode.data.len());
-            let last_write = inode.data[lo_all..hi_all].to_vec();
+            let last_write = inode.data.read(lo_all..hi_all);
             inode.revert();
             if rng.chance(self.cfg.torn_write_probability) {
                 // The sectors that persist go over the durable contents, which are now the
@@ -347,10 +371,7 @@ impl SimDisk {
                     if lo >= hi {
                         continue;
                     }
-                    if inode.data.len() < hi {
-                        grow(&mut inode.data, hi);
-                    }
-                    inode.data[lo..hi].copy_from_slice(&last_write[lo - lo_all..hi - lo_all]);
+                    inode.data.write(lo, &last_write[lo - lo_all..hi - lo_all]);
                     self.stats.torn_sectors += 1;
                 }
                 inode.sync();
@@ -411,7 +432,8 @@ impl SimDisk {
                 self.open.insert(*file, ino);
                 Ok(None)
             }
-            IoOp::WriteAt { file, offset, data, .. } => {
+            IoOp::WriteAt { file, offset, data, .. }
+            | IoOp::WriteJoint { file, offset, data, .. } => {
                 let end = *offset as usize + data.len();
                 let cur = self.inode_of(*file)?.data.len();
                 if end > cur && !self.grow_ok((end - cur) as u64) {
@@ -425,7 +447,7 @@ impl SimDisk {
                 let inode = self.inode_of(*file)?;
                 let lo = (*offset as usize).min(inode.data.len());
                 let hi = (lo + *len as usize).min(inode.data.len());
-                Ok(Some(Bytes::copy_from_slice(&inode.data[lo..hi])))
+                Ok(Some(Bytes::from_vec(inode.data.read(lo..hi))))
             }
             IoOp::Sync { file, .. } => {
                 self.inode_of(*file)?.sync();
@@ -510,7 +532,8 @@ impl Disk for SimDisk {
 
     fn read_all(&mut self, path: &Path) -> Result<Vec<u8>, IoErrno> {
         let ino = self.names.get(path).ok_or(IoErrno::NotFound)?;
-        Ok(self.inodes[ino].data.clone())
+        let data = &self.inodes[ino].data;
+        Ok(data.read(0..data.len()))
     }
 
     fn execute(&mut self, op: IoOp) -> IoDone {
@@ -788,6 +811,16 @@ mod tests {
         // An error injected in the `Sync` of a file that is not open breaks nothing.
         d.inject_error("sync", IoErrno::Io);
         assert!(matches!(d.execute(IoOp::Sync { file: FileId(9), batch: 0 }), IoDone::Err { .. }));
+    }
+
+    #[test]
+    fn an_error_that_is_forgotten_breaks_nothing() {
+        let mut d = SimDisk::default();
+        create(&mut d, 1, "f", 0);
+        d.inject_error("sync", IoErrno::Io);
+        d.forget_errors();
+        ok(&mut d, IoOp::Sync { file: FileId(1), batch: 0 });
+        assert_eq!(d.stats().injected_errors, 0);
     }
 
     #[test]

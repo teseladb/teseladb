@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use teseladb_hlc::Hlc;
 use teseladb_range::host::{Reply, TxnOp};
 use teseladb_range::intents::{Push, record_key};
 use teseladb_range::push::Known;
@@ -188,7 +189,7 @@ impl Client {
         let mut pushed = began.physical;
         let mut pause = 1;
         loop {
-            if self.state_of(txn)? != Known::Pushed {
+            if self.state_of(txn)? != Known::Pushed || self.is_over(xid)? {
                 return Ok(true);
             }
             if !waits.block {
@@ -197,14 +198,36 @@ impl Client {
             let now = self.cluster.now().physical;
             if now >= pushed + SLICE_MS {
                 pushed = now;
-                let push = Push::AbortIfAbandoned { intent_ts: began };
-                self.one(record_key(txn), TxnOp::PushTxn { txn, push })?.map_err(|e| failed(&e))?;
+                self.record_unless_abandoned(txn, began)?;
             }
             let what = (Object::Transaction { xid }, SHARE);
             self.stall(began.physical, what, vec![(Blocker::Xid(xid), false)], waits)?;
             self.cluster.rest_ms(pause)?;
             pause = (pause * 2).min(LONGEST_PAUSE_MS);
         }
+    }
+
+    /// Whether a transaction that began no record ended: it may have done so without leaving one.
+    fn is_over(&mut self, xid: u64) -> SqlResult<bool> {
+        let txn = txn_id(xid);
+        // One that ended in this very millisecond may have a mark above that of now. The clocks go up to what they are asked,
+        // so it is no more than the next one.
+        let now = self.cluster.now();
+        let next = Hlc { physical: now.physical + 1, logical: 0 };
+        // One that only another left says nothing of how it goes.
+        let has_begun = self.record_now(txn)?.is_some_and(|r| r.sql.is_some());
+        if has_begun || !self.cluster.running_at(next)?.sees(xid) {
+            return Ok(false);
+        }
+        // Whoever waits comes back for it when it left something: its node is gone, and nobody will take it away.
+        if self.over.replace(xid) == Some(xid) {
+            let intent_ts = Hlc { physical: 0, logical: 0 };
+            let record = self.record_unless_abandoned(txn, intent_ts)?;
+            if let Some(r) = record.filter(|r| r.status.is_final()) {
+                self.learn(&r);
+            }
+        }
+        Ok(true)
     }
 
     /// Takes a lock of a table in the memory of this node, or of every one.
@@ -235,7 +258,7 @@ impl Client {
         waits: Waits,
     ) -> SqlResult<Taken> {
         // A strong one always goes with its transaction: whoever finds it knows by its record whether it still stands.
-        let txn = if everywhere { Some(self.own()?.id) } else { self.own.map(|o| o.id) };
+        let txn = if everywhere { Some(self.has_record()?.id) } else { self.own.map(|o| o.id) };
         let owner = Owner { session: self.cluster.session(), txn };
         let began = self.cluster.now().physical;
         let mut looked = None;

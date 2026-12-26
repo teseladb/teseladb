@@ -52,8 +52,9 @@ fn asked(c: &mut Client, name: &str, values: &dyn Fn(u32) -> Vec<String>) -> Vec
     last
 }
 
-/// A write by key: the row is read once, and the write takes its lock and checks that it is still the one that was read.
-const WRITES: [&str; 5] = ["scan", "begin", "write", "commit", "release"];
+/// A write by key: the row is read once, and the write takes its lock and checks that it is still the one that was read. All of
+/// it is in one range, so the commit has no record to begin and leaves nothing to release (033 FR-004).
+const WRITES: [&str; 3] = ["scan", "write", "commit"];
 
 /// The first client of a node after the schema changed: the change is known to be done with the first lease, and from then on
 /// nothing but the row is read.
@@ -64,6 +65,87 @@ fn a_row_is_read_by_its_key_with_one_request_also_after_a_change_of_the_schema()
         prepare(&mut c, "point", "select balance from accounts where id = $1");
         assert_eq!(asked(&mut c, "point", &|n| vec![(n + 10).to_string()]), ["scan"]);
     }
+}
+
+/// The plan of a table of a few rows scans it whole, and the ranges are asked for the row alone all the same.
+#[test]
+fn a_row_of_a_small_table_is_looked_for_by_its_key_whatever_the_plan_says() {
+    let mut c = with_accounts();
+    for text in [
+        "create table branches (id bigint primary key, balance bigint not null)",
+        "insert into branches select g, 0 from generate_series(1, 10) g",
+        "analyze branches",
+    ] {
+        let said = c.send(text);
+        assert!(!said.contains("ERROR"), "{text}: {said}");
+    }
+    let row = "from branches where id = 7";
+    let plan = c.send(&format!("explain (costs off) select balance {row}"));
+    assert!(plan.contains("Seq Scan on branches"), "{plan}");
+    let spoken = |c: &mut Client, text: &str| {
+        c.cluster.heard();
+        let said = c.send(text);
+        assert!(!said.contains("ERROR"), "{text}: {said}");
+        c.cluster.heard()
+    };
+    // The first time the catalogs are read too.
+    let last = |c: &mut Client| {
+        spoken(c, &format!("select balance {row}"));
+        spoken(c, &format!("select balance {row}"))
+    };
+    let by_scan = last(&mut c);
+    c.send("set enable_seqscan = off");
+    let by_index = last(&mut c);
+    c.send("set enable_seqscan = on");
+    assert_eq!(by_scan, by_index);
+    let kinds: Vec<_> = by_scan.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(kinds, ["scan"]);
+    // The changes of a table are told to the ranges less and less often: with these, not among the next ones.
+    for _ in 0..40 {
+        c.send("update branches set balance = 0");
+    }
+    prepare(&mut c, "branch", "update branches set balance = balance + 1 where id = $1");
+    assert_eq!(asked(&mut c, "branch", &|n| vec![(n % 10 + 1).to_string()]), WRITES);
+}
+
+/// How many times a table was read whole in the transaction, and how many of its rows.
+fn read_whole(c: &mut Client, table: &str) -> [i64; 2] {
+    let said = c.send(&format!(
+        "select seq_scan || ' ' || seq_tup_read from pg_stat_xact_user_tables where relname = '{table}'"
+    ));
+    let line =
+        said.lines().find(|l| l.split(' ').all(|n| n.parse::<i64>().is_ok())).expect("the counts");
+    let all: Vec<i64> = line.split(' ').map(|n| n.parse().expect("a number")).collect();
+    [all[0], all[1]]
+}
+
+/// The row that a scan of the whole table finds by its key is the one row it counts as read; with `EXPLAIN ANALYZE` it
+/// reads them all, to say how many it left out.
+#[test]
+fn a_scan_that_finds_its_row_by_its_key_counts_one_row_read() {
+    let mut c = with_accounts();
+    for text in [
+        "create table branches (id bigint primary key, balance bigint not null)",
+        "insert into branches select g, 0 from generate_series(1, 10) g",
+        "analyze branches",
+        "begin",
+    ] {
+        let said = c.send(text);
+        assert!(!said.contains("ERROR"), "{text}: {said}");
+    }
+    let row = "select balance from branches where id = 7";
+    let plan = c.send(&format!("explain (costs off) {row}"));
+    assert!(plan.contains("Seq Scan on branches"), "{plan}");
+    let before = read_whole(&mut c, "branches");
+    let said = c.send(row);
+    assert!(said.ends_with("[SELECT 1]\n"), "{said}");
+    let after = read_whole(&mut c, "branches");
+    assert_eq!([after[0] - before[0], after[1] - before[1]], [1, 1]);
+    let said = c
+        .send(&format!("explain (analyze, costs off, timing off, summary off, buffers off) {row}"));
+    assert!(said.contains("Rows Removed by Filter: 9"), "{said}");
+    let last = read_whole(&mut c, "branches");
+    assert_eq!([last[0] - after[0], last[1] - after[1]], [1, 10]);
 }
 
 #[test]
@@ -107,7 +189,7 @@ fn a_new_row_is_written_without_reading_any() {
     let mut c = with_accounts();
     prepare(&mut c, "new", "insert into accounts values ($1, 0, $2)");
     let row = |n: u32| vec![(n + 2000).to_string(), "new".to_owned()];
-    assert_eq!(asked(&mut c, "new", &row), ["begin", "write", "commit", "release"]);
+    assert_eq!(asked(&mut c, "new", &row), ["write", "commit"]);
 }
 
 /// Each number of a sequence is written before it is given, as it has no block of its own unless it says so.
@@ -117,8 +199,10 @@ fn a_new_row_whose_key_is_of_a_sequence_asks_for_its_number_too() {
     c.send(
         "create table history (id bigint generated always as identity primary key, account bigint)",
     );
+    // The changes of a table are told to the ranges less and less often: with these, not among the next ones.
+    c.send("insert into history (account) select g from generate_series(1, 1000) g");
     prepare(&mut c, "log", "insert into history (account) values ($1)");
-    let expected = ["number", "begin", "write", "commit", "release"];
+    let expected = ["number", "write", "commit"];
     assert_eq!(asked(&mut c, "log", &|n| vec![n.to_string()]), expected);
 }
 
@@ -130,14 +214,14 @@ fn a_new_row_that_finds_its_key_locks_the_one_there_was_and_changes_it() {
     let text = "insert into accounts values ($1, 0, $2) on conflict (id) do update set balance = 1";
     prepare(&mut c, "upsert", text);
     let row = |n: u32| vec![(n + 10).to_string(), "new".to_owned()];
-    let expected = ["begin", "write", "lock", "peek", "write", "commit", "release"];
+    let expected = ["write", "lock", "write", "commit"];
     assert_eq!(asked(&mut c, "upsert", &row), expected);
 }
 
 #[test]
-fn a_row_that_is_read_to_be_locked_is_read_again_only_with_its_lock() {
+fn a_row_that_is_read_to_be_locked_is_not_read_again() {
     let mut c = with_accounts();
     prepare(&mut c, "lock", "select balance from accounts where id = $1 for update");
-    let expected = ["scan", "begin", "lock", "peek", "commit", "release"];
+    let expected = ["scan", "lock", "commit"];
     assert_eq!(asked(&mut c, "lock", &|n| vec![(n + 10).to_string()]), expected);
 }

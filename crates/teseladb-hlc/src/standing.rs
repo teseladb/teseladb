@@ -131,7 +131,8 @@ mod tests {
     impl Core {
         fn tick(&mut self, clock: &HlcClock, ms: u64, wall: u64, heard: Option<u64>) {
             if let Some(peer) = heard {
-                self.0.observe(NodeId(2), peer, wall, at(ms));
+                self.0.observe(NodeId(2), true, peer, wall, at(ms));
+                self.0.told(NodeId(2), peer.cast_signed() - wall.cast_signed(), at(ms));
             }
             self.0.tick(at(ms), wall);
             clock.say(self.1, self.0.says(at(ms), true), at(ms), wall);

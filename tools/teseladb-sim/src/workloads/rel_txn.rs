@@ -24,14 +24,22 @@ const KEYS: [&[u8]; 6] = [b"\x01a", b"\x01b", b"\x01c", b"\x01n", b"\x01o", b"\x
 /// Two keys, one of each range, that transactions read together to write one of them.
 const PAIR: [&[u8]; 2] = [KEYS[0], KEYS[3]];
 const SESSIONS: usize = 5;
+/// How often a transaction is of one range, so that it may commit with one entry.
+const TOGETHER: f64 = 0.4;
 /// Between the keys of the first range and the rest, with the records and the names of what is prepared.
 const CUT: &[u8] = b"\x01m";
 /// Most statements of a transaction.
 const MOST: u64 = 5;
 /// Most milliseconds a session thinks between two statements.
 const THINKS_MS: u64 = 40;
+/// How often it leaves its transaction open for longer, and for how many milliseconds at most: what it has in the memory of a
+/// leader goes to the log because it is old, or its range has other leaders meanwhile.
+const LEAVES: f64 = 0.03;
+const LEFT_MS: u64 = 2_000;
 /// And of those of a transaction over the pair.
 const PAUSES_MS: u64 = 8;
+/// How long a range has to do what a transaction asks for: as in the server.
+const DEADLINE_MS: u64 = 30_000;
 
 /// The key of a list that is not there yet, in the first range. Each number is for two statements, which mostly go at once:
 /// both insert the row, as two sessions that insert one value of a unique index.
@@ -80,8 +88,15 @@ impl Script {
         Work::Append(key, *value)
     }
 
-    fn statement(&mut self, w: &mut World, works: &mut Vec<Work>, saved: &mut bool) {
-        let key = KEYS[w.rng.range(0, KEYS.len() as u64) as usize].to_vec();
+    /// A statement over some of the keys.
+    fn statement(
+        &mut self,
+        w: &mut World,
+        keys: &[&[u8]],
+        works: &mut Vec<Work>,
+        saved: &mut bool,
+    ) {
+        let key = keys[w.rng.range(0, keys.len() as u64) as usize].to_vec();
         match w.rng.range(0, 12) {
             0..=3 => works.push(Work::Read(vec![key])),
             4 => works.push(Work::Read(KEYS.map(<[u8]>::to_vec).to_vec())),
@@ -97,14 +112,15 @@ impl Script {
                 works.push(Work::Save);
                 *saved = true;
             }
-            7 => {
+            7 if keys[0] == KEYS[0] => {
                 let key = new_key(self.inserts / 2);
                 self.inserts += 1;
                 works.push(self.append(key));
             }
             _ => works.push(self.append(key)),
         }
-        works.push(Work::Think(w.rng.range(0, THINKS_MS)));
+        let most = if w.rng.chance(LEAVES) { LEFT_MS } else { THINKS_MS };
+        works.push(Work::Think(w.rng.range(0, most)));
     }
 
     fn note(&mut self, ops: Vec<MicroOp>, how: Outcome, of: &Running, acked: Option<Nanos>) {
@@ -135,6 +151,16 @@ impl Script {
         }
         snapshot_isolation::check_levels(&self.history, |t| self.levels[t.id as usize])
     }
+
+    /// Leaves the history in the trace, for whoever looks into what the checker found in it.
+    fn tell(&self, w: &mut World) {
+        let now = w.now();
+        for t in &self.history {
+            let (id, level, how) = (t.id, self.levels[t.id as usize], t.outcome);
+            let times = t.realtime.map(|r| (r.began, r.acked));
+            w.trace.note(now, &format!("rel-txn: {id} {level:?} {how:?} {times:?} {:?}", t.ops));
+        }
+    }
 }
 
 /// What a transaction appends and what it undoes, by its plan: nobody else tells it once its session is lost.
@@ -163,9 +189,15 @@ impl driver::Script<Plan, Report> for Script {
             }
         }
         let skewed = !self.healed && w.rng.chance(0.4);
+        let together = !skewed && w.rng.chance(TOGETHER);
         let (isolation, level) = match w.rng.range(0, 4) {
             // Two of these at once are what only SERIALIZABLE forbids.
             _ if skewed => (Isolation::Serializable, Level::Serial),
+            // One that is serializable has its record.
+            at if together => match at % 2 {
+                0 => (Isolation::ReadCommitted, Level::Statement),
+                _ => (Isolation::RepeatableRead, Level::Snapshot),
+            },
             0 => (Isolation::ReadCommitted, Level::Statement),
             1 => (Isolation::RepeatableRead, Level::Snapshot),
             _ => (Isolation::Serializable, Level::Serial),
@@ -181,8 +213,13 @@ impl driver::Script<Plan, Report> for Script {
             works.push(self.append(key));
         } else {
             let mut saved = false;
+            let (first, second) = KEYS.split_at(KEYS.len() / 2);
+            let keys = match together {
+                true => [first, second][w.rng.range(0, 2) as usize],
+                false => &KEYS,
+            };
             for _ in 0..w.rng.range(1, MOST + 1) {
-                self.statement(w, &mut works, &mut saved);
+                self.statement(w, keys, &mut works, &mut saved);
             }
         }
         let end = match w.rng.range(0, 12) {
@@ -255,7 +292,8 @@ pub struct RelTxn {
 impl RelTxn {
     /// The workload over `nodes` nodes of `cores` cores.
     pub fn boxed(nodes: u32, cores: u16) -> Box<dyn Workload> {
-        let setup = Setup { cut: CUT, memory: (16 << 10, 64 << 10), stack: 4 << 20, body };
+        let memory = (16 << 10, 64 << 10);
+        let setup = Setup { cut: CUT, memory, stack: 4 << 20, deadline_ms: DEADLINE_MS, body };
         let driver = Driver::new(nodes, cores, SESSIONS, setup);
         Box::new(RelTxn { driver, script: Script::default() })
     }
@@ -289,9 +327,6 @@ impl Workload for RelTxn {
     }
 
     fn on_completions(&mut self, w: &mut World, _node: u32, _core: u16, _c: Completions) {
-        for (node, core, op, r) in std::mem::take(&mut w.events) {
-            self.driver.on_done(w, (node, core), op, r);
-        }
         self.driver.pump(w, &mut self.script);
     }
 
@@ -310,12 +345,7 @@ impl Workload for RelTxn {
     }
 
     fn finish(&mut self, w: &mut World) -> Result<(), Violation> {
-        if let Some(detail) = self.driver.failed.take() {
-            return Err(Violation::safety("rel-txn", detail));
-        }
-        if let Some(detail) = self.driver.strayed.take() {
-            return Err(Violation::safety(driver::SESSION_CLOCK, detail));
-        }
+        self.driver.verdict("rel-txn")?;
         let now = w.now();
         let [statement, snapshot, serial] = self.committed();
         let (all, left) = (self.script.history.len(), self.script.prepared.len());
@@ -323,9 +353,10 @@ impl Workload for RelTxn {
             now,
             &format!(
                 "rel-txn: of {all}, {statement} read committed, {snapshot} repeatable read and {serial} \
-                 serializable; {left} prepared left"
+                 serializable; {left} prepared left; {:?}",
+                self.driver.by_themselves
             ),
         );
-        self.script.finish()
+        self.script.finish().inspect_err(|_| self.script.tell(w))
     }
 }

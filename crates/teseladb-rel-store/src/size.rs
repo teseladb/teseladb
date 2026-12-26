@@ -90,6 +90,16 @@ pub(crate) fn about(
     source.kv(s)?.borrow_mut().about(&span)
 }
 
+/// The nodes that lead the ranges of that.
+pub(crate) fn leaders(
+    source: &Rc<dyn KvSource>,
+    s: &mut Session,
+    rel: &Rc<Relation>,
+) -> SqlResult<Vec<u64>> {
+    let Some(span) = span(source, s, rel)? else { return Ok(Vec::new()) };
+    source.kv(s)?.borrow_mut().leaders(&span)
+}
+
 /// The same in pages.
 pub fn pages(source: &Rc<dyn KvSource>, s: &mut Session, rel: &Rc<Relation>) -> SqlResult<u64> {
     Ok(bytes(source, s, rel)?.div_ceil(PAGE))

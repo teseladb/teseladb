@@ -62,7 +62,14 @@ fn node(form: u8) -> Node {
 }
 
 fn order(n: &mut Node, order: u32, key: Vec<u8>, value: Vec<u8>) {
-    let by = Writer { txn: T1, order, undone: Vec::new(), keep: Vec::new() };
+    let by = Writer {
+        txn: T1,
+        order,
+        undone: Vec::new(),
+        keep: Vec::new(),
+        in_memory: false,
+        had: Vec::new(),
+    };
     let op = put(&value);
     let writes = vec![RowWrite { key, op, expect: Expect::Any, mode: LockMode::Update }];
     let r = n.txn(TxnOp::Rows(Box::new(RowOp::Write { by, writes })));

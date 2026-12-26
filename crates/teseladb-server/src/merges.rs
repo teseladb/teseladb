@@ -4,13 +4,13 @@
 //!
 //! 1. The left range's leader records the intent (`MergeRanges`); Group 0 names the merge by the
 //!    index of that entry and refuses splits and replica changes of both ranges until it ends.
-//! 2. The right range's leader freezes it (`MergeFreeze`). Each node flushes the LSM until the
-//!    frozen replica's data is on its disk.
-//! 3. The left range's leader asks every node of the ranges whether its replica of the right
+//! 2. The right range's leader freezes it (`MergeFreeze`), unless a node of the range does not answer. Each node flushes
+//!    the LSM until the frozen replica's data is on its disk.
+//! 3. The left range's leader asks every node of the ranges, every [`PROBE_EVERY`], whether its replica of the right
 //!    range is frozen for the merge with its data on disk ([`Request::MergeProbe`]); once every
 //!    node, itself included, says yes, it proposes `Merge` with the right range's frozen state,
-//!    read from its own node. The data does not move: both replicas of a node share its LSM. If
-//!    that does not happen within [`MERGE_GIVE_UP`], or the absorption has not landed within
+//!    read from its own node. The data does not move: both replicas of a node share its LSM. If one of those nodes does not
+//!    answer, that does not happen within [`MERGE_GIVE_UP`], or the absorption has not landed within
 //!    [`MERGE_ABSORB_LIMIT`], it gives the merge up in its log instead, and asks for no merge
 //!    again before [`MERGE_RETRY`] (doubled after each merge given up in a row).
 //! 4. The left range's log decides: once it applied `Merge` its leader completes the merge in
@@ -38,7 +38,8 @@ use teseladb_types::{Bytes, GroupId, Nanos, NodeId};
 
 use crate::coresm::CoreSm;
 use crate::forward::Request;
-use crate::ranges::Replicas;
+use crate::log::Level;
+use crate::ranges::{Replicas, tell_range};
 
 /// Live bytes below which two neighbours merge (FR-009).
 pub const MERGE_BYTES: u64 = 16 << 20;
@@ -62,17 +63,73 @@ pub const MERGE_RETRY: Nanos = Nanos::from_secs(60);
 /// The longest pause between a merge given up and the next one of the same left range.
 pub const MERGE_RETRY_MAX: Nanos = Nanos::from_secs(3_600);
 
-/// Pause between two sends of the same command, proposal or probe.
+/// Pause between two sends of the same command or proposal.
 const RESEND_EVERY: Nanos = Nanos::from_millis(500);
+
+/// Pause between two probes of a node. The right range answers nothing until the last one says yes, which takes a node
+/// some milliseconds; with [`RESEND_EVERY`] a merge kept its statements waiting for half a second.
+const PROBE_EVERY: Nanos = Nanos::from_millis(10);
+
+/// The message of the line that a merge done leaves in the node's log.
+pub const MERGED: &str = "a range took its right neighbour in";
+
+/// That of one given up.
+pub const MERGE_GIVEN_UP: &str = "the merge of two ranges was given up";
 
 /// The answer of a probe: the replica is frozen for the merge with its data on disk.
 const READY: u8 = 1;
+
+/// The merge of what is done for none: each has the index of the Group 0 entry that recorded it.
+const NO_MERGE: u64 = 0;
 
 /// What a left range's leader knows of the merge it carries out.
 struct Pending {
     merge: u64,
     since: Nanos,
     ready: BTreeSet<NodeId>,
+    /// Why it gives it up, once it does.
+    given_up: Option<String>,
+}
+
+impl Pending {
+    fn new(merge: u64, now: Nanos) -> Pending {
+        Pending { merge, since: now, ready: BTreeSet::new(), given_up: None }
+    }
+
+    /// What the node's log says of it once it ended.
+    fn told(&self, right: GroupId, now: Nanos) -> String {
+        let ms = now.saturating_since(self.since).0 / 1_000_000;
+        format!(",\"right\":{},\"merge\":{},\"ms\":{ms}", right.0, self.merge)
+    }
+}
+
+/// What a left range's leader does next about a merge.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// It asks the nodes that are not ready again.
+    Ask,
+    /// All are: it takes the right range in.
+    Absorb,
+    /// It gives the merge up, for this.
+    GiveUp(String),
+}
+
+/// What comes next in a merge that began `waited` ago, whose nodes in `waiting` did not say that they are ready, of which
+/// some may be gone. A merge that never ended would keep the right range frozen for good: without a node it cannot end.
+fn next(waiting: &[NodeId], is_gone: impl Fn(NodeId) -> bool, waited: Nanos) -> Next {
+    let Some(first) = waiting.first() else {
+        return match waited >= MERGE_ABSORB_LIMIT {
+            true => Next::GiveUp("the left range did not take the right one in time".to_owned()),
+            false => Next::Absorb,
+        };
+    };
+    if let Some(gone) = waiting.iter().find(|n| is_gone(**n)) {
+        return Next::GiveUp(format!("node {} does not answer", gone.0));
+    }
+    match waited >= MERGE_GIVE_UP {
+        true => Next::GiveUp(format!("node {} was not ready in time", first.0)),
+        false => Next::Ask,
+    }
 }
 
 /// The pause a left range keeps after the merges it gave up in a row.
@@ -110,8 +167,8 @@ pub struct Merges {
     probes: BTreeMap<OpId, (GroupId, NodeId)>,
     /// The merge each left range this core leads carries out.
     pending: BTreeMap<GroupId, Pending>,
-    /// When each thing may go again.
-    resend_at: BTreeMap<(GroupId, Act), Nanos>,
+    /// When each thing may go again, and the merge it was for.
+    resend_at: BTreeMap<(GroupId, Act), (u64, Nanos)>,
     /// When each left range may probe each node again.
     probe_at: BTreeMap<(GroupId, NodeId), Nanos>,
     /// The left ranges that gave their last merges up: no new one before the pause ends.
@@ -184,11 +241,14 @@ impl Merges {
         self.off = off;
     }
 
-    fn may(&mut self, g: GroupId, act: Act, now: Nanos) -> bool {
-        if self.resend_at.get(&(g, act)).is_some_and(|at| now < *at) {
+    /// Whether range `g` does `act` now for `merge` ([`NO_MERGE`]: for none): not again before its pause ends. The pause
+    /// of one merge does not hold the next one back: a left range that took one neighbour in and then another absorbed the
+    /// second half a second after the first, with the second one frozen meanwhile.
+    fn may(&mut self, (g, merge): (GroupId, u64), act: Act, now: Nanos) -> bool {
+        if self.resend_at.get(&(g, act)).is_some_and(|(of, at)| *of == merge && now < *at) {
             return false;
         }
-        self.resend_at.insert((g, act), now + RESEND_EVERY);
+        self.resend_at.insert((g, act), (merge, now + RESEND_EVERY));
         true
     }
 
@@ -216,6 +276,9 @@ impl Merges {
         lsm: &RefCell<Lsm>,
         now: Nanos,
     ) -> Vec<Group0Command> {
+        // A pause that ended holds nothing back, and its range may be gone.
+        self.resend_at.retain(|_, (_, at)| now < *at);
+        self.probe_at.retain(|_, at| now < *at);
         self.retire(core, host, replicas, lsm);
         self.track(core, replicas, now);
         self.flush(core, replicas, lsm, now);
@@ -249,11 +312,14 @@ impl Merges {
     ) {
         let g = d.group;
         let frozen = range_sm(core, g).and_then(RangeSm::frozen_for);
+        let all_answer = || !d.nodes().into_iter().any(|n| core.is_unreachable(n));
         match (replicas.absorbing(g), frozen) {
-            (Some((_, merge)), f) if f != Some(merge) && self.may(g, Act::Freeze, now) => {
+            (Some((_, merge)), f)
+                if f != Some(merge) && all_answer() && self.may((g, merge), Act::Freeze, now) =>
+            {
                 host.freeze(g, merge);
             }
-            (None, Some(_)) if self.may(g, Act::Thaw, now) => {
+            (None, Some(merge)) if self.may((g, merge), Act::Thaw, now) => {
                 host.thaw(core, g, now);
             }
             _ => {}
@@ -279,64 +345,84 @@ impl Merges {
         };
         if absorbed == Some((right, merge)) {
             self.backoff.remove(&g);
-            if self.may(g, Act::End, now) {
+            if let Some(p) = self.pending.remove(&g).filter(|p| p.merge == merge) {
+                tell_range(Level::Info, MERGED, g, &p.told(right, now));
+            }
+            if self.may((g, merge), Act::End, now) {
                 out.push(Group0Command::CompleteMerge { left: g, right });
             }
             return;
         }
         if abandoned >= merge {
             self.note_given_up(g, merge, now);
-            if self.may(g, Act::End, now) {
+            if let Some(p) = self.pending.remove(&g).filter(|p| p.merge == merge) {
+                let why = p.given_up.as_deref().unwrap_or("another leader gave it up");
+                let attr = format!("{},\"why\":{why:?}", p.told(right, now));
+                tell_range(Level::Info, MERGE_GIVEN_UP, g, &attr);
+            }
+            if self.may((g, merge), Act::End, now) {
                 out.push(Group0Command::AbortMerge { left: g, right });
             }
             return;
         }
-        let p =
-            self.pending.entry(g).or_insert(Pending { merge, since: now, ready: BTreeSet::new() });
+        let p = self.pending.entry(g).or_insert_with(|| Pending::new(merge, now));
         if p.merge != merge {
-            *p = Pending { merge, since: now, ready: BTreeSet::new() };
+            *p = Pending::new(merge, now);
         }
         if ready((core, lsm, host), (right, merge), now) {
             p.ready.insert(self.me);
         }
         let waiting: Vec<NodeId> = d.nodes().into_iter().filter(|n| !p.ready.contains(n)).collect();
-        let since = p.since;
-        // Every node is ready, this one too: its replica of the right range gives the state.
-        let source = range_sm(core, right).filter(|_| waiting.is_empty()).map(|r| MergeSource {
-            right,
-            merge,
-            end: r.bounds().1.to_vec(),
-            gc: r.gc_threshold(),
-            mark: r.last_mark(),
-            live: r.live_bytes(),
-            fences: r.fences().to_vec(),
-            archive: r.archive().clone(),
-            embed: r.absorbed_embed(),
-        });
-        // Not ready in time, or ready but not absorbed in time: the merge ends given up, and the
-        // right range thaws. Asking for the absorption again without a bound kept a right range
-        // frozen for good when it never landed.
-        let waited = now.saturating_since(since);
-        let limit = if source.is_some() { MERGE_ABSORB_LIMIT } else { MERGE_GIVE_UP };
-        if waited >= limit {
-            if self.may(g, Act::GiveUp, now) {
-                host.give_up(core, g, (right, merge), now);
-            }
-        } else if let Some(source) = source {
-            if self.may(g, Act::Absorb, now) {
-                host.absorb(g, source);
-            }
-        } else {
-            for n in waiting.into_iter().filter(|n| *n != self.me) {
-                let asked = self.probes.values().any(|(l, to)| *l == g && *to == n);
-                if asked || self.probe_at.get(&(g, n)).is_some_and(|at| now < *at) {
-                    continue;
+        // It does not go back on giving it up: its log may have that already.
+        let waited = now.saturating_since(p.since);
+        let decided = p.given_up.clone().map(Next::GiveUp);
+        match decided.unwrap_or_else(|| next(&waiting, |n| core.is_unreachable(n), waited)) {
+            Next::GiveUp(why) => {
+                p.given_up = Some(why);
+                if self.may((g, merge), Act::GiveUp, now) {
+                    host.give_up(core, g, (right, merge), now);
                 }
-                self.probe_at.insert((g, n), now + RESEND_EVERY);
-                let body = Request::MergeProbe { range: right, merge }.encode();
-                let op = core.forward(n, Bytes::from_vec(body), now);
-                self.probes.insert(op, (g, n));
             }
+            Next::Absorb => {
+                // Its own replica, which is ready too, gives the state.
+                let source = range_sm(core, right).map(|r| MergeSource {
+                    right,
+                    merge,
+                    end: r.bounds().1.to_vec(),
+                    gc: r.gc_threshold(),
+                    mark: r.last_mark(),
+                    live: r.live_bytes(),
+                    fences: r.fences().to_vec(),
+                    archive: r.archive().clone(),
+                    embed: r.absorbed_embed(),
+                });
+                if let Some(source) = source
+                    && self.may((g, merge), Act::Absorb, now)
+                {
+                    host.absorb(g, source);
+                }
+            }
+            Next::Ask => self.probe(core, (g, right, merge), &waiting, now),
+        }
+    }
+
+    /// Asks the other nodes of `waiting` whether they are ready, one that did not answer the last time not again.
+    fn probe(
+        &mut self,
+        core: &mut MultiRaftCore<CoreSm>,
+        (g, right, merge): (GroupId, GroupId, u64),
+        waiting: &[NodeId],
+        now: Nanos,
+    ) {
+        for n in waiting.iter().copied().filter(|n| *n != self.me) {
+            let asked = self.probes.values().any(|(l, to)| *l == g && *to == n);
+            if asked || self.probe_at.get(&(g, n)).is_some_and(|at| now < *at) {
+                continue;
+            }
+            self.probe_at.insert((g, n), now + PROBE_EVERY);
+            let body = Request::MergeProbe { range: right, merge }.encode();
+            let op = core.forward(n, Bytes::from_vec(body), now);
+            self.probes.insert(op, (g, n));
         }
     }
 
@@ -368,6 +454,10 @@ impl Merges {
         if !paired || in_merge || !replicas.is_open(right.group) {
             return;
         }
+        // It would not end without one of them.
+        if d.nodes().into_iter().any(|n| core.is_unreachable(n)) {
+            return;
+        }
         // With the bounds Group 0 has (no cut or merge waiting for Group 0), and small.
         let settled =
             |r: &RangeDesc| range_sm(core, r.group).is_some_and(|sm| sm.bounds().1 == r.end);
@@ -389,7 +479,7 @@ impl Merges {
         } else {
             small(d) && small(right) && cold(l) && cold(r)
         };
-        if wanted && self.may(l, Act::Intent, now) {
+        if wanted && self.may((l, NO_MERGE), Act::Intent, now) {
             out.push(Group0Command::MergeRanges { left: l, right: r });
         }
     }
@@ -426,7 +516,7 @@ impl Merges {
         else {
             return;
         };
-        if paired && empty(core, g) && target != d.core && self.may(g, Act::Move, now) {
+        if paired && empty(core, g) && target != d.core && self.may((g, NO_MERGE), Act::Move, now) {
             replicas.note_asked_move(g, target);
             out.push(Group0Command::RelocateRange { group: g, core: target });
         }
@@ -459,16 +549,16 @@ impl Merges {
         lsm: &RefCell<Lsm>,
         now: Nanos,
     ) {
-        let frozen: Vec<GroupId> = replicas
+        let frozen: Vec<(GroupId, u64)> = replicas
             .open_groups()
-            .filter(|g| {
-                range_sm(core, *g).is_some_and(|sm| {
-                    sm.frozen_for().is_some() && lsm.borrow().flushed_index(*g) < sm.last_write()
-                })
+            .filter_map(|g| {
+                let sm = range_sm(core, g)?;
+                let merge = sm.frozen_for()?;
+                (lsm.borrow().flushed_index(g) < sm.last_write()).then_some((g, merge))
             })
             .collect();
-        for g in frozen {
-            if self.may(g, Act::Flush, now) {
+        for (g, merge) in frozen {
+            if self.may((g, merge), Act::Flush, now) {
                 lsm.borrow_mut().flush();
             }
         }
@@ -575,7 +665,8 @@ mod tests {
     use teseladb_range::sm::RangeSm;
     use teseladb_types::GroupId;
 
-    use super::replica_ready;
+    use super::{MERGE_ABSORB_LIMIT, MERGE_GIVE_UP, Next, Pending, next, replica_ready};
+    use teseladb_types::{Nanos, NodeId};
 
     const R: GroupId = GroupId(5);
     const MERGE: u64 = 7;
@@ -597,6 +688,31 @@ mod tests {
         assert!(!replica_ready(None, written, false, MERGE), "no replica");
     }
 
+    #[test]
+    fn a_merge_ends_at_once_without_one_of_its_nodes() {
+        let (one, two) = (NodeId(1), NodeId(2));
+        let after = |waiting: &[NodeId], gone: &[NodeId], waited| {
+            next(waiting, |n| gone.contains(&n), waited)
+        };
+        let second = Nanos::from_secs(1);
+        assert_eq!(after(&[one, two], &[], second), Next::Ask);
+        let without = Next::GiveUp("node 2 does not answer".to_owned());
+        assert_eq!(after(&[one, two], &[two], Nanos::ZERO), without);
+        // One that said that it is ready may go: its replica takes the right one in when it comes back.
+        assert_eq!(after(&[], &[two], second), Next::Absorb);
+        let late = Next::GiveUp("node 1 was not ready in time".to_owned());
+        assert_eq!(after(&[one], &[], MERGE_GIVE_UP), late);
+        assert_eq!(after(&[], &[], MERGE_GIVE_UP), Next::Absorb);
+        assert!(matches!(after(&[], &[], MERGE_ABSORB_LIMIT), Next::GiveUp(_)));
+    }
+
+    #[test]
+    fn the_log_says_how_long_a_merge_took() {
+        let p = Pending::new(MERGE, Nanos::from_secs(2));
+        let told = p.told(R, Nanos::from_secs(2) + Nanos::from_millis(31));
+        assert_eq!(told, ",\"right\":5,\"merge\":7,\"ms\":31");
+    }
+
     mod intents {
         use std::cell::RefCell;
         use std::rc::Rc;
@@ -614,7 +730,7 @@ mod tests {
         use teseladb_range::sm::RangeSm;
         use teseladb_types::{GroupId, Nanos, NodeId};
 
-        use super::super::{MERGE_RETRY, Merges, READY};
+        use super::super::{Act, MERGE_RETRY, Merges, READY, RESEND_EVERY};
         use crate::coresm::CoreSm;
         use crate::ranges::{Ranges, Replicas};
 
@@ -715,6 +831,21 @@ mod tests {
                 out,
                 vec![Group0Command::MergeRanges { left: GroupId(1), right: GroupId(2) }]
             );
+        }
+
+        #[test]
+        fn the_pause_of_a_merge_does_not_hold_the_next_one_of_its_range_back() {
+            let (mut core, mut host, mut r, lsm, _) = opened(|_| {});
+            let mut m = Merges::new(ME, 1 << 20, Nanos::ZERO);
+            let now = Nanos::from_secs(1);
+            let g = GroupId(1);
+            assert!(m.may((g, 3), Act::Absorb, now));
+            assert!(!m.may((g, 3), Act::Absorb, now), "asked for already");
+            assert!(m.may((g, 4), Act::Absorb, now), "the next merge");
+            assert!(m.may((g, 4), Act::Absorb, now + RESEND_EVERY), "again, after its pause");
+            // Nothing is kept of a pause that ended.
+            m.step(&mut core, &mut host, &mut r, &lsm, now + RESEND_EVERY + RESEND_EVERY);
+            assert!(!m.resend_at.contains_key(&(g, Act::Absorb)), "{:?}", m.resend_at);
         }
 
         #[test]

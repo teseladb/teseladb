@@ -60,11 +60,11 @@ mod linux {
             id,
             1,
         ),
-        ("update accounts set balance = balance + 1 where id = $1", id, 5),
+        ("update accounts set balance = balance + 1 where id = $1", id, 1),
         // One more than the other table: the sequence of its key gives a number.
-        ("insert into history (account) values ($1)", id, 5),
-        ("insert into accounts values ($1, 0, 'new')", |n| vec![(n + 5000).to_string()], 4),
-        ("delete from accounts where id = $1", |n| vec![(n + 5000).to_string()], 5),
+        ("insert into history (account) values ($1)", id, 2),
+        ("insert into accounts values ($1, 0, 'new')", |n| vec![(n + 5000).to_string()], 1),
+        ("delete from accounts where id = $1", |n| vec![(n + 5000).to_string()], 1),
     ];
 
     pub fn main() {

@@ -565,6 +565,11 @@ fn a_table_that_changed_much_is_analyzed_by_the_node() {
     assert_eq!(c.send(rows), "reltuples\n100\n[SELECT 1]\n");
     let little = c.send("select reltuples from pg_class where relname = 'little'");
     assert_eq!(little, "reltuples\n-1\n[SELECT 1]\n");
+    // The node is told of it although no client did it.
+    let told = "select n_live_tup, n_mod_since_analyze, analyze_count, autoanalyze_count, \
+                last_autoanalyze is null as never from pg_stat_user_tables where relname = 'much'";
+    let names = "n_live_tup|n_mod_since_analyze|analyze_count|autoanalyze_count|never";
+    assert_eq!(c.send(told), format!("{names}\n100|0|0|1|f\n[SELECT 1]\n"));
 }
 
 #[test]
@@ -629,6 +634,8 @@ fn a_round_asks_nothing_of_a_table_that_did_not_change() {
     for n in 0..20 {
         c.send(&format!("create table t{n} (a int primary key, b int)"));
     }
+    // A catalog that changed almost enough to be analyzed is asked how much it did.
+    c.send("analyze");
     assert_eq!(round(&far), first);
     for change in few {
         c.send(change);
@@ -821,7 +828,7 @@ fn a_statement_does_not_go_back_to_the_version_of_a_longer_one() {
     let reads = seen.clone();
     let meanwhile = move || {
         let next = core.leases().host.committed(&mut node, database).expect("the version") + 1;
-        core.leases().told(&mut node, database, next).expect("the leases");
+        core.leases().told(&mut node, &Ask::Changing(database, next)).expect("the leases");
         assert_eq!(writer.send("alter table t add b int"), "[ALTER TABLE]\n");
         reads.borrow_mut().push(writer.send("select * from t"));
         core.leases().renew(&mut node).expect("the leases");

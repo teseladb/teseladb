@@ -123,6 +123,17 @@ fn names_are_unique_and_the_builtin_workloads_are_there() {
     assert_eq!(reg.workload("storage", 3, 2).unwrap().name(), "storage");
 }
 
+/// A follower that serves reads needs a leader, and a majority without it when it stops; the rest runs on a node alone.
+#[test]
+fn a_workload_says_the_fewest_nodes_it_runs_on() {
+    let reg = Registry::builtin();
+    for name in reg.workload_names() {
+        let least = if name == "follower-reads" { 3 } else { 1 };
+        assert_eq!(reg.least_nodes(name), least, "{name}");
+    }
+    assert_eq!(reg.least_nodes("nope"), 1);
+}
+
 fn rejects_any_history(_: &History) -> Result<(), Violation> {
     Err(Violation::safety("picky", "no history is good enough"))
 }
